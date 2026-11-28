@@ -31,7 +31,6 @@ import gzip
 import shutil
 import json
 import tarfile
-import operator
 
 from operator import itemgetter
 from collections import defaultdict
@@ -116,8 +115,9 @@ PGREALIGN_VERIFY_SECS_PER_GB = 300
 # threads only speed up vg convert, vg snarls and pgrealign, so it asks for at most
 # CENTROLIGN_EXTRACT_MAX_CORES of --indexCores
 CENTROLIGN_EXTRACT_SECS_PER_GB = 300
-# centrolign_arrays loads the vg once, for vg paths -F, then runs trfind (seconds) and tests the arrays
-# it proposes in python (under a minute a chromosome).  it took 31 and 48 s on oct9's chr21 (a 9.9 GB vg)
+# centrolign_arrays loads the vg once, for vg paths -F, then runs pgrealign arrays: trfind (seconds) and
+# a test of the arrays it proposes (under a minute a chromosome).  it took 31 and 48 s on oct9's chr21
+# (a 9.9 GB vg)
 CENTROLIGN_ARRAYS_SECS_PER_GB = 150
 CENTROLIGN_EXTRACT_MEMORY_PER_VG = 3
 CENTROLIGN_EXTRACT_MAX_CORES = 16
@@ -2416,81 +2416,25 @@ def centrolign_groups(alleles, min_similarity, max_group):
         result.append((ids, tree))
     return result
 
-# centrolign_arrays: the arrays --centrolign realigns when it is given no targets.  trfind proposes them:
-# it chains the 10-mers that recur at about the same distance, so a higher-order repeat array comes out
-# at the period of its repeat unit, a multiple of the monomer.  that alone is not specific, as a 5 bp
-# satellite recurs at multiples of 5 bp, and so at some near every multiple of 171: about half of what
-# it proposed on CHM13 was HSat2 or HSat3.  so each is then tested on windows of its sequence for its
-# base period, the shortest lag at which it matches itself about as well as at any: the monomer's, or
-# two monomers' where the monomers alternate between two types.  measured against CHM13's cenSat
-# annotation, this keeps 68 arrays, 82.4 Mb: 34 mostly higher-order alpha satellite and 34 mostly
-# monomeric, 58-100% of each one's windows passing, and none of another satellite, whose windows never
-# pass.  they hold all 26 of its active arrays, whole but for 2.4% of one, which a 74 kb gap splits.
-# the test took 5-23 s a chromosome.  trfind's own identity and refined period cannot do this: they
-# compare the array with itself at one offset throughout, which an indel breaks, so they are low for
-# long arrays
-CENTROLIGN_ARRAY_MAX_PERIOD = 8000      # the longest repeat unit trfind looks for
-CENTROLIGN_ARRAY_WINDOW = 1000          # an array is tested on windows of this many bp
-CENTROLIGN_ARRAY_WINDOW_STEP = 10000    # one every this many bp
-CENTROLIGN_ARRAY_MIN_SHARE = 0.5        # and kept when at least this share of them have the monomer's period
+# centrolign_arrays: the arrays --centrolign realigns when it is given no targets, which pgrealign arrays
+# finds on the reference's sequence.  trfind proposes them, as the repeats whose period is a whole number
+# of monomers, and pgrealign tests each on windows of its sequence for a base period of one or two
+# monomers, since a short satellite recurs near every multiple of 171 bp too: about half of what trfind
+# proposed on CHM13 was HSat2 or HSat3.  measured against CHM13's cenSat annotation, this keeps 68
+# arrays, 82.4 Mb: 34 mostly higher-order alpha satellite and 34 mostly monomeric, 58-100% of each one's
+# windows passing, and none of another satellite, whose windows never pass.  they hold all 26 of its
+# active arrays, whole but for 2.4% of one, which a 74 kb gap splits.  the test took 5-23 s a chromosome
 
 def centrolign_targets_suffix(options):
     """ how the --centrolign targets file's name ends when it is gzipped (the arrays centrolign_arrays
     finds are not) """
     return '.gz' if isinstance(options.centrolign, str) and options.centrolign.endswith('.gz') else ''
 
-def centrolign_monomer_multiple(period, monomer):
-    """ whether period is about a whole number of monomers """
-    return period >= 0.9 * monomer and abs(period - round(period / monomer) * monomer) <= 2 + 0.01 * period
-
-def centrolign_base_period(seq, start, window, max_lag):
-    """ the base period of seq[start:start + window] (bytes): the smallest lag from 2 to max_lag bp
-    at which it matches the sequence that far on about as well (within 5% of the window) as at the
-    lag where it matches best.  None when the sequence ends before start + window + max_lag """
-    if start + window + max_lag > len(seq):
-        return None
-    here = seq[start:start + window]
-    matches = [sum(map(operator.eq, here, seq[start + lag:start + lag + window])) for lag in range(2, max_lag + 1)]
-    enough = max(matches) - 0.05 * window
-    return next(lag for lag, m in enumerate(matches, 2) if m >= enough)
-
-def centrolign_find_arrays(records, seqs, monomer, min_length, gap):
-    """ the arrays of monomers of about monomer bp among trfind's records, [(contig, start, end,
-    period)]: the records whose period is about a whole number of monomers, those within gap bp of each
-    other taken as one array, then the arrays of at least min_length bp in which at least
-    CENTROLIGN_ARRAY_MIN_SHARE of the windows tested have a base period of one monomer or two
-    (centrolign_base_period).  seqs is each contig's sequence, as upper-case bytes.  returns
-    [(contig, start, end, share of windows)] in order """
-    by_contig = defaultdict(list)
-    for contig, start, end, period in records:
-        if contig in seqs and centrolign_monomer_multiple(period, monomer):
-            by_contig[contig].append((start, end))
-    max_lag = int(2 * monomer * 1.025) + 1
-    arrays = []
-    for contig in sorted(by_contig):
-        merged = []
-        for start, end in sorted(by_contig[contig]):
-            if merged and start - merged[-1][1] <= gap:
-                merged[-1][1] = max(merged[-1][1], end)
-            else:
-                merged.append([start, end])
-        for start, end in merged:
-            if end - start < min_length:
-                continue
-            periods = [centrolign_base_period(seqs[contig], i, CENTROLIGN_ARRAY_WINDOW, max_lag)
-                       for i in range(start, end, CENTROLIGN_ARRAY_WINDOW_STEP)]
-            periods = [p for p in periods if p is not None]
-            share = sum(1 for p in periods if any(abs(p - n * monomer) <= 0.025 * n * monomer for n in (1, 2))) / \
-                max(1, len(periods))
-            if share >= CENTROLIGN_ARRAY_MIN_SHARE:
-                arrays.append((contig, start, end, share))
-    return arrays
-
 def centrolign_arrays(job, options, config, vg_path, vg_id):
     """ find the arrays that --centrolign realigns in one chromosome graph when it is given no targets:
     the tandem arrays of a monomer of centrolignMonomer bp, at least centrolignMinArray bp long, on each
-    contig the reference has as one whole path (see centrolign_find_arrays).  returns the file ID of a
-    BED of them, on the reference's contigs, which is empty for a graph with none """
+    contig the reference has as one whole path (pgrealign arrays).  returns the file ID of a BED of
+    them, on the reference's contigs, which is empty for a graph with none """
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, vg_path)
@@ -2502,32 +2446,17 @@ def centrolign_arrays(job, options, config, vg_path, vg_id):
 
     ref_fa_path = os.path.join(work_dir, chrom + '.ref.fa')
     contigs = pgrealign_reference_contigs(job, vg_path, options.reference[0], 'centrolign', fasta_path=ref_fa_path)
+    bed_path = os.path.join(work_dir, chrom + '.centrolign-arrays.bed')
     arrays = []
     if contigs:
-        seqs, name = {}, None
-        with open(ref_fa_path) as ref_fa_file:
-            for line in ref_fa_file:
-                if line.startswith('>'):
-                    name = line[1:].split()[0]
-                    if name in contigs:
-                        seqs[name] = []
-                elif name in seqs:
-                    seqs[name].append(line.strip().upper())
-        seqs = {name: ''.join(lines).encode() for name, lines in seqs.items()}
-        records = []
-        for line in cactus_call(parameters=['trfind', ref_fa_path, str(int(0.9 * monomer)),
-                                            str(CENTROLIGN_ARRAY_MAX_PERIOD)], check_output=True).split('\n'):
-            toks = line.split('\t')
-            if len(toks) >= 4:
-                records.append((toks[0], int(toks[1]), int(toks[2]), int(toks[3])))
-        arrays = centrolign_find_arrays(records, seqs, monomer, min_length, gap)
-    bed_path = os.path.join(work_dir, chrom + '.centrolign-arrays.bed')
-    with open(bed_path, 'w') as bed_file:
-        for i, (contig, start, end, share) in enumerate(arrays):
-            bed_file.write('{}\t{}\t{}\tarray_{}_{}\n'.format(contig, start, end, contig, i + 1))
+        arrays = pgrealign_call(job, 'arrays', '--reference', ref_fa_path, '--contigs', ','.join(contigs),
+                                '--monomer', str(monomer), '--min-length', str(min_length), '--gap', str(gap),
+                                '--trfind', 'trfind', '-o', bed_path)['by_array']
+    else:
+        open(bed_path, 'w').close()
     RealtimeLogger.info('centrolign {}: found {} arrays, {} bp, on {}: {}'.format(
-        chrom, len(arrays), sum(end - start for _, start, end, _ in arrays), ', '.join(contigs) or 'no contig',
-        ', '.join('{}:{}-{} ({:.2f})'.format(*a) for a in arrays)))
+        chrom, len(arrays), sum(a['end'] - a['start'] for a in arrays), ', '.join(contigs) or 'no contig',
+        ', '.join('{chrom}:{start}-{end} ({share:.2f})'.format(**a) for a in arrays)))
     return job.fileStore.writeGlobalFile(bed_path)
 
 def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa_id=None, gfa_realigned=False):
