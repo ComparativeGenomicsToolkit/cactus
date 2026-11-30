@@ -717,7 +717,7 @@ def one_to_one_filter_options(config_node, reference=None, graph_event="_MINIGRA
     graphmap_node = findRequiredNode(config_node, "graphmap")
     if not getOptionalAttrib(graphmap_node, "PAFOneToOneFilter", typeFn=bool, default=False):
         return None
-    value = getOptionalAttrib(graphmap_node, "PAFOneToOneFilterMargin", typeFn=str, default="0.01").strip()
+    value = getOptionalAttrib(graphmap_node, "PAFOneToOneFilterMargin", typeFn=str, default="0.005").strip()
     try:
         if not float(value) >= 0:
             raise ValueError()

@@ -421,8 +421,8 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         # on: the margin, the graph's nodes as the only targets that take part, the reference left alone
         root = self.config(PAFOneToOneFilter='1')
         self.assertEqual(one_to_one_filter_options(root, 'S288C'),
-                         ['--margin', '0.01', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
-        self.assertEqual(one_to_one_filter_options(root), ['--margin', '0.01', '--target-prefix', 'id=_MINIGRAPH_|'])
+                         ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        self.assertEqual(one_to_one_filter_options(root), ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
         root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -q 5')
         self.assertEqual(one_to_one_filter_options(root, 'S288C', 'mg'),
                          ['--margin', '0.02', '--target-prefix', 'id=mg|', '--ref', 'S288C', '--pad', '10000', '-q', '5'])

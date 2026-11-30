@@ -525,7 +525,7 @@
 	<!-- PAFOverlapFilterRatio: Same as GAFOverlapFilterRatio, but applied after conversion to PAF -->
 	<!-- PAFOverlapFilterMinLengthRatio: Same as GAFOverlapFilterMinLengthRatio, but applies after conversion to PAF -->
 	<!-- PAFOneToOneFilter: make each haplotype's mappings one-to-one in the graph's coordinates (paf-one-to-one), which the overlap filters above only do in the haplotype's. A haplotype here is a query name up to its first "|", so an input genome. Wherever two or more stretches of one haplotype are mapped to the same position of the same minigraph node, those whose local mismatch rate is less than PAFOneToOneFilterMargin above the best one's are kept, and the stretch is cut out of the others, exactly; the rest of each mapping is kept. Two copies about as close to the node as each other (a real duplication) both stay, while a paralog placed on the wrong copy, which shows by its mismatches, goes. Runs once, on the merged PAF, after delFilter. The first reference is never cut, and mgSplit's reference-only pass does not run it. [0: off (default), 1: on] -->
-	<!-- PAFOneToOneFilterMargin: how much above the best mismatch rate (mismatches / aligned bases, measured over the contested stretch and 25 kb either side) a mapping may be and still keep a stretch that another mapping of its haplotype also covers. 0.01 is one more mismatch per 100 bases -->
+	<!-- PAFOneToOneFilterMargin: how much above the best mismatch rate (mismatches / aligned bases, measured over the contested stretch and 25 kb either side) a mapping may be and still keep a stretch that another mapping of its haplotype also covers. 0.005 is one more mismatch per 200 bases -->
 	<!-- PAFOneToOneFilterOptions: further paf-one-to-one options, passed as they are (see its usage) -->
 	<!-- maskFilter: any softmasked sequence intervals > than this many bp will be hardmasked before being read by the minigraph mapper [negative value = disable]-->
 	<!-- delFilter: any deletions implied by split-read mappings greater than this are removed from the paf (by removing all lines of the smallest block bordering deletion)-->
@@ -575,7 +575,7 @@
 		 PAFOverlapFilterRatio="5"
 		 PAFOverlapFilterMinLengthRatio="0"
 		 PAFOneToOneFilter="0"
-		 PAFOneToOneFilterMargin="0.01"
+		 PAFOneToOneFilterMargin="0.005"
 		 PAFOneToOneFilterOptions=""
 		 maskFilter="-1"
 		 delFilter="10000000"
