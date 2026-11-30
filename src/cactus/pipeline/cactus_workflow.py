@@ -243,13 +243,21 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # be optimistic.  `disk` is the size term because it already combines the sequence and paf
     # sizes in the proportions that drive the work (5:2).
     #
+    # For the pangenome it was optimistic, so walltime_banded_coefficient_secs is back up to 1100:
+    # divided by 2, not 4.  At 550, 13 of 80 first attempts on chromosomes of 128 to 465 genomes
+    # were killed at their time limit (chr9, chr15, chr14, chr1 and chr22), the slowest needing
+    # 1.66x its request.  Replayed at 1100 against those and 795 completed chromosome alignments
+    # of 6 to 465 genomes, none runs over, and the slowest (a chr9) is at 0.83 of its request.
+    # The exponent is left alone, which leaves small pangenomes over-asked: a 30-genome
+    # chromosome that takes up to 7 minutes is asked for up to 2.8 h.
+    #
     # Only the two measured banding values are in real use, so this selects between them rather
     # than interpolating a curve through data that does not exist.  Anything between them takes
     # the unbanded model, which is the conservative side.
     banding_limit = getOptionalAttrib(findRequiredNode(config_node, 'bar'), 'bandingLimit', typeFn=int, default=0)
     banding_threshold = getOptionalAttrib(cons_node, 'walltime_banding_threshold', typeFn=int, default=100000)
     if banding_limit and banding_limit < banding_threshold:
-        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=550.0)
+        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=1100.0)
         wt_exp = getOptionalAttrib(cons_node, 'walltime_banded_exponent', typeFn=float, default=0.35)
     else:
         # the progressive fit's exponent was 0.906 and rounded to 0.95 here, which is near enough
