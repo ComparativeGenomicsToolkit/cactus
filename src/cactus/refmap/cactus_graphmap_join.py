@@ -116,7 +116,8 @@ PGREALIGN_VERIFY_SECS_PER_GB = 300
 # CENTROLIGN_EXTRACT_MAX_CORES of --indexCores
 CENTROLIGN_EXTRACT_SECS_PER_GB = 300
 # centrolign_arrays loads the vg once, for vg paths -F, then runs pgrealign arrays: trfind (seconds) and
-# a test of the arrays it proposes (under a minute a chromosome).  it took 31 and 48 s on oct9's chr21
+# a test of the arrays it proposes (under a minute a chromosome), then a scan of each array for its
+# higher-order repeats (10 minutes on 4 cores for all of CHM13).  it took 26 to 48 s on oct9's chr21
 # (a 9.9 GB vg)
 CENTROLIGN_ARRAYS_SECS_PER_GB = 150
 CENTROLIGN_EXTRACT_MEMORY_PER_VG = 3
@@ -2443,6 +2444,7 @@ def centrolign_arrays(job, options, config, vg_path, vg_id):
     monomer = getOptionalAttrib(join_xml_node, 'centrolignMonomer', typeFn=int, default=171)
     min_length = getOptionalAttrib(join_xml_node, 'centrolignMinArray', typeFn=int, default=100000)
     gap = getOptionalAttrib(join_xml_node, 'centrolignArrayGap', typeFn=int, default=20000)
+    hor_identity = getOptionalAttrib(join_xml_node, 'centrolignHorIdentity', typeFn=float, default=0.9)
 
     ref_fa_path = os.path.join(work_dir, chrom + '.ref.fa')
     contigs = pgrealign_reference_contigs(job, vg_path, options.reference[0], 'centrolign', fasta_path=ref_fa_path)
@@ -2451,6 +2453,7 @@ def centrolign_arrays(job, options, config, vg_path, vg_id):
     if contigs:
         arrays = pgrealign_call(job, 'arrays', '--reference', ref_fa_path, '--contigs', ','.join(contigs),
                                 '--monomer', str(monomer), '--min-length', str(min_length), '--gap', str(gap),
+                                '--hor-identity', str(hor_identity),
                                 '--trfind', 'trfind', '-o', bed_path)['by_array']
     else:
         open(bed_path, 'w').close()
