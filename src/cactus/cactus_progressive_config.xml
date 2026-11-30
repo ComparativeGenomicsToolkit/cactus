@@ -794,7 +794,7 @@
 		 pecan_memory_paf_gb="80"
 		 walltime_coefficient_secs="400"
 		 walltime_pecan_coefficient_secs="100"
-		 walltime_banded_coefficient_secs="550"
+		 walltime_banded_coefficient_secs="1100"
 		 walltime_banded_exponent="0.35"
 		 walltime_banding_threshold="100000"
 		 og_size_scale_pct="75"
