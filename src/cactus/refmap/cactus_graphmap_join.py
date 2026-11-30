@@ -220,10 +220,13 @@ VCF_CAT_SECS_PER_GB = 45
 # over ~445 GB of chromosome HALs (~103 s/GB), with ~2.5 ks of halRemoveGenome on top
 MERGE_HAL_SECS_PER_GB = 110
 
-# hal merge --union, the HAL format 3 merge_hal: the most genomes it writes at once.  its time and
-# memory still use halMergeChroms's constants (above and in the caller), which are generous for a
-# merge that streams; they want refitting on an HPRC run
+# hal merge --union, the HAL format 3 merge_hal: the most genomes it writes at once, its time per
+# GB of chromosome HALs, and its memory at most.  On the 25 chromosome HALs of HPRC v2.1 (oct9, 466
+# haplotypes) it wrote the 395 GB alignment in 3,180 s on 8 threads (8 s/GB, bound by writing) and
+# peaked at 2.4 GiB, against 46.7 ks for halMergeChroms and 2.5 ks of halRemoveGenome before it
 MERGE_HAL3_CORES = 8
+MERGE_HAL3_SECS_PER_GB = 20
+MERGE_HAL3_MEMORY = 16 * 1024**3
 
 # merge_sv_gfa, per GB of gzipped minigraph GFA: pure python, so it issues no command and is
 # invisible in the logs.  a gzipped GFA expands ~8x, and re-compressing that in-process runs at
@@ -1121,12 +1124,14 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
 
     # optional hal merge
     if hal_ids:
-        # hal merge --union (HAL format 3) writes several genomes at once; halMergeChroms one
+        # hal merge --union (HAL format 3) writes several genomes at once, streaming; halMergeChroms one
+        hal3 = getattr(options, 'halFormat', None) == "3"
+        merge_memory = min(max(f.size for f in hal_ids) * 2, max_mem)
         hal_merge_job = job.addChildJobFn(merge_hal, options, config, hal_ids,
-                                          cores = min(options.indexCores, MERGE_HAL3_CORES) if getattr(options, 'halFormat', None) == "3" else 1,
+                                          cores = min(options.indexCores, MERGE_HAL3_CORES) if hal3 else 1,
                                           disk=sum(f.size for f in hal_ids) * 2,
-                                          memory=min(max(f.size for f in hal_ids) * 2, max_mem),
-                                          walltime=scaled_walltime(MERGE_HAL_SECS_PER_GB,
+                                          memory=min(merge_memory, MERGE_HAL3_MEMORY) if hal3 else merge_memory,
+                                          walltime=scaled_walltime(MERGE_HAL3_SECS_PER_GB if hal3 else MERGE_HAL_SECS_PER_GB,
                                                                    sum(f.size for f in hal_ids)))
         hal_id_dict = hal_merge_job.rv()
         out_dicts.append(hal_id_dict)

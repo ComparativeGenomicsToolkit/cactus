@@ -77,6 +77,17 @@ FILTER_PAF_SECS_PER_GB = 95
 # logged runs, so cactus_walltime()'s factor is what covers it.
 HAL2VG_SECS_PER_GB = 600
 
+# hal2vg on HAL format 3: the threads it plans the blocks whose members disagree on (--threads;
+# HAL's own API is read on one thread, so on HDF5 it runs on one), at most the consolidated
+# jobs' cores.  The rest of hal2vg, building the graph, is serial: on the HPRC v2.1 (oct9)
+# alignments, chr21 took 846 s on one thread and 698 s on 8, chr1 4,416 s and 3,512 s.
+HAL2VG_FORMAT3_CORES = 8
+
+# hal2vg's memory, as a multiple of the HAL's size: see export_vg
+HAL2VG_MEMORY_FACTOR = 10
+HAL2VG_FORMAT3_MEMORY_FACTOR = 6
+HAL2VG_LEGACY_MEMORY_FACTOR = 30
+
 def main():
     parser = Job.Runner.getDefaultArgumentParser()
     add_cactus_toil_options(parser)
@@ -566,7 +577,8 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
         # re-dispatches itself; hal2vg runs in the second pass
         vg_export_job = hal_job.addFollowOnJobFn(export_vg, hal_job.rv(), config_wrapper, doVG, doGFA, referenceEvents,
                                                  checkpointInfo=checkpointInfo, memory_override=cons_memory,
-                                                 vg_tag=RAW_VG_SUFFIX if chrom_name else '', walltime=cactus_walltime())
+                                                 vg_tag=RAW_VG_SUFFIX if chrom_name else '', max_cores=cons_cores,
+                                                 walltime=cactus_walltime())
         vg_file_id, gfa_file_id = vg_export_job.rv(0), vg_export_job.rv(1)
     else:
         vg_file_id, gfa_file_id = None, None
@@ -575,10 +587,12 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
 
 
 def export_vg(job, hal_id, config_wrapper, doVG, doGFA, referenceEvents, checkpointInfo=None, resource_spec = False,
-              memory_override=None, vg_tag=''):
+              memory_override=None, vg_tag='', max_cores=None):
     """ use hal2vg to convert the HAL to vg format.  vg_tag goes between the name and the .vg
-    extension when checkpointing to s3, to match how the file gets named when exported locally """
+    extension when checkpointing to s3, to match how the file gets named when exported locally.
+    On HAL format 3, hal2vg gets up to HAL2VG_FORMAT3_CORES threads, and at most max_cores """
 
+    hal_format3 = getOptionalAttrib(findRequiredNode(config_wrapper.xmlRoot, "hal"), "format", default="hdf5") == "3"
     if not resource_spec:
         # caller couldn't figure out the resrouces from hal_id promise.  do that
         # now and try again
@@ -587,9 +601,16 @@ def export_vg(job, hal_id, config_wrapper, doVG, doGFA, referenceEvents, checkpo
         # divide instead of splitting them in the pinch graph, as --legacyConversion still does (6.6-8.3x
         # on the 466-haplotype autosomes, so it keeps the 30x it had).  10x leaves 2.5x room on those
         # graphs, but the multiple grows with the number of haplotypes, so much larger pangenomes may
-        # need the minMemory floor below or --consMemory
+        # need the minMemory floor below or --consMemory.  On HAL format 3 (HPRC v2.1, oct9) hal2vg
+        # peaked lower, at 2.2-2.7x the HAL on chr1 and chr21 (77 and 16 GiB, against 109 and 21 GiB
+        # from the HDF5 HALs) and 1.3x on chrY, so 6x leaves at least 2.2x room there
         hal2vg_opts = getOptionalAttrib(findRequiredNode(config_wrapper.xmlRoot, "hal2vg"), "hal2vgOptions", default="")
-        hal2vg_factor = 30 if '--legacyConversion' in hal2vg_opts.split() else 10
+        if '--legacyConversion' in hal2vg_opts.split():
+            hal2vg_factor = HAL2VG_LEGACY_MEMORY_FACTOR
+        elif hal_format3:
+            hal2vg_factor = HAL2VG_FORMAT3_MEMORY_FACTOR
+        else:
+            hal2vg_factor = HAL2VG_MEMORY_FACTOR
         vg_memory = hal_id.size * hal2vg_factor if not memory_override else memory_override
         # optional floor from config: hal2vg memory is set from the alignment's cons_memory, which
         # for large unclipped graphs (eg cactus-panpatch reference-free, where a "chromosome" is a
@@ -598,8 +619,10 @@ def export_vg(job, hal_id, config_wrapper, doVG, doGFA, referenceEvents, checkpo
         # the result by --maxMemory so the floor can't make the job unschedulable
         min_memory = getOptionalAttrib(findRequiredNode(config_wrapper.xmlRoot, "hal2vg"), "minMemory",
                                        typeFn=int, default=0)
+        cores = max(1, min(HAL2VG_FORMAT3_CORES, max_cores or 1)) if hal_format3 else 1
         return job.addChildJobFn(export_vg, hal_id, config_wrapper, doVG, doGFA, referenceEvents, checkpointInfo,
                                  resource_spec = True, vg_tag=vg_tag,
+                                 cores=cores,
                                  disk=hal_id.size * 3,
                                  memory=cactus_clamp_memory(max(vg_memory, min_memory)),
                                  walltime=cactus_walltime(HAL2VG_SECS_PER_GB * hal_id.size / 1e9,
@@ -629,6 +652,8 @@ def export_vg(job, hal_id, config_wrapper, doVG, doGFA, referenceEvents, checkpo
         for referenceEvent in referenceEvents:
             ref_events += ',{}'.format(referenceEvent)
     hal2vg_opts += ['--refGenomes', ref_events]
+    if hal_format3 and int(job.cores) > 1 and '--threads' not in hal2vg_opts:
+        hal2vg_opts += ['--threads', str(int(job.cores))]
 
     vg_path = os.path.join(work_dir, "out.vg")
     cmd = ['hal2vg', hal_path] + hal2vg_opts
