@@ -6,7 +6,7 @@
 
 """
 import os, sys
-from argparse import ArgumentParser
+from argparse import ArgumentParser, SUPPRESS
 import xml.etree.ElementTree as ET
 import copy
 import hashlib
@@ -34,7 +34,7 @@ from cactus.shared.common import findRequiredNode
 from cactus.shared.common import makeURL, cactus_call, RoundedJob
 from cactus.shared.common import write_s3, has_s3, get_aws_region
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
-from cactus.pipeline.cactus_workflow import cons_core_scale
+from cactus.pipeline.cactus_workflow import cons_core_scale, hal_format
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
 
@@ -166,10 +166,10 @@ def main(toil_mode=False):
     parser.add_argument("--preprocessBatchSize", type=int, default=32, help="size (number of genomes) of preprocessing jobs")
     parser.add_argument("--halAppendBatchSize", type=int, default=50, help="size (number of genomes) of halAppendSubtree jobs (WDL-only)")
     parser.add_argument("--halOptions", type=str, default="--hdf5InMemory", help="options for every hal command")
-    parser.add_argument("--halFormat", choices=["hdf5", "3"], default="hdf5",
-                        help="Output HAL format: hdf5 (the default), or 3 (HAL format 3: each cactus-align writes "
-                        "its subproblem in format 3, and one hal merge, in place of the halAppendSubtree "
-                        "chain, makes the alignment)")
+    # HAL format 3 is opted into in the config (<hal format="3">); this overrides it, for testing.
+    # With format 3, each cactus-align writes its subproblem in format 3, and one hal merge, in
+    # place of the halAppendSubtree chain, makes the alignment
+    parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None, help=SUPPRESS)
     parser.add_argument("--cactusOptions", type=str, default="", help="options for every cactus command")
     parser.add_argument("--preprocessOnly", action="store_true", help="only decompose into preprocessor and cactus jobs")
     parser.add_argument("--maskMode", 
@@ -486,6 +486,10 @@ def cactusPrepare(options):
     seqFile = SeqFile(options.seqFile)
     configNode = ET.parse(options.configFile).getroot()
     config = ConfigWrapper(configNode)
+    # the HAL format, from the config unless --halFormat says otherwise: it decides how the
+    # subproblems are joined
+    if not options.halFormat:
+        options.halFormat = hal_format(configNode)
     if options.hdf5Codec:
         options.cactusOptions += ' --hdf5Codec {}'.format(options.hdf5Codec)
     options.gpu_preprocessor = options.gpu and config.getPreprocessorActive('lastzRepeatMask')

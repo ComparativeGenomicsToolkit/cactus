@@ -529,10 +529,16 @@
 	<!-- buildHal: toggle creation of output hal alignment [1=enabled] -->
 	<!-- buildFasta: toggle creation of output fasta files [1=enabled] -->
 	<!-- hdf5Codec: HDF5 compression codec for hal output: deflate, lz4, zstd, none -->
+	<!-- format: the HAL format written: hdf5, or 3 for HAL format 3 (a manifest, and for each genome
+	     its branch to its parent and its DNA as .2bit, in one .hal file).  Format 3 is new: "3" opts in,
+	     for cactus, cactus-align, cactus-prepare and cactus-pangenome.  hal2vg and the hal commands
+	     read it; the old HAL tools (halStats, hal2maf, ...) do not.  hal convert turns either format
+	     into the other -->
 	<hal
 		buildHal="1"
 		buildFasta="1"
 		hdf5Codec="deflate"
+		format="hdf5"
 	>
 	</hal>
 	<!-- cactus-graphmap options -->

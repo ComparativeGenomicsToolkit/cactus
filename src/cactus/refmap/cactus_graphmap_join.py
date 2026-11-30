@@ -224,6 +224,8 @@ MERGE_HAL_SECS_PER_GB = 110
 # GB of chromosome HALs, and its memory at most.  On the 25 chromosome HALs of HPRC v2.1 (oct9, 466
 # haplotypes) it wrote the 395 GB alignment in 3,180 s on 8 threads (8 s/GB, bound by writing) and
 # peaked at 2.4 GiB, against 46.7 ks for halMergeChroms and 2.5 ks of halRemoveGenome before it
+# (yeast's 16 chromosomes, a few MB each, took 82 MB: cactus_clamp_memory's floor, --defaultMemory,
+# keeps the request above that)
 MERGE_HAL3_CORES = 8
 MERGE_HAL3_SECS_PER_GB = 20
 MERGE_HAL3_MEMORY = 16 * 1024**3
@@ -1130,7 +1132,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         hal_merge_job = job.addChildJobFn(merge_hal, options, config, hal_ids,
                                           cores = min(options.indexCores, MERGE_HAL3_CORES) if hal3 else 1,
                                           disk=sum(f.size for f in hal_ids) * 2,
-                                          memory=min(merge_memory, MERGE_HAL3_MEMORY) if hal3 else merge_memory,
+                                          memory=cactus_clamp_memory(min(merge_memory, MERGE_HAL3_MEMORY)) if hal3 else merge_memory,
                                           walltime=scaled_walltime(MERGE_HAL3_SECS_PER_GB if hal3 else MERGE_HAL_SECS_PER_GB,
                                                                    sum(f.size for f in hal_ids)))
         hal_id_dict = hal_merge_job.rv()

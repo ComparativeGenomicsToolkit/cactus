@@ -40,6 +40,7 @@ from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
 from cactus.shared.common import cactus_cpu_count
 from cactus.progressive.cactus_prepare import human2bytesN
+from cactus.pipeline.cactus_workflow import hal_format
 
 from cactus.paf.last_scoring import last_train_enabled
 from cactus.refmap.cactus_minigraph import minigraph_construct_workflow, minigraph_construct_batch_workflow
@@ -127,9 +128,8 @@ def pangenome_options(parser):
                         "its HAL is still identical (modulo soft-masking) to the sequence that was "
                         "aligned. Costs one extra pass over each alignment; cactus-validate runs the "
                         "same check by hand later.")
-    parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None,
-                        help="HAL format of the chromosome alignments and the full one: hdf5 (the "
-                        "default), or 3 (HAL format 3, joined by one hal merge --union)")
+    # HAL format 3 is opted into in the config (<hal format="3">); this overrides it, for testing
+    parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None, help=SUPPRESS)
 
     # cactus-graphmap options
     parser.add_argument("--collapseRefPAF", help ="Incorporate given reference self-alignments in PAF format")
@@ -326,6 +326,10 @@ def main():
             # from here on options.lastTrain is the config's say, not the deprecated flag's.
             # --scoresFile turns it off, as a trained model would only be overridden by it
             options.lastTrain = last_train_enabled(options, config_node)
+            # the HAL format, from the config unless --halFormat says otherwise: the join sizes
+            # and runs its merge by it
+            if not getattr(options, 'halFormat', None):
+                options.halFormat = hal_format(config_node)
             graph_event = getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName", default="_MINIGRAPH_")
 
             # load the seqfile

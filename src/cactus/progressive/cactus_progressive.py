@@ -14,7 +14,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 import timeit
-from argparse import ArgumentParser
+from argparse import ArgumentParser, SUPPRESS
 from base64 import b64encode
 
 from toil.lib.bioio import getTempFile
@@ -510,9 +510,8 @@ def main():
                         action='store_true')
     parser.add_argument("--branchScale", type=float, default=1.0,
                         help="Scale branch lengths by this factor to adjust alignment sensitivity (e.g., 2.0 = treat branches as 2x longer, more sensitive).  Ancestral reconstruction uses the scaled lengths too")
-    parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None,
-                        help="Output HAL format: hdf5 (the default), or 3 (HAL format 3: each subproblem "
-                        "is written as a fragment and one hal merge makes the alignment)")
+    # HAL format 3 is opted into in the config (<hal format="3">); this overrides it, for testing
+    parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None, help=SUPPRESS)
     parser.add_argument("--hdf5Codec", choices=["deflate", "lz4", "zstd", "none"], default=None,
                         help="HDF5 compression codec for HAL output (overrides config XML, default=deflate)")
     parser.add_argument("--validate", action="store_true",
