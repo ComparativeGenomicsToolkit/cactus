@@ -571,7 +571,7 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
         paf_was_filtered = del_filter_job.rv(2)
         prev_job = del_filter_job
 
-    # make each haplotype's mappings one-to-one on the graph (off unless <graphmap PAFOneToOneFilter>).
+    # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default).
     # last of the filters here, so that it judges the lines the others kept, and before the
     # self-alignments are merged in, which are none of its business
     one_to_one_opts = one_to_one_filter_options(config.xmlRoot, options.reference, graph_event)
@@ -740,7 +740,7 @@ def check_one_to_one_filter_tool(config_node):
     if '--margin' not in usage:
         raise RuntimeError('<graphmap PAFOneToOneFilter="1"> needs paf-one-to-one, which the installed cactus-gfa-tools '
                            'does not have: the commit pinned in build-tools/downloadPangenomeTools must be at or after '
-                           'the one adding it')
+                           'the one adding it (PAFOneToOneFilter="0" turns the filter off)')
 
 # Seconds per GB of PAF for paf-one-to-one, which reads its input twice and the contested lines a
 # third time: 9-11 s (and 0.5 GB of memory) on the 1.1-1.3 GB per-chromosome PAFs of a 464-haplotype

@@ -263,7 +263,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools.git
 cd cactus-gfa-tools
-git checkout f05335b47042cecab95781754a61dddd9ab95f35
+git checkout 8174ba191966c86e8a4b8727a84a203bf06ada3e
 make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd paf2lastz | grep so | wc -l) -eq 0 ]]
 then

@@ -413,13 +413,13 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         self.assertEqual(self.commands(root)[1:], (None, None))
 
     def test_one_to_one_filter(self):
-        # off by default, and for a config from before the attribute existed
-        root = self.config()
+        # off at 0, and for a config from before the attribute existed
+        root = self.config(PAFOneToOneFilter='0')
         self.assertIsNone(one_to_one_filter_options(root, 'S288C'))
         del root.find('graphmap').attrib['PAFOneToOneFilter']
         self.assertIsNone(one_to_one_filter_options(root, 'S288C'))
-        # on: the margin, the graph's nodes as the only targets that take part, the reference left alone
-        root = self.config(PAFOneToOneFilter='1')
+        # on by default: the margin, the graph's nodes as the only targets that take part, the reference left alone
+        root = self.config()
         self.assertEqual(one_to_one_filter_options(root, 'S288C'),
                          ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
         self.assertEqual(one_to_one_filter_options(root), ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
