@@ -2754,8 +2754,8 @@ class TestCase(unittest.TestCase):
         self.assertEqual((rows[bed_chroms[1]]['targets'], rows[bed_chroms[1]]['realigned']), ('0', '0'))
 
         # the realigned graph depends on the input and the config alone: the same join with half the
-        # realign workers and, where the machine has the memory, jobs started with enough of it that none
-        # needs to start again, writes the same regions, packages and alignments, and the same graph
+        # realign workers and, where the machine has the memory, more of it for the regions realign aligns
+        # at once, writes the same regions, packages and alignments, and the same graph
         from toil import physicalMemory
         again_path = os.path.join(self.tempDir, 'pgrealign-bed-again')
         resources = ['--maxCores', '4', '--indexCores', '2']

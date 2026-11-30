@@ -483,7 +483,7 @@ Things to know:
 
 * Only a reference contig that has one whole path in a chromosome graph is realigned. A graph without one, such as an unplaced bin, passes through unchanged.
 * A region is left as it is when it is too big for realign's limits (`--max-cells` and `--max-work`), or when one of its alleles is unrelated to the others or reversed against them, as at an inversion or a non-homologous structural variant. Each chromosome's skipped regions are counted in a warning.
-* realign's limits are sizes of the alignment, not of the machine, so the same regions are realigned the same way whatever the machine and its memory. A job with too little memory for its largest region starts again with enough (up to 140 GiB for human graphs), and the run stops if it cannot get it.
+* realign's limits are sizes of the alignment, not of the machine, so the same regions are realigned the same way whatever the machine and its memory. Each chromosome's alignments run in a job of their own, which asks for the memory, cores and time that pgrealign's plan of them gives: memory for twice its largest region (up to about 125 GiB for human graphs), or as much of that as `--maxMemory` allows, and as many of `--indexCores` as its regions keep busy within it. The run stops if `--maxMemory` does not allow for the largest region.
 * Clipping can come out slightly differently, as it judges sequence aligned by the nodes it shares with the minigraph paths, which realignment changes.
 * It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options, and it has not been tried with `--collapse`.
 
