@@ -52,6 +52,7 @@ from cactus.preprocessor.checkPreprocessedSequence import iter_fasta_stream
 from cactus.preprocessor.checkPreprocessedSequence import preprocessed_fasta_id
 from cactus.preprocessor.checkPreprocessedSequence import sequence_checksum
 from cactus.progressive.cactus_prepare import human2bytesN
+from cactus.progressive.cactus_prepare import is_hal_format3
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.progressive.seqFile import SeqFile
 from cactus.shared.common import cactus_call
@@ -218,9 +219,14 @@ def read_read_only(job, file_id, path):
     return path
 
 
+def _stats_command(hal_path):
+    """halStats, or for HAL format 3 `hal stats`, which prints the same."""
+    return ['hal', 'stats'] if is_hal_format3(hal_path) else ['halStats']
+
+
 def hal_genomes(hal_path):
     """Every genome in the alignment, ancestors included."""
-    return cactus_call(parameters=['halStats', '--genomes', hal_path],
+    return cactus_call(parameters=_stats_command(hal_path) + ['--genomes', hal_path],
                        check_output=True).split()
 
 
@@ -233,11 +239,12 @@ def hal_summary(hal_path):
     are the only per-genome size available before anything is fetched: with a
     seqfile full of URLs there is no local file to measure.
     """
-    output = cactus_call(parameters=['halStats', hal_path], check_output=True)
+    output = cactus_call(parameters=_stats_command(hal_path) + [hal_path], check_output=True)
     tree_string, info = None, {}
     for line in output.splitlines():
         line = line.strip()
-        if not line or line.startswith('hal v'):
+        # the first line is the version: "hal v2.2", or "hal format 3"
+        if not line or line.startswith('hal v') or line.startswith('hal format'):
             continue
         if tree_string is None and line.endswith(';'):
             tree_string = line
@@ -278,7 +285,7 @@ def hal_records(hal_path, genome, work_dir, lengths_only=False, job_memory=None)
     """Digest one genome as the HAL actually holds it."""
     if lengths_only:
         records = []
-        sizes = cactus_call(parameters=['halStats', '--chromSizes', genome, hal_path],
+        sizes = cactus_call(parameters=_stats_command(hal_path) + ['--chromSizes', genome, hal_path],
                             check_output=True)
         for line in sizes.splitlines():
             fields = line.split('\t')
@@ -288,10 +295,12 @@ def hal_records(hal_path, genome, work_dir, lengths_only=False, job_memory=None)
 
     # hal2fasta only streams, so this goes through a file rather than into the
     # digest directly: cactus_call has no way to hand back a pipe, and buffering
-    # a genome in memory is worse than spending the scratch space
+    # a genome in memory is worse than spending the scratch space.  HAL format 3's
+    # `hal fasta` writes the same fasta
     fa_path = os.path.join(work_dir, 'hal_genome.fa')
+    fasta = ['hal', 'fasta'] if is_hal_format3(hal_path) else ['hal2fasta']
     try:
-        cactus_call(parameters=['hal2fasta', '--lineWidth', _LINE_WIDTH, hal_path, genome],
+        cactus_call(parameters=fasta + ['--lineWidth', _LINE_WIDTH, hal_path, genome],
                     outfile=fa_path, job_memory=job_memory)
         with open(fa_path, 'rb') as handle:
             return digest_stream(handle, fa_path)

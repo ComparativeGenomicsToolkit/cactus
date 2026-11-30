@@ -286,11 +286,19 @@ def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=Non
             # genome's .hgn is rewritten
             cactus_call(parameters=["hal", "update", "--inPlace", "--removeDupes", acyclicEvent, hal_path],
                         job_memory=job.memory)
+        # --validate: the files and their structure (hal validate), then every genome against
+        # the sequence that was aligned, failing from a follow-on as for HDF5 below
+        problems = []
         if validate:
             cactus_call(parameters=["hal", "validate", hal_path])
-        if checkpointInfo:
+            problems = validate_hal_export(job, hal_path, work_dir, mc_tree, root_node, seq_id_map)
+        if checkpointInfo and not problems:
             write_s3(hal_path, checkpointInfo[1], region=checkpointInfo[0])
-        return job.fileStore.writeGlobalFile(hal_path)
+        hal_id = job.fileStore.writeGlobalFile(hal_path)
+        if problems:
+            job.addFollowOnJobFn(fail_hal_validation, os.path.basename(hal_path), problems,
+                                 walltime=cactus_walltime())
+        return hal_id
 
     if not has_resources:
         fa_file_ids = []

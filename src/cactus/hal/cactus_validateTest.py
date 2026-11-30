@@ -317,6 +317,50 @@ class TestCase(unittest.TestCase):
         changed = [(n, substitute(s)) for n, s in self.records]
         self.assertEqual([], self.check(changed, lengths_only=True))
 
+    # HAL format 3 is read with `hal stats` and `hal fasta` instead of halStats and hal2fasta
+
+    def stubCalls(self, format3, output):
+        """Make the HAL look like format 3 (or not), and every command print output.
+        Returns the list the commands run are added to."""
+        calls = []
+        originals = (cactus_validate.is_hal_format3, cactus_validate.cactus_call)
+        cactus_validate.is_hal_format3 = lambda hal_path: format3
+
+        def call(parameters, check_output=False, outfile=None, job_memory=None):
+            calls.append(parameters)
+            if outfile:
+                with open(outfile, 'w') as fh:
+                    fh.write(output)
+            return output
+        cactus_validate.cactus_call = call
+        self.addCleanup(setattr, cactus_validate, 'is_hal_format3', originals[0])
+        self.addCleanup(setattr, cactus_validate, 'cactus_call', originals[1])
+        return calls
+
+    def testFormat3Summary(self):
+        # hal stats names its format on the first line and has more columns than halStats
+        calls = self.stubCalls(True, 'hal format 3\n(a:1,b:1)Anc0;\n\n'
+                               'GenomeName, NumChildren, Length, NumSequences, NumRuns, GenomeFileBytes, DnaBytes\n'
+                               'Anc0, 2, 10, 1, 0, 50, 5\na, 0, 8, 1, 3, 60, 4\nb, 0, 9, 2, 3, 70, 5\n')
+        tree, info = cactus_validate.hal_summary('aln.hal')
+        self.assertEqual(['hal', 'stats', 'aln.hal'], calls[0])
+        self.assertEqual({'Anc0': (10, False), 'a': (8, True), 'b': (9, True)}, info)
+
+    def testFormat3Commands(self):
+        calls = self.stubCalls(True, 'a b\n')
+        self.assertEqual(['a', 'b'], cactus_validate.hal_genomes('aln.hal'))
+        self.assertEqual(['hal', 'stats', '--genomes', 'aln.hal'], calls[-1])
+        calls = self.stubCalls(True, 'chr1\t5000\n')
+        self.assertEqual([('chr1', 5000, 0)],
+                         cactus_validate.hal_records('aln.hal', 'a', self.tempDir, lengths_only=True))
+        self.assertEqual(['hal', 'stats', '--chromSizes', 'a', 'aln.hal'], calls[-1])
+        calls = self.stubCalls(True, '>chr1\nACGT\n')
+        self.assertEqual(1, len(cactus_validate.hal_records('aln.hal', 'a', self.tempDir)))
+        self.assertEqual(['hal', 'fasta', '--lineWidth'], calls[-1][:3])
+        calls = self.stubCalls(False, '>chr1\nACGT\n')
+        cactus_validate.hal_records('aln.hal', 'a', self.tempDir)
+        self.assertEqual('hal2fasta', calls[-1][0])
+
 
 if __name__ == '__main__':
     unittest.main()
