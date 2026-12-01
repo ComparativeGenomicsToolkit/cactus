@@ -657,9 +657,10 @@
 	<!-- haplOptions: options to vg haplotypes as used to make haplotype sampling index -->
 	<!-- vcfwaveOptions: options to pass to vcfwave (from vcflib) -->
 	<!-- vcfwaveChunkLines: number of VCF lines to send to each vcfwave job (use <= 0 to disable chunking) -->
-	<!-- vcfwaveNorm: run bcftools norm -f (left shift) after vcfwave -->
-	<!-- bcftoolsNorm: Run bcftools norm -f (left shifting) on (non-raw, non-wave) VCF output (may result in overlapping variants) -->
-	<!-- mergeDuplicatesOptions: Run merge_duplicates script with these options (empty string means default options) after bcftools norm to prevent multiple entries at the same position.  If "0", merge_duplicates will not be run.  This applies to normalization as toggled by vcfwaveNorm and/or bctoolsNorm (and is ever run after bcftools norm) -->
+	<!-- vcfwaveNorm: left-align indels with vcfleftshift after vcfwave (like bcftools norm -f, but never moving an indel onto or across another variant on one of its haplotypes) -->
+	<!-- bcftoolsNorm: left-align indels with vcfleftshift on the (non-raw, non-wave) VCF output -->
+	<!-- mergeDuplicatesOptions: Run merge_duplicates script with these options (empty string means default options) after left-alignment to prevent multiple entries at the same position.  If "0", merge_duplicates will not be run.  This applies to normalization as toggled by vcfwaveNorm and/or bcftoolsNorm (and is only ever run after left-alignment) -->
+	<!-- vcfJoinMultiallelic: how normalization (vcfwaveNorm and/or bcftoolsNorm) joins its biallelic records back into multiallelic ones at the end.  "sameref" joins the records at a position that share a REF, so no allele is padded, but a position can have several records (deletions of different lengths, say).  "any" (bcftools norm -m +any) joins every record at a position into one, padding each allele to the longest REF there, so a SNP or small indel starting where a long deletion does is written as kilobases of REF and ALT.  "both" (bcftools norm -m +both) joins SNPs and indels separately.  "none" leaves the records biallelic -->
 	<!-- filterAC0: sometimes vg deconstruct will report "conflict" sites where there are no alt genotypes found.  Setting this flag to 1 will filter these out: a site with no carried allele at all is dropped, and any allele nothing carries is trimmed off the sites that remain, so a big bubble is reported with just the alleles its samples actually take.  Never applies to .raw.vcf.gz, which keeps every traversal the graph has -->
 	<!-- pgrealignCatalogOptions: options to pgrealign catalog, which finds each chromosome's tandem repeats on its reference path when the pgrealign option is given no targets.  It always runs pgrealign's trfind, for periods of 7 to 2000 bp.  The default also runs strf, through pgrealign catalog's strf option naming the binary strf: pgrealign's reimplementation of the part of TRF that RepeatMasker uses to find simple repeats, for the shorter periods.  To run TRF itself instead, give its trf option naming a TRF binary in place of the strf option -->
 	<!-- pgrealignRegionsOptions: options to pgrealign regions (pad, max-span), which anchors each target between two snarl boundary nodes of the reference -->
@@ -693,6 +694,7 @@
 		 vcfwaveNorm="1"
 		 bcftoolsNorm="0"
 		 mergeDuplicatesOptions=""
+		 vcfJoinMultiallelic="sameref"
 		 filterAC0="1"
 		 minGrefLen="50"
 		 pgrealignCatalogOptions="--strf strf"
