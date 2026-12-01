@@ -30,6 +30,7 @@ import shlex
 from toil.realtimeLogger import RealtimeLogger
 
 from cactus.shared.common import cactus_call
+from cactus.shared.common import hal_stats_command, is_hal_format3
 
 
 # One sequential taffy pass over a MAF, as seconds plus seconds per GB.  Fitted to the 94
@@ -71,8 +72,9 @@ def taffy_index_job(job, maf_id, maf_basename):
 
 
 def get_ref_sequence_lengths(hal_path, ref_genome):
-    """ Run halStats --sequenceStats and return {contig: length}. """
-    res = cactus_call(parameters=['halStats', hal_path, '--sequenceStats', ref_genome],
+    """ Run halStats --sequenceStats (hal stats for HAL format 3) and return {contig: length}.
+    Both print the sequence's name and length first. """
+    res = cactus_call(parameters=hal_stats_command(hal_path) + [hal_path, '--sequenceStats', ref_genome],
                       check_output=True)
     lengths = {}
     for line in res.strip().split('\n')[1:]:
@@ -96,7 +98,17 @@ def get_aligned_ref_contigs(hal_path, ref_genome):
     can align to its descendants, which this does not see). For a parentless
     genome (the HAL root) halAlignedExtract exits 0 with empty output — it does
     not error — so this would return an empty set; callers must guard against
-    that too. """
+    that too.  On HAL format 3, hal stats --sequenceStats counts each sequence's bases
+    aligned to the parent (its fourth column), which gives the same set at no cost. """
+    if is_hal_format3(hal_path):
+        res = cactus_call(parameters=['hal', 'stats', hal_path, '--sequenceStats', ref_genome],
+                          check_output=True)
+        aligned = set()
+        for line in res.strip().split('\n')[1:]:
+            toks = [tok.strip() for tok in line.split(',')]
+            if len(toks) == 4 and toks[3].isdigit() and int(toks[3]) > 0:
+                aligned.add(toks[0])
+        return aligned
     res = cactus_call(parameters=[['halAlignedExtract', hal_path, ref_genome],
                                   ['awk', '!seen[$1]++{print $1}']],
                       check_output=True)

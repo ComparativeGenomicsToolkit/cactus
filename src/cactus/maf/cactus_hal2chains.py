@@ -16,6 +16,7 @@ from operator import itemgetter
 from cactus.progressive.seqFile import SeqFile
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
+from cactus.shared.common import hal_stats_command, hal_fasta_command, is_hal_format3, check_hal_importable
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
@@ -140,12 +141,20 @@ def main():
         logger.info('Using default batch count of 1')
         options.batchCount = 1
 
+    # HAL format 3 (read with the hal commands; halSynteny reads hal liftover's PSL) has no
+    # --inMemory: it reads what it needs.  An unpacked format 3 directory cannot be imported
+    check_hal_importable(options.halFile)
+    if options.inMemory and os.path.isfile(options.halFile) and is_hal_format3(options.halFile):
+        logger.warning('--inMemory has no effect on a HAL format 3 alignment: ignoring it')
+        options.inMemory = False
+
     # a bad --coalescenceLimit is otherwise only caught after the job store is made and the HAL
     # imported, so check the genomes against a local HAL now.  hal2chains_get_genomes checks
     # again for a remote HAL, or with singularity, whose image is only imported in the Toil context
     if options.coalescenceLimit and not options.restart and os.path.isfile(options.halFile) and \
        os.environ.get("CACTUS_BINARIES_MODE") != "singularity":
-        tree_str = cactus_call(parameters=['halStats', options.halFile, '--tree'], check_output=True).strip()
+        tree_str = cactus_call(parameters=hal_stats_command(options.halFile) + [options.halFile, '--tree'],
+                               check_output=True).strip()
         check_genomes(ConfigWrapper(ET.parse(options.configFile).getroot()), options, tree_str)
 
     # Mess with some toil options to create useful defaults.
@@ -236,7 +245,7 @@ def hal2chains_get_genomes(job, config, options, hal_id):
     hal_path = os.path.join(work_dir, os.path.basename(options.halFile.replace(' ', '.')))
     RealtimeLogger.info("Reading HAL file from job store to {}".format(hal_path))    
     job.fileStore.readGlobalFile(hal_id, hal_path)
-    tree_str = cactus_call(parameters=['halStats', hal_path, '--tree'], check_output=True).strip()
+    tree_str = cactus_call(parameters=hal_stats_command(hal_path) + [hal_path, '--tree'], check_output=True).strip()
     leaf_genomes = check_genomes(config, options, tree_str)
 
     # Distances between all pairs of nodes
@@ -461,6 +470,9 @@ def hal2chains_chrom_info_batch(job, config, options, hal_id, batch_genomes):
     RealtimeLogger.info("Reading HAL file from job store to {}".format(hal_path))
     job.fileStore.readGlobalFile(hal_id, hal_path)
     hal_base = os.path.basename(hal_path)
+    # halStats and hal2fasta, or for HAL format 3 hal stats and hal fasta, which print the same
+    stats = ' '.join(hal_stats_command(hal_path))
+    fasta = ' '.join(hal_fasta_command(hal_path))
 
     cmds = []
     for g in batch_genomes:
@@ -469,10 +481,10 @@ def hal2chains_chrom_info_batch(job, config, options, hal_id, batch_genomes):
         tbit = '{}.2bit'.format(g)
         err = '{}.chrominfo.stderr'.format(g)
         cmd = ('set -eo pipefail && '
-               "halStats {hal} --chromSizes {g} > {sizes} && "
+               "{stats} {hal} --chromSizes {g} > {sizes} && "
                "awk '{{print $1\"\\t0\\t\"$2}}' {sizes} > {bed} && "
-               "hal2fasta {hal} {g} | faToTwoBit stdin {tbit}"
-               ).format(hal=hal_base, g=g, sizes=sizes, bed=bed, tbit=tbit)
+               "{fasta} {hal} {g} | faToTwoBit stdin {tbit}"
+               ).format(stats=stats, fasta=fasta, hal=hal_base, g=g, sizes=sizes, bed=bed, tbit=tbit)
         cmd += ' 2> {}'.format(err)
         cmds.append(cmd)
 
@@ -597,6 +609,9 @@ def hal2chains_batch(job, config, options, hal_id, batch_pairs, batch_chrom_info
     RealtimeLogger.info("Reading HAL file from job store to {}".format(hal_path))
     job.fileStore.readGlobalFile(hal_id, hal_path)
     hal_base = os.path.basename(hal_path)
+    # HAL format 3: hal liftover in place of halLiftover (the same aligned pairs; PSL blocks are cut
+    # only where the alignment changes, not at HAL's segment boundaries), and halSynteny on its PSL
+    format3 = is_hal_format3(hal_path)
 
     # pull down the per-genome chrom-info files (beds and 2bits) — one copy per unique genome
     for g, info in batch_chrom_info.items():
@@ -613,7 +628,15 @@ def hal2chains_batch(job, config, options, hal_id, batch_pairs, batch_chrom_info
         distance = batch_distances[(q, t)]
         gap = 'medium' if distance < options.linearGapThreshold else 'loose'
 
-        if options.useHalSynteny:
+        if options.useHalSynteny and format3:
+            first = ('hal liftover {hal} {q} {q}.bed {t} /dev/stdout --outPSL | '
+                     'halSynteny --alignmentIsPsl /dev/stdin /dev/stdout --queryGenome {q} --targetGenome {t}'
+                     ).format(hal=hal_base, q=q, t=t)
+            if options.maxAnchorDistance:
+                first += ' --maxAnchorDistance {}'.format(options.maxAnchorDistance)
+            if options.minBlockSize:
+                first += ' --minBlockSize {}'.format(options.minBlockSize)
+        elif options.useHalSynteny:
             first = 'halSynteny {hal} /dev/stdout --queryGenome {q} --targetGenome {t}'.format(hal=hal_base, q=q, t=t)
             if options.inMemory:
                 first += ' --inMemory'
@@ -622,8 +645,9 @@ def hal2chains_batch(job, config, options, hal_id, batch_pairs, batch_chrom_info
             if options.minBlockSize:
                 first += ' --minBlockSize {}'.format(options.minBlockSize)
         else:
-            first = 'halLiftover {hal} {q} {q}.bed {t} /dev/stdout --outPSL'.format(hal=hal_base, q=q, t=t)
-            if options.inMemory:
+            first = '{liftover} {hal} {q} {q}.bed {t} /dev/stdout --outPSL'.format(
+                liftover='hal liftover' if format3 else 'halLiftover', hal=hal_base, q=q, t=t)
+            if options.inMemory and not format3:
                 first += ' --inMemory'
             if options.coalescenceLimit:
                 first += ' --coalescenceLimit {}'.format(options.coalescenceLimit)

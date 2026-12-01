@@ -37,6 +37,8 @@ from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_o
 from cactus.pipeline.cactus_workflow import cons_core_scale, hal_format
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+# is_hal_format3 is imported from here too
+from cactus.shared.common import HAL3_PACK_MAGIC, is_hal_format3
 
 from toil.job import Job
 from toil.common import Toil
@@ -102,19 +104,9 @@ HAL_APPEND_STAGING_SECS_PER_SUBTREE = 120
 # result, so it is bound by I/O -- about 2 h for a terabyte at 150 MB/s.
 HAL_MERGE_SECS = 7200
 
-# the first bytes of a HAL format 3 alignment packed as one file
-HAL3_PACK_MAGIC = b'\x89HAL\r\n\x1a\n'
-
 def hal_format_opt(options):
     """ the option that passes --halFormat on to cactus-align (or cactus) """
     return ' --halFormat 3' if getattr(options, 'halFormat', None) == "3" else ''
-
-def is_hal_format3(path):
-    """ whether the (local) alignment at path is HAL format 3, a pack or a directory """
-    if os.path.isdir(path):
-        return os.path.isfile(os.path.join(path, 'manifest'))
-    with open(path, 'rb') as f:
-        return f.read(len(HAL3_PACK_MAGIC)) == HAL3_PACK_MAGIC
 
 def hal_merge(out_path, in_paths, config_path):
     """ HAL format 3: stitch the subproblems' alignments (the root's first) into one.  Each

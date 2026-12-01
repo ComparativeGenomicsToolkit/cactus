@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
+from cactus.shared.common import hal_stats_command, is_hal_format3, check_hal_importable
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
@@ -324,6 +325,10 @@ def main():
     # below. Remote HAL URLs are deferred to phast_setup (which validates
     # again as defense-in-depth).
     cli_mc_tree = None
+    # a local HAL's format decides which hal tools the workers need (HAL format 3: hal, for
+    # halStats and halAlignedExtract).  An unpacked format 3 directory cannot be imported
+    check_hal_importable(options.halFile)
+    options.halFormat = "3" if os.path.isfile(options.halFile) and is_hal_format3(options.halFile) else None
     if (options.root or options.subtree) and os.path.isfile(options.halFile):
         cli_mc_tree, _ = _parse_hal_tree(options.halFile)
     if options.root and cli_mc_tree is not None:
@@ -647,7 +652,7 @@ def _parse_hal_tree(hal_path):
     """ Parse the HAL tree into a MultiCactusTree. Returns the parsed tree. """
     from sonLib.nxnewick import NXNewick
     from cactus.progressive.multiCactusTree import MultiCactusTree
-    tree_str = cactus_call(parameters=['halStats', hal_path, '--tree'],
+    tree_str = cactus_call(parameters=hal_stats_command(hal_path) + [hal_path, '--tree'],
                            check_output=True).strip()
     return MultiCactusTree(NXNewick().parseString(tree_str, addImpliedRoots=False)), tree_str
 
@@ -962,6 +967,7 @@ def phast_check_tools(job, options):
         'modFreqs': 'phast (build-tools/downloadPhast)',
         'taffy':    'taffy (submodules/taffy or build-tools)',
         'halStats': 'hal (submodules/hal)',
+        'hal':      'hal, with HAL format 3 (submodules/hal)',
         'mafDuplicateFilter': 'maftools (build-tools/downloadMafTools)',
         'wigToBigWig': 'UCSC tools '
                        '(https://hgdownload.soe.ucsc.edu/admin/exe/linux.x86_64/wigToBigWig)',
@@ -975,7 +981,8 @@ def phast_check_tools(job, options):
         'bgzip':    'htslib (apt-get install tabix / brew install htslib)',
     }
 
-    required = ['phyloFit', 'phyloP', 'msa_view', 'taffy', 'halStats',
+    required = ['phyloFit', 'phyloP', 'msa_view', 'taffy',
+                'hal' if getattr(options, 'halFormat', None) == "3" else 'halStats',
                 'mafDuplicateFilter', 'parallel', 'bgzip']
     if options.modFreqs:
         required.append('modFreqs')
@@ -1027,7 +1034,7 @@ def phast_setup(job, options, hal_id):
         raise RuntimeError('No sequences found for refGenome {} in {}'.format(
             options.refGenome, options.halFile))
 
-    species_list = cactus_call(parameters=['halStats', '--genomes', hal_path],
+    species_list = cactus_call(parameters=hal_stats_command(hal_path) + ['--genomes', hal_path],
                                check_output=True).strip().split()
     mc_tree, tree_str = _parse_hal_tree(hal_path)
 
@@ -1099,7 +1106,8 @@ def phast_setup(job, options, hal_id):
                'so the following HAL genomes would all be treated as one species:']
         for canonical, originals in sorted(bad.items()):
             msg.append('  {!r}  <-  {}'.format(canonical, ', '.join(sorted(originals))))
-        msg.append('Rename the offending genomes in the HAL (e.g. via halRenameGenomes) so they '
+        msg.append('Rename the offending genomes in the HAL (with halRenameGenomes, or for HAL format 3 '
+                   'hal update --rename) so they '
                    'differ before the first ".", then re-run.')
         raise RuntimeError('\n'.join(msg))
 

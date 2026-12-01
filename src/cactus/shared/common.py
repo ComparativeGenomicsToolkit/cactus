@@ -52,6 +52,33 @@ _log = logging.getLogger(__name__)
 
 subprocess._has_poll = False
 
+# the first bytes of a HAL format 3 alignment packed as one file
+HAL3_PACK_MAGIC = b'\x89HAL\r\n\x1a\n'
+
+def is_hal_format3(path):
+    """ whether the (local) alignment at path is HAL format 3, a pack or a directory """
+    if os.path.isdir(path):
+        return os.path.isfile(os.path.join(path, 'manifest'))
+    with open(path, 'rb') as f:
+        return f.read(len(HAL3_PACK_MAGIC)) == HAL3_PACK_MAGIC
+
+def hal_stats_command(hal_path):
+    """ halStats, or for a HAL format 3 alignment `hal stats`, which takes halStats's options and
+    prints what it does (the summary's first line is "hal format 3" instead of "hal v2.2") """
+    return ['hal', 'stats'] if is_hal_format3(hal_path) else ['halStats']
+
+def check_hal_importable(hal_path):
+    """ Toil imports single files, so a HAL format 3 alignment unpacked as a directory cannot be
+    an input: raise a RuntimeError saying how to pack it """
+    if '://' not in hal_path and os.path.isdir(hal_path):
+        raise RuntimeError('{} is a directory (a HAL format 3 alignment unpacked): pack it into one '
+                           'file first, with hal pack {} <file>'.format(hal_path, hal_path))
+
+def hal_fasta_command(hal_path):
+    """ hal2fasta, or for a HAL format 3 alignment `hal fasta`, which takes hal2fasta's
+    arguments and options (<alignment> <genome>, --lineWidth, ...) and writes the same FASTA """
+    return ['hal', 'fasta'] if is_hal_format3(hal_path) else ['hal2fasta']
+
 def cactus_cpu_count():
     """ try the more cluster-friendly cpu counter before reverting to toil's
     https://github.com/ComparativeGenomicsToolkit/cactus/issues/820

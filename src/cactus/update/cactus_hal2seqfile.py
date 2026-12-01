@@ -34,12 +34,15 @@ from cactus.shared.common import setupBinaries, importSingularityImage, cactus_w
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
 from cactus.shared.common import makeURL, cactus_call, cactus_clamp_memory, pangenome_file_name
+from cactus.shared.common import hal_stats_command, hal_fasta_command
 from cactus.shared.version import cactus_commit
 
 
 def hal_tree_and_lengths(hal_path):
-    """Return (newick tree string, {genome: sequence length}) from a single `halStats` call."""
-    out = cactus_call(parameters=['halStats', hal_path], check_output=True)
+    """Return (newick tree string, {genome: sequence length}) from a single `halStats` call
+    (`hal stats` for HAL format 3, which prints the same)."""
+    stats = hal_stats_command(hal_path)
+    out = cactus_call(parameters=stats + [hal_path], check_output=True)
     tree, lengths, in_table = None, {}, False
     for line in out.splitlines():
         line = line.strip()
@@ -54,7 +57,7 @@ def hal_tree_and_lengths(hal_path):
             if len(toks) >= 3:
                 lengths[toks[0]] = int(toks[2])
     if tree is None:
-        tree = cactus_call(parameters=['halStats', hal_path, '--tree'], check_output=True).strip()
+        tree = cactus_call(parameters=stats + [hal_path, '--tree'], check_output=True).strip()
     return tree, lengths
 
 
@@ -118,13 +121,14 @@ def export_subtree_fastas(job, hal_id, hal_name, genomes, lengths):
 
 
 def hal2fasta_gz(job, hal_id, hal_name, genome):
-    """hal2fasta <genome> | bgzip, reading the HAL by symlink so that parallel jobs share a
-    single copy of the (possibly very large) HAL rather than each copying it out."""
+    """hal2fasta <genome> | bgzip (hal fasta for HAL format 3), reading the HAL by symlink so
+    that parallel jobs share a single copy of the (possibly very large) HAL rather than each
+    copying it out."""
     work_dir = job.fileStore.getLocalTempDir()
     hal_path = os.path.join(work_dir, hal_name)
     job.fileStore.readGlobalFile(hal_id, hal_path, mutable=False, symlink=True)
     fa_path = os.path.join(work_dir, '{}.fa.gz'.format(genome))
-    cactus_call(parameters=[['hal2fasta', hal_path, genome], ['bgzip', '--threads', str(job.cores)]],
+    cactus_call(parameters=[hal_fasta_command(hal_path) + [hal_path, genome], ['bgzip', '--threads', str(job.cores)]],
                 outfile=fa_path)
     return job.fileStore.writeGlobalFile(fa_path)
 
@@ -168,7 +172,7 @@ def main():
     # per-genome export jobs and the sizes to right-size their disk requirements.
     tree_string, lengths = hal_tree_and_lengths(options.halFile)
     root = options.root if options.root else cactus_call(
-        parameters=['halStats', options.halFile, '--root'], check_output=True).strip()
+        parameters=hal_stats_command(options.halFile) + [options.halFile, '--root'], check_output=True).strip()
     subtree_newick, genomes = get_subtree(tree_string, root)
 
     if not os.path.isdir(options.outDir):

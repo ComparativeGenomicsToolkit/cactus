@@ -21,6 +21,7 @@ from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
 from cactus.shared.common import cactus_call
+from cactus.shared.common import hal_stats_command
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.version import cactus_commit
@@ -191,10 +192,12 @@ def maf2bigmaf_chrom_sizes(job, options, hal_id):
     RealtimeLogger.info("Computing chromosome sizes")
 
     chrom_sizes = os.path.join(work_dir, options.refGenome + '.chrom_sizes')
-    cactus_call(parameters=['halStats', hal_path, '--chromSizes', options.refGenome],
+    # halStats, or hal stats for HAL format 3
+    stats = hal_stats_command(hal_path)
+    cactus_call(parameters=stats + [hal_path, '--chromSizes', options.refGenome],
                 outfile = chrom_sizes)
 
-    genomes = set(cactus_call(parameters=['halStats', '--genomes', hal_path], check_output=True).split())
+    genomes = set(cactus_call(parameters=stats + ['--genomes', hal_path], check_output=True).split())
     
     return job.fileStore.writeGlobalFile(chrom_sizes), genomes
 

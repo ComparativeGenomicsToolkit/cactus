@@ -1772,6 +1772,67 @@ class TestCase(unittest.TestCase):
             # already produced for the subrange checks above.
             self._check_phast_runs(halPath, ranges_opt_file, binariesMode)
 
+            # the same checks on the alignment converted to HAL format 3, which cactus-hal2maf
+            # exports with hal maf and cactus-phast reads with hal stats
+            self._check_format3_maf(halPath, ranges, ranges_truth_file, ranges_bed_input, binariesMode,
+                                    parse_mafcomp_output)
+
+    # The HAL format 3 checks convert a mammals alignment and rerun the MAF and phast checks on it:
+    # once per pytest session, with --binariesMode local, as the phast smoke test
+    _format3_done = False
+
+    def _check_format3_maf(self, halPath, ranges, ranges_truth_file, ranges_bed_input, binariesMode,
+                           parse_mafcomp_output):
+        """ On the alignment converted to HAL format 3 (a pack): cactus-hal2maf's subranges
+        against hal2maf's (raw identical, norm to the same threshold), its index, coverage and TAF
+        output, and the cactus-phast smoke test """
+        if binariesMode != 'local' or TestCase._format3_done:
+            return
+        TestCase._format3_done = True
+        f3_path = os.path.join(self.tempDir, 'format3.hal')
+        subprocess.check_call(['hal', 'convert', halPath, f3_path], shell=False)
+
+        # raw is hal maf --joinGap 0: exactly hal2maf's columns
+        f3_bed_file = os.path.join(self.tempDir, 'ranges-bed.f3.maf')
+        subprocess.check_call(['cactus-hal2maf', self._job_store('h2m-f3'), f3_path, f3_bed_file, '--refGenome', 'simHuman_chr6',
+                               '--bedRanges', ranges_bed_input, '--outType', 'raw', '--binariesMode', binariesMode], shell=False)
+        subprocess.check_call(['bin/mafComparator', '--maf1', f3_bed_file, '--maf2', ranges_truth_file, '--samples', '100000000',
+                               '--out', f3_path + 'comp_bed.xml'])
+        bed_acc = parse_mafcomp_output(f3_path + 'comp_bed.xml', ranges_truth_file)
+        sys.stderr.write("Comparing format 3 raw subrange mafcomp accuracy {},{} to 1,1\n".format(bed_acc[0], bed_acc[1]))
+        self.assertGreaterEqual(bed_acc[0], 1)
+        self.assertGreaterEqual(bed_acc[1], 1)
+
+        # norm: the same reference columns, joined across insertions as hal maf does it
+        f3_opt_file = os.path.join(self.tempDir, 'ranges-opt.f3.maf')
+        cmd = ['cactus-hal2maf', self._job_store('h2m-f3'), f3_path, f3_opt_file, '--refGenome', 'simHuman_chr6',
+               '--binariesMode', binariesMode]
+        cmd += ['--refSequence'] + [r[0] for r in ranges]
+        cmd += ['--start'] + [str(r[1]) for r in ranges]
+        cmd += ['--length'] + [str(r[2] - r[1]) for r in ranges]
+        subprocess.check_call(cmd, shell=False)
+        subprocess.check_call(['bin/mafComparator', '--maf1', f3_opt_file, '--maf2', ranges_truth_file, '--samples', '100000000',
+                               '--out', f3_path + 'comp_opt.xml'])
+        opt_acc = parse_mafcomp_output(f3_path + 'comp_opt.xml', ranges_truth_file)
+        sys.stderr.write("Comparing format 3 subrange mafcomp accuracy {},{} to 0.97\n".format(opt_acc[0], opt_acc[1]))
+        self.assertGreaterEqual(opt_acc[0], 0.97)
+        self.assertGreaterEqual(opt_acc[1], 0.97)
+
+        # every output type of the whole alignment, as TAF, with its index and coverage
+        f3_taf = os.path.join(self.tempDir, 'format3.taf.gz')
+        subprocess.check_call(['cactus-hal2maf', self._job_store('h2m-f3'), f3_path, f3_taf, '--refGenome', 'Anc0',
+                               '--outType', 'norm', 'raw', 'single', 'single-ref', '--index', '--coverage',
+                               '--binariesMode', binariesMode], shell=False)
+        for out_type in ('', '.raw', '.single', '.single-ref'):
+            path = os.path.join(self.tempDir, 'format3{}.taf.gz'.format(out_type))
+            self.assertGreaterEqual(os.path.getsize(path), 5000)
+            self.assertGreaterEqual(os.path.getsize(path + '.tai'), 50)
+            self.assertGreaterEqual(os.path.getsize(path + '.cov.tsv'), 50)
+
+        # cactus-phast on the format 3 HAL and its MAF
+        TestCase._phast_smoke_done = False
+        self._check_phast_runs(f3_path, f3_opt_file, binariesMode)
+
 
     # The smoke test invokes cactus-phast with --binariesMode local; only run
     # it on local-mode mammals tests, and only once per pytest session.
