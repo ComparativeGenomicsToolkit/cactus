@@ -2687,18 +2687,41 @@ def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
         cactus_call(parameters=merge_cmd)
         norm_path = merge_path
 
+    # join the biallelic records back into multiallelic ones.  "sameref" (the default) joins only the
+    # records at a position that share a REF (see join_same_ref_records()); "any" and "both" are
+    # bcftools norm -m +any / +both, which pad every allele at a position to its longest REF, so that
+    # a SNP or small indel starting where a long deletion does is written as kilobases of REF and
+    # ALT; "none" leaves the records biallelic
+    join_mode = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "vcfJoinMultiallelic",
+                                  typeFn=str, default="sameref")
+    if join_mode not in ['sameref', 'any', 'both', 'none']:
+        raise RuntimeError('vcfJoinMultiallelic must be one of sameref, any, both or none, not "{}"'.format(join_mode))
+
+    # the AC=0 filter above runs before merge_duplicates.py, which then makes AC=0 records of its
+    # own: when it concatenates, say, a SNP and an insertion at the same position on one haplotype,
+    # it moves those haplotypes onto the new allele but still writes both source records out.  the
+    # join would turn every record nobody carries any more into an ALT of the site.
+    # merge_duplicates.py writes biallelic records and recomputes their AC, so a plain AC=0 is exact
+    filter_ac0 = merge_duplicates_opts not in [None, "0"] and \
+        getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "filterAC0", typeFn=bool, default=False)
+
     multi_path = os.path.join(work_dir, 'multi.' + os.path.basename(vcf_path))
-    postmerge_cmd = [['bcftools', 'norm', '-m', '+any', norm_path]]
-    if merge_duplicates_opts not in [None, "0"]:
-        if getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "filterAC0", typeFn=bool, default=False):
-            # the AC=0 filter above runs before merge_duplicates.py, which then makes AC=0 records of
-            # its own: when it concatenates, say, a SNP and an insertion at the same position on one
-            # haplotype, it moves those haplotypes onto the new allele but still writes both source
-            # records out.  -m +any would turn every record nobody carries any more into an ALT of the
-            # site, padded to the site's longest REF.  merge_duplicates.py writes biallelic records
-            # and recomputes their AC, so a plain AC=0 is exact here
+    if join_mode in ['any', 'both']:
+        postmerge_cmd = [['bcftools', 'norm', '-m', '+' + join_mode, norm_path]]
+        if filter_ac0:
             postmerge_cmd = [['bcftools', 'view', '-e', 'AC=0', norm_path],
-                             ['bcftools', 'norm', '-m', '+any', '-']]
+                             ['bcftools', 'norm', '-m', '+' + join_mode, '-']]
+    else:
+        if filter_ac0:
+            filter_path = os.path.join(work_dir, 'filter.' + os.path.basename(vcf_path))
+            cactus_call(parameters=['bcftools', 'view', '-e', 'AC=0', '-Oz', '-o', filter_path, norm_path])
+            norm_path = filter_path
+        if join_mode == 'sameref':
+            join_path = os.path.join(work_dir, 'join.' + os.path.basename(vcf_path))
+            join_same_ref_records(norm_path, join_path)
+            norm_path = join_path
+        postmerge_cmd = [['bgzip', '-dc', norm_path]]
+    if merge_duplicates_opts not in [None, "0"]:
         # note, we use vcffixup to fix up AC, AF, NS tags.  bcftools +fill-tags is about 1000 times faster
         # and does more, but isn't in the static binary being delivered with cactus so am using vcflib
         # for now (it's not in the binary either, but is already necessary for vcfwave)
@@ -2712,6 +2735,242 @@ def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
     job.fileStore.deleteGlobalFile(tbi_id)
 
     return job.fileStore.writeGlobalFile(multi_path), job.fileStore.writeGlobalFile(tbi_path)
+
+def join_same_ref_records(in_vcf_path, out_vcf_path):
+    """ join the records at each position that share a REF into one multiallelic record, the way
+    bcftools norm -m +any joins records, but leave records with different REFs at a position apart.
+
+    -m +any joins every record at a position, so a SNP or small insertion that starts where a long
+    deletion does is padded to that deletion's REF: a 1 bp change written as kilobases of REF and
+    ALT, which a plain split (bcftools norm -m -any without -f) leaves as it is.  records that share
+    a REF need no padding, so joining only those leaves every allele as small as vcfleftshift made
+    it.  the cost is that a position can have more than one record (deletions of different lengths,
+    say): a VCF may have those, and they overlap no more than the records starting at different
+    positions inside a deletion already do.
+
+    the join follows bcftools' merge_biallelics_to_multiallelic() (vcfnorm.c), so that where all the
+    records at a position share a REF the output is what -m +any writes:
+      QUAL is the largest; ID is the first record's, with each other record's added if not there;
+      FILTER is the first record's plus the other records' filters other than PASS;
+      INFO has the first record's keys.  Number=A and Number=R values are gathered per allele (for
+      numbers, the first record's and then each later record's own alleles; for strings, from every
+      record) and anything else is the first record's value;
+      GT takes each later record's alleles into the first record's, never writing a missing allele
+      over anything or a ref allele over anything but missing.  a haplotype that already has an ALT
+      is a conflict, and its new allele goes to the first slot holding ref or missing, unphased.
+    only GT is merged: a group with any other FORMAT field, or an INFO field of Number=G, is written
+    out unjoined.  the input is a sorted VCF, plain or gzipped, and the output is gzipped (at level
+    1, since bgzip -dc reads it once more to recompress it)
+    """
+    info_header_re = re.compile(rb'^##INFO=<ID=([^,>]+),Number=([^,>]+),Type=([^,>]+)')
+    info_defs = {}
+
+    def open_read(path):
+        return gzip.open(path, 'rb') if path.endswith('.gz') else open(path, 'rb')
+
+    def info_items(info):
+        if info == b'.':
+            return []
+        items = []
+        for kv in info.split(b';'):
+            key, eq, val = kv.partition(b'=')
+            items.append((key, val if eq else None))
+        return items
+
+    def add_id(ids, new_id):
+        # htslib's bcf_add_id(): new_id is added unless it is already there as whole ;-separated entries
+        if ids == b'.':
+            return new_id
+        start = 0
+        while True:
+            i = ids.find(new_id, start)
+            if i < 0:
+                break
+            end = i + len(new_id)
+            if (end == len(ids) or ids[end:end+1] == b';') and (i == 0 or ids[i-1:i] == b';'):
+                return ids
+            start = i + 1
+        return ids + b';' + new_id
+
+    def parse_gt(gt):
+        # [allele, phased] per slot, allele -1 for missing.  as in htslib, the first slot is unphased
+        slots = []
+        phased = False
+        start = 0
+        for i in range(len(gt) + 1):
+            if i == len(gt) or gt[i] in b'|/':
+                allele = gt[start:i]
+                slots.append([-1 if allele == b'.' else int(allele), phased])
+                if i < len(gt):
+                    phased = gt[i:i+1] == b'|'
+                start = i + 1
+        return slots
+
+    def format_gt(slots):
+        out = []
+        for k, slot in enumerate(slots):
+            if slot is None:
+                break
+            if k > 0:
+                out.append(b'|' if slot[1] else b'/')
+            out.append(b'.' if slot[0] < 0 else str(slot[0]).encode())
+        return b''.join(out)
+
+    def join_rows(rows):
+        """ the joined line for rows (lists of fields) that share CHROM, POS and REF, or None to
+        write them unjoined """
+        has_format = [len(row) > 8 for row in rows]
+        if any(has_format) and (not all(has_format) or any(row[8] != b'GT' for row in rows)):
+            return None
+        if any(row[4] == b'.' for row in rows):
+            return None
+
+        # the joined ALTs, and for each row a map from its allele indexes to the joined ones
+        alts = rows[0][4].split(b',')
+        maps = [list(range(len(alts) + 1))]
+        for row in rows[1:]:
+            allele_map = [0]
+            for alt in row[4].split(b','):
+                if alt in alts:
+                    allele_map.append(alts.index(alt) + 1)
+                else:
+                    alts.append(alt)
+                    allele_map.append(len(alts))
+            maps.append(allele_map)
+
+        qual = b'.'
+        best = None
+        for row in rows:
+            if row[5] != b'.' and (best is None or float(row[5]) > best):
+                best, qual = float(row[5]), row[5]
+
+        ids = rows[0][2]
+        for row in rows[1:]:
+            if row[2] != b'.':
+                ids = add_id(ids, row[2])
+
+        filters = [] if rows[0][6] == b'.' else rows[0][6].split(b';')
+        for row in rows[1:]:
+            for flt in ([] if row[6] == b'.' else row[6].split(b';')):
+                if flt != b'PASS' and flt not in filters:
+                    filters = [flt] if filters == [b'PASS'] else filters + [flt]
+
+        infos = [dict(info_items(row[7])) for row in rows]
+        joined_info = []
+        for key, val in info_items(rows[0][7]):
+            number, info_type = info_defs.get(key, (b'.', b'String'))
+            if val is None or info_type == b'Flag':
+                joined_info.append(key)
+            elif number == b'G':
+                return None
+            elif number in [b'A', b'R']:
+                skip = 1 if number == b'A' else 0
+                vals = [b'.'] * (len(alts) + 1 - skip)
+                if info_type in [b'Integer', b'Float']:
+                    # bcftools takes the numbers from the first record, then each later one over its alleles
+                    first_vals = val.split(b',')
+                    if len(first_vals) != len(maps[0]) - skip:
+                        return None
+                    vals[:len(first_vals)] = first_vals
+                    sources = zip(infos[1:], maps[1:])
+                else:
+                    # and strings from every record
+                    sources = zip(infos, maps)
+                for info, allele_map in sources:
+                    if info.get(key) is None:
+                        continue
+                    row_vals = info[key].split(b',')
+                    if info_type in [b'Integer', b'Float'] and len(row_vals) != len(allele_map) - skip:
+                        return None
+                    for j in range(skip, min(len(allele_map), len(row_vals) + skip)):
+                        vals[allele_map[j] - skip] = row_vals[j - skip]
+                joined_info.append(key + b'=' + b','.join(vals))
+            else:
+                joined_info.append(key + b'=' + val)
+
+        fields = [rows[0][0], rows[0][1], ids, rows[0][3], b','.join(alts), qual,
+                  b';'.join(filters) if filters else b'.', b';'.join(joined_info) if joined_info else b'.']
+
+        if has_format[0]:
+            # htslib's genotype arrays: every sample padded to the record's widest ploidy with a
+            # vector-end (None here), which is where printing a genotype stops
+            def gt_arrays(row):
+                gts = [parse_gt(gt.partition(b':')[0]) for gt in row[9:]]
+                width = max(len(gt) for gt in gts)
+                return [gt + [None] * (width - len(gt)) for gt in gts], width
+
+            dest, dest_width = gt_arrays(rows[0])
+            for row, allele_map in zip(rows[1:], maps[1:]):
+                src, src_width = gt_arrays(row)
+                ploidy_changed = dest_width != src_width
+                width = max(dest_width, src_width)
+                for gts in (dest, src):
+                    for gt in gts:
+                        gt.extend([None] * (width - len(gt)))
+                dest_width = width
+                for gt, gt2 in zip(dest, src):
+                    for k2 in range(width):
+                        if gt2[k2] is None:
+                            if ploidy_changed and gt[k2] is not None and gt[k2][0] < 0:
+                                gt[k2] = None
+                            break
+                        allele = gt2[k2][0]
+                        if allele < 0:
+                            continue
+                        if allele == 0 and gt[k2] is not None and gt[k2][0] >= 0:
+                            continue
+                        joined_allele = allele_map[allele]
+                        if gt[k2] is None or gt[k2][0] <= 0:
+                            gt[k2] = [joined_allele, gt[k2] is not None and gt[k2][1]]
+                        else:
+                            for k in range(width):
+                                if gt[k] is None or gt[k][0] <= 0:
+                                    gt[k] = [joined_allele, False]
+                                    break
+            fields.append(b'GT')
+            fields += [format_gt(gt) for gt in dest]
+
+        return b'\t'.join(fields) + b'\n'
+
+    def write_position(lines, out_file):
+        if len(lines) == 1:
+            out_file.write(lines[0])
+            return
+        # the records at this position, grouped by REF in the order they first appear
+        groups = {}
+        for line in lines:
+            row = line.rstrip(b'\n').split(b'\t')
+            groups.setdefault(row[3], []).append((line, row))
+        for group in groups.values():
+            joined = join_rows([row for line, row in group]) if len(group) > 1 else None
+            if joined is not None:
+                out_file.write(joined)
+            else:
+                for line, row in group:
+                    out_file.write(line)
+
+    with open_read(in_vcf_path) as in_file, gzip.open(out_vcf_path, 'wb', compresslevel=1) as out_file:
+        position = None
+        lines = []
+        for line in in_file:
+            if line.startswith(b'#'):
+                match = info_header_re.match(line)
+                if match:
+                    info_defs[match.group(1)] = (match.group(2), match.group(3))
+                out_file.write(line)
+                continue
+            if not line.endswith(b'\n'):
+                line += b'\n'
+            # CHROM and POS, the bytes up to the second tab
+            line_position = line[:line.index(b'\t', line.index(b'\t') + 1)]
+            if line_position != position:
+                if lines:
+                    write_position(lines, out_file)
+                position = line_position
+                lines = []
+            lines.append(line)
+        if lines:
+            write_position(lines, out_file)
 
 def fix_vcf_ploidies(in_vcf_path, out_vcf_path, threads=1):
     """ since we're deconstructing chromosomes independently, we can have cases where a sample
