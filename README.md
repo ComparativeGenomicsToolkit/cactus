@@ -151,7 +151,7 @@ brew install coreutils libomp hdf5 libdeflate parallel wget samtools bcftools py
 For Minigraph-Cactus, `build-tools/downloadPangenomeTools` builds vg, mash and odgi from source on Mac, so it also needs vg's dependencies (from the Brewfile of the vg version it builds), mash's `capnp` and `gsl`, and odgi's `jemalloc`:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/vgteam/vg/v1.78.0/Brewfile | brew bundle --file=-
+curl -fsSL https://raw.githubusercontent.com/vgteam/vg/v1.79.0/Brewfile | brew bundle --file=-
 brew install capnp gsl jemalloc
 ```
 
