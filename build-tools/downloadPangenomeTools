@@ -411,7 +411,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout e9422c8c015c1d7fdd227bf6dced032d426d68c5
+git checkout e9e6cb1cac4b43c20e8c5cc68159cf521a2f0490
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then
