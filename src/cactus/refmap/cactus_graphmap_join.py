@@ -98,12 +98,35 @@ CLIP_VG_SECS_PER_GB = {'full' : 840, 'clip' : 720}
 # a fourth vg clip pass (-d 1, about 38 s/GB) was added after this was measured
 VG_CLIP_VG_SECS_PER_GB = 500
 
-# pgrealign_vg: unmeasured, as --pgrealign is new.  per chromosome it runs vg convert -f (the
-# vg_to_gfa rate, 250 s/GB), vg paths -F and vg snarls, about four single-threaded python passes over
-# a GFA several times the size of the vg, and the realignment itself, whose cost depends on the tandem
-# repeats rather than on bytes.  a guess at well over the clip_vg 'full' rate, until there is a
-# whole-genome run to fit it to
-PGREALIGN_SECS_PER_GB = 2000
+# --pgrealign runs three jobs per chromosome.  measured on the 30-haplotype HPRC graph of the v4.0.0
+# bigeval run, whose 24 chromosome vgs of 0.13-1.07 GB each ran everything in one job of 32 threads:
+# - pgrealign_vg runs everything up to pgrealign extract, and plans the realignment.  its commands took
+#   280-590 s/GB (p50 416) and peaked at 3.5-5.1x the vg's size, in vg snarls.  only vg convert, vg
+#   snarls and pgrealign catalog use the threads, and the jobs kept under two cores busy, so it asks
+#   for at most PGREALIGN_EXTRACT_MAX_CORES of --indexCores, and its rate allows for those three taking
+#   longer with them
+PGREALIGN_EXTRACT_SECS_PER_GB = 1000
+PGREALIGN_EXTRACT_MEMORY_PER_VG = 8
+PGREALIGN_EXTRACT_MAX_CORES = 4
+# - pgrealign_realign runs pgrealign realign, whose cost depends on the tandem repeats, not on bytes:
+#   pgrealign's plan of it gives the memory its largest region needs and how long it would take with a
+#   given number of workers and memory, and pgrealign_vg asks for the job's memory, cores and walltime
+#   from those.  the regions' memory, not the cores, limits how many are aligned at once: with 32
+#   workers and no more memory than the largest region's, the jobs kept 14 cores busy.  so the job
+#   asks for twice the largest region's memory (as that run's single job did, which kept half of it
+#   for the other stages), and for the most cores, of --indexCores halved any number of times, of
+#   which the plan says the regions keep at least PGREALIGN_REALIGN_EFFICIENCY busy.  replayed on
+#   that run's regions with the time each took, that keeps 87% of the cores asked for busy, for 45% as
+#   it ran, in the same time.  since then pgrealign shares abPOA runs within a region and its plan
+#   allows for it: chrY's realign job, 8 cores, kept 73% of them busy and ran in 83% of the plan's
+#   seconds, of which cactus_walltime allows 2.5 times
+PGREALIGN_REALIGN_EFFICIENCY = 0.7
+# - pgrealign_replace runs vg convert -f (the vg_to_gfa rate, 250 s/GB) and pgrealign replace, one
+#   thread of python that took 460-1740 s/GB (p50 870) and peaked at 5.3-13.3x the vg's size, then
+#   reads both GFAs for their lengths.  only vg convert uses the threads
+PGREALIGN_REPLACE_SECS_PER_GB = 2500
+PGREALIGN_REPLACE_MEMORY_PER_VG = 20
+PGREALIGN_REPLACE_MAX_CORES = 2
 # and what pgrealign verify adds to clip_vg's 'full' phase, where it runs by default: vg stats, vg
 # paths -M and vg paths -F on each of two vgs, hashing every base of every path.  also a guess
 PGREALIGN_VERIFY_SECS_PER_GB = 300
@@ -1029,19 +1052,21 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if options.pgrealign and getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"),
                                                    "pgrealignVerify", typeFn=bool, default=True):
             full_secs_per_gb += PGREALIGN_VERIFY_SECS_PER_GB
-        # the largest job a pgrealign_vg job may start again with, when realign needs more memory
+        # the most memory a pgrealign_realign job may ask for
         pgrealign_max_mem = cactus_clamp_memory(max_mem)
         for vg_path, vg_id in zip(options.vg, vg_ids):
             full_resources = dict(disk=vg_id.size * 20, memory=max(2**31, min(vg_id.size * 20, max_mem)),
                                   walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
             if options.pgrealign:
                 # pgrealign runs on the graph cactus-align wrote and hands the full phase the realigned
-                # graph as the GFA its gfaffix step would otherwise make from the vg
+                # graph as the GFA its gfaffix step would otherwise make from the vg.  pgrealign_vg is
+                # the first of its jobs, and starts the others (pgrealign_realign, pgrealign_replace)
                 pgrealign_job = root_job.addChildJobFn(
                     pgrealign_vg, options, config, vg_path, vg_id, pgrealign_targets_id, pgrealign_max_mem,
-                    cores=options.indexCores, disk=vg_id.size * 40,
-                    memory=cactus_clamp_memory(min(max(2**33, vg_id.size * 20), max_mem)),
-                    walltime=scaled_walltime(PGREALIGN_SECS_PER_GB, vg_id.size, io_multiple=6))
+                    cores=min(options.indexCores, PGREALIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
+                    memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_EXTRACT_MEMORY_PER_VG),
+                                                   max_mem)),
+                    walltime=scaled_walltime(PGREALIGN_EXTRACT_SECS_PER_GB, vg_id.size, io_multiple=6))
                 full_job = pgrealign_job.addFollowOnJobFn(clip_vg, options, config, vg_path, vg_id, 'full',
                                                           gfa_id=pgrealign_job.rv(0),
                                                           gfa_realigned=pgrealign_job.rv(2), **full_resources)
@@ -1588,8 +1613,8 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             exclusion_ids, full_vg_empty)
 
 def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False):
-    """ run clip-vg.  in the full phase, gfa_id is the graph pgrealign_vg made of vg_id, which is used
-    in its place, and gfa_realigned says whether pgrealign changed it
+    """ run clip-vg.  in the full phase, gfa_id is the graph --pgrealign made of vg_id by realigning
+    it (gfa_realigned), which is used in its place; it is None for a graph that pgrealign left as it is
     """
     assert phase in ['full', 'clip']
     
@@ -1616,8 +1641,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
 
-    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_vg, is the graph realigned and
-    # already in GFA, which takes the place of the vg here whether or not gfaffix runs
+    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_replace, is the graph realigned
+    # and already in GFA, which takes the place of the vg here whether or not gfaffix runs
     do_gfaffix = phase == 'full' and getOptionalAttrib(join_xml_node, "gfaffix", typeFn=bool, default=True)
     assert not gfa_id or phase == 'full'
     if do_gfaffix or gfa_id:
@@ -1842,10 +1867,10 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     return job.fileStore.writeGlobalFile(clipped_path), out_stats
 
 def pgrealign_verify(job, before_path, after_path):
-    """ check that every path of after_path, the vg clip_vg made from the GFA pgrealign_vg realigned
+    """ check that every path of after_path, the vg clip_vg made from the GFA pgrealign_replace wrote
     (then gfaffixed), spells what it did in before_path, the vg that cactus-align wrote, and has the
     same name and metadata, failing the job if not.  Checking the two vgs, rather than the GFAs that
-    pgrealign_vg read and wrote, spares vg parsing GFA, and covers gfaffix and the conversion too """
+    pgrealign read and wrote, spares vg parsing GFA, and covers gfaffix and the conversion too """
     report_path = after_path + '.pgrealign-verify.json'
     try:
         cactus_call(parameters=['pgrealign', 'verify', '--before', before_path, '--after', after_path,
@@ -1878,44 +1903,56 @@ def gfa_sequence_length(gfa_path):
                 break
     return length
 
-def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None, resized=False):
+def pgrealign_call(job, *args):
+    """ run a pgrealign stage, and return the summary it prints, as JSON """
+    return json.loads(cactus_call(parameters=['pgrealign'] + [str(a) for a in args],
+                                  check_output=True, job_memory=job.memory))
+
+def pgrealign_options(config, name):
+    """ the options the config gives a pgrealign stage, as a list """
+    opts = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), name, typeFn=str, default='')
+    return opts.split() if opts else []
+
+def pgrealign_realign_reserve(packages_size):
+    """ the memory of a pgrealign_realign job that is not its regions': realign's own, which holds every
+    package (about 16 times the compressed file, as python objects) and each result as it is made """
+    return max(2**31, 16 * packages_size)
+
+def pgrealign_realign_budget(memory, reserve):
+    """ the GB that the regions pgrealign realign aligns at once may fill (its --max-memory) in a job of
+    this much memory: all but the reserve, less a tenth, as a region's estimate is an upper bound in
+    practice, not a guarantee """
+    return max(0.0, memory - reserve) * 0.9 / 2**30
+
+def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None):
     """ realign one chromosome graph with pgrealign, ahead of the full phase: the tandem repeats that
     pgrealign catalog finds on each of its reference paths, or the intervals of targets_id (the
     --pgrealign TARGETS BED).  returns the graph as GFA, realigned, for clip_vg to use in place of the
-    vg; the stats: this chromosome's row of pgrealign-stats.tsv and an archive of pgrealign's reports;
-    and whether any region was replaced, for clip_vg to check the paths only then.  a graph pgrealign
-    cannot work on, such as an unplaced bin with no reference path, comes back as it went in.  the
-    memory realign needs is known only once extract has run: a job with too little starts again, as a
-    child with enough (resized), up to max_mem """
+    vg, or None if no region was replaced; the stats: this chromosome's row of pgrealign-stats.tsv and
+    an archive of pgrealign's reports; and whether any region was replaced, for clip_vg to check the
+    paths only then.  a graph pgrealign cannot work on, such as an unplaced bin with no reference path,
+    is left as it is.
+
+    this is the first of three jobs: it runs every stage up to extract, which need few cores and little
+    memory, then plans the realignment, which says what pgrealign_realign needs, and starts that job
+    with it, and pgrealign_replace after it, whose results it returns """
     in_vg_path = vg_path
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, vg_path)
     chrom = os.path.splitext(os.path.basename(vg_path))[0]
     ref = options.reference[0]
-    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     threads = str(job.cores)
-
-    def config_opts(name):
-        opts = getOptionalAttrib(join_xml_node, name, typeFn=str, default='')
-        return opts.split() if opts else []
-
-    def pgrealign(*args):
-        # every pgrealign stage prints its summary as JSON
-        return json.loads(cactus_call(parameters=['pgrealign'] + [str(a) for a in args],
-                                      check_output=True, job_memory=job.memory))
 
     # everything under report_dir goes in the archive, except the two tables only replace reads
     report_dir = os.path.join(work_dir, chrom + '.pgrealign')
-    report_skip = {'occurrences.tsv.gz', 'interiors.tsv.gz'}
     os.makedirs(report_dir)
     summary = {'chrom': chrom}
 
-    # pgrealign streams the graph as GFA, and clip_vg's gfaffix reads the same GFA next
+    # pgrealign streams the graph as GFA
     gfa_path = os.path.join(work_dir, chrom + '.gfa')
     cactus_call(parameters=['vg', 'convert', '-f', '-t', threads, vg_path], outfile=gfa_path,
                 job_memory=job.memory)
-    out_gfa_path = gfa_path
 
     # pgrealign anchors its targets on one whole reference path per contig, so a contig the
     # reference has in pieces, or as a subrange, is left as it is.  Without a targets BED, pgrealign
@@ -1951,9 +1988,10 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
             job.fileStore.readGlobalFile(targets_id, targets_path)
         else:
             targets_path = os.path.join(report_dir, 'catalog.bed.gz')
-            summary['catalog'] = pgrealign('catalog', '--reference', ref_fa_path, '--contigs', ','.join(contigs),
-                                           '--trfind', 'trfind', '-j', threads, '-o', targets_path,
-                                           *config_opts('pgrealignCatalogOptions'))
+            summary['catalog'] = pgrealign_call(job, 'catalog', '--reference', ref_fa_path,
+                                                '--contigs', ','.join(contigs), '--trfind', 'trfind',
+                                                '-j', threads, '-o', targets_path,
+                                                *pgrealign_options(config, 'pgrealignCatalogOptions'))
 
         # one snarl decomposition of the whole graph serves every contig: prepare skips the snarls it
         # finds already made, and writes the reference path's positions beside them
@@ -1969,14 +2007,13 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
                 # (prepare prints the paths it writes, but as a container sees them in docker mode)
                 contig_snarls_path = os.path.join(prep_dir, contig + '.snarls.pb')
                 os.link(snarls_path, contig_snarls_path)
-                pgrealign('prepare', '--graph', gfa_path, '--contig', contig, '--ref-sample', ref,
-                          '-o', prep_dir, '-t', threads)
+                pgrealign_call(job, 'prepare', '--graph', gfa_path, '--contig', contig, '--ref-sample', ref,
+                               '-o', prep_dir, '-t', threads)
                 contig_regions_path = os.path.join(prep_dir, contig + '.regions.tsv.gz')
-                summary['regions'][contig] = pgrealign('regions', '--targets', targets_path, '--contig', contig,
-                                                       '--snarls', contig_snarls_path,
-                                                       '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
-                                                       '-o', contig_regions_path,
-                                                       *config_opts('pgrealignRegionsOptions'))
+                summary['regions'][contig] = pgrealign_call(
+                    job, 'regions', '--targets', targets_path, '--contig', contig,
+                    '--snarls', contig_snarls_path, '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
+                    '-o', contig_regions_path, *pgrealign_options(config, 'pgrealignRegionsOptions'))
                 # one table for the graph: the first contig's header, then every contig's rows
                 with gzip.open(contig_regions_path, 'rt') as contig_regions_file:
                     for line in contig_regions_file:
@@ -1985,74 +2022,149 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
 
         extract_dir = os.path.join(report_dir, 'extract')
         if any(r['status'].get('ok') for r in summary['regions'].values()):
-            summary['extract'] = pgrealign('extract', '--graph', gfa_path, '--regions', regions_path,
-                                           '-o', extract_dir, '--ref-sample', ref, '-t', threads,
-                                           *config_opts('pgrealignExtractOptions'))
-        if summary.get('extract', {}).get('status', {}).get('ok'):
-            msas_path = os.path.join(report_dir, 'msas.jsonl.gz')
-            packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
-            # whether a region is realigned depends on its package and the config alone, never on the
-            # machine, the batch system or the job: realign has no time limit, and its limits are sizes of
-            # the alignment (--max-cells, --max-work), pgrealign's own or those pgrealignRealignOptions
-            # sets, which leave a region too big for them as it is (too_big).  The memory and time it needs
-            # follow from them, and a job with too little memory starts again, below, rather than realign less
-            realign_opts = ['--abpoa', 'abpoa'] + config_opts('pgrealignRealignOptions')
-            # realign's budget, half the job's memory, covers the regions it aligns at once; extract and
-            # replace, which hold the graph's tables, run before and after it.  The budget decides only
-            # how many run at once, and must hold the largest region realign admits, which plan gives
-            budget_gb = max(1.0, job.memory / 2**30 / 2)
-            plan = pgrealign('realign', '--packages', packages_path, '--plan', '-j', threads,
-                             '--max-memory', '{:.3f}'.format(budget_gb), *realign_opts)
-            summary['realign_plan'] = plan
-            RealtimeLogger.info('pgrealign {}: realign admits {} regions and leaves {} too_big ({}); its largest, '
-                                '{}, needs {} GB, and it should take about {} s'.format(
-                                    chrom, plan['admitted'], sum(plan['too_big'].values()),
-                                    json.dumps(plan['too_big']), plan['largest'], plan['need_gb'], plan['seconds']))
-            if plan['need_gb'] > budget_gb:
-                short = '{} GB of memory for region {}, of which realign has half'.format(plan['need_gb'],
-                                                                                    plan['largest'])
-                want = int((2 * plan['need_gb'] + 1) * 2**30)
-                memory = min(cactus_clamp_memory(want), max_mem or sys.maxsize)
-                if resized or memory < want:
-                    raise RuntimeError('pgrealign {}: realign needs {}, {}.  Raise --maxMemory, or lower pgrealign '
-                                       'realign\'s --max-cells (pgrealignRealignOptions in the config), which bounds '
-                                       'every region\'s memory but changes which are realigned'.format(
-                                           chrom, short,
-                                           'and --maxMemory allows a job at most {:.1f} GiB'.format(memory / 2**30)
-                                           if memory < want else 'even with {:.1f} GiB'.format(job.memory / 2**30)))
-                RealtimeLogger.info('pgrealign {}: starting again with {:.1f} GiB of memory, as realign needs {}'.format(
-                    chrom, memory / 2**30, short))
-                child_job = job.addChildJobFn(pgrealign_vg, options, config, in_vg_path, vg_id, targets_id,
-                                              max_mem, resized=True,
-                                              cores=job.cores, disk=job.disk, memory=memory,
-                                              walltime=scaled_walltime(PGREALIGN_SECS_PER_GB, vg_id.size,
-                                                                       io_multiple=6))
-                return child_job.rv(0), child_job.rv(1), child_job.rv(2)
-            summary['realign'] = pgrealign('realign', '--packages', packages_path, '-o', msas_path, '-j', threads,
-                                           '--max-memory', '{:.3f}'.format(budget_gb), *realign_opts)
-            # every region realign leaves as it is, by status (too_big, not_homologous, ...), where it is seen
-            realigned = summary['realign']['realigned']
-            left = {status: n for status, n in realigned.items() if status != 'ok'}
-            if left:
-                RealtimeLogger.warning('pgrealign {}: realign left {} of {} regions as they were: {}'.format(
-                    chrom, sum(left.values()), sum(realigned.values()), json.dumps(left)))
-            if summary['realign']['realigned'].get('ok'):
-                realigned_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
-                summary['replace'] = pgrealign('replace', '--graph', gfa_path, '--extract', extract_dir,
-                                               '--msas', msas_path, '-o', realigned_gfa_path, '-t', threads)
-                # (pgrealignVerify is checked by clip_vg, on the vg it makes from this GFA)
-                if getOptionalAttrib(join_xml_node, 'pgrealignQC', typeFn=bool, default=False):
-                    summary['qc'] = pgrealign('qc', '--extract', extract_dir, '--msas', msas_path,
-                                              '-o', os.path.join(report_dir, 'qc.tsv'), '--graph', gfa_path,
-                                              '--ref-sample', ref, '-j', threads, '-t', threads,
-                                              '--abpoa', 'abpoa',
-                                              '--max-memory', '{:.1f}'.format(max(1.0, job.memory / 2**30 / 2)))
-                out_gfa_path = realigned_gfa_path
+            summary['extract'] = pgrealign_call(job, 'extract', '--graph', gfa_path, '--regions', regions_path,
+                                                '-o', extract_dir, '--ref-sample', ref, '-t', threads,
+                                                *pgrealign_options(config, 'pgrealignExtractOptions'))
 
+    if not summary.get('extract', {}).get('status', {}).get('ok'):
+        # nothing to realign
+        return pgrealign_finish(job, summary, report_dir, gfa_path, None)
+
+    # whether a region is realigned depends on its package and the config alone, never on the machine,
+    # the batch system or the job: realign has no time limit, and its limits are sizes of the alignment
+    # (--max-cells, --max-work), pgrealign's own or those pgrealignRealignOptions sets, which leave a
+    # region too big for them as it is (too_big).  The memory and time it needs follow from them, and
+    # its plan gives both, for pgrealign_realign to ask for
+    packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
+    realign_opts = ['--abpoa', 'abpoa'] + pgrealign_options(config, 'pgrealignRealignOptions')
+    def plan_with(cores, budget_gb=None):
+        return pgrealign_call(job, 'realign', '--packages', packages_path, '--plan', '-j', cores,
+                              *(['--max-memory', '{:.3f}'.format(budget_gb)] if budget_gb else []), *realign_opts)
+    plan = plan_with(1)
+    # the job's memory covers the regions realign aligns at once, which must hold the largest region it
+    # admits (need_gb), and holds nearly twice that where it can, so that the others are not held back
+    # while that one runs
+    reserve = pgrealign_realign_reserve(os.path.getsize(packages_path))
+    need = plan['need_gb'] * 2**30
+    memory = min(cactus_clamp_memory(max(2**33, int(2 * need) + reserve)), max_mem or sys.maxsize)
+    budget_gb = pgrealign_realign_budget(memory, reserve)
+    if budget_gb < plan['need_gb']:
+        raise RuntimeError('pgrealign {}: realign needs a job of {:.1f} GiB, {} GB of it for region {}, and --maxMemory '
+                           'allows a job at most {:.1f} GiB.  Raise --maxMemory, or lower pgrealign realign\'s '
+                           '--max-cells (pgrealignRealignOptions in the config), which bounds every region\'s '
+                           'memory but changes which are realigned'.format(
+                               chrom, (need / 0.9 + reserve) / 2**30, plan['need_gb'], plan['largest'],
+                               memory / 2**30))
+    # and as many cores as the plan says its regions keep busy within that memory
+    cores = options.indexCores
+    while True:
+        plan = plan_with(cores, budget_gb)
+        if cores == 1 or plan['cpu_seconds'] >= PGREALIGN_REALIGN_EFFICIENCY * cores * plan['seconds']:
+            break
+        cores = max(1, cores // 2)
+    summary['realign_plan'] = dict(plan, cores=cores, max_memory=round(budget_gb, 3))
+    RealtimeLogger.info('pgrealign {}: realign admits {} regions and leaves {} too_big ({}); its largest, {}, '
+                        'needs {} GB, and with {} cores and {:.1f} GB for its regions it should take about {} s'.format(
+                            chrom, plan['admitted'], sum(plan['too_big'].values()), json.dumps(plan['too_big']),
+                            plan['largest'], plan['need_gb'], cores, budget_gb, plan['seconds']))
+
+    # the reports so far, for pgrealign_replace: the packages on their own, as pgrealign_realign reads
+    # nothing else
+    report_tar_path = os.path.join(work_dir, chrom + '.pgrealign.tar')
+    with tarfile.open(report_tar_path, 'w') as report_tar:
+        report_tar.add(report_dir, arcname=os.path.basename(report_dir),
+                       filter=lambda info: None if info.name.endswith('/extract/packages.jsonl.gz') else info)
+    report_id = job.fileStore.writeGlobalFile(report_tar_path)
+    packages_id = job.fileStore.writeGlobalFile(packages_path)
+
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+    do_qc = getOptionalAttrib(join_xml_node, 'pgrealignQC', typeFn=bool, default=False)
+    realign_job = job.addChildJobFn(pgrealign_realign, config, chrom, packages_id, reserve,
+                                    cores=cores, memory=memory, disk=2**31 + 4 * packages_id.size,
+                                    walltime=cactus_walltime(plan['seconds'], io_bytes=2 * packages_id.size))
+    # qc aligns as realign does, so with it the job asks for as much, and no walltime, as how long it takes is not planned
+    replace_job = realign_job.addFollowOnJobFn(
+        pgrealign_replace, options, config, in_vg_path, vg_id, report_id, packages_id, summary, realign_job.rv(),
+        cores=cores if do_qc else min(options.indexCores, PGREALIGN_REPLACE_MAX_CORES), disk=vg_id.size * 40,
+        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_REPLACE_MEMORY_PER_VG,
+                                           memory if do_qc else 0), max_mem or sys.maxsize)),
+        walltime=None if do_qc else scaled_walltime(PGREALIGN_REPLACE_SECS_PER_GB, vg_id.size, io_multiple=6))
+    return replace_job.rv(0), replace_job.rv(1), replace_job.rv(2)
+
+def pgrealign_realign(job, config, chrom, packages_id, reserve):
+    """ the second of a chromosome's --pgrealign jobs: align the regions pgrealign_vg extracted, with
+    the cores and memory it asked for from realign's plan.  returns the alignments (msas.jsonl.gz), their
+    manifest, and realign's summary """
+    work_dir = job.fileStore.getLocalTempDir()
+    packages_path = os.path.join(work_dir, 'packages.jsonl.gz')
+    job.fileStore.readGlobalFile(packages_id, packages_path)
+    msas_path = os.path.join(work_dir, 'msas.jsonl.gz')
+    # the budget decides only how many regions run at once: a job that Toil starts again with more
+    # memory runs more of them
+    budget_gb = pgrealign_realign_budget(job.memory, reserve)
+    summary = pgrealign_call(job, 'realign', '--packages', packages_path, '-o', msas_path, '-j', job.cores,
+                             '--max-memory', '{:.3f}'.format(budget_gb), '--abpoa', 'abpoa',
+                             *pgrealign_options(config, 'pgrealignRealignOptions'))
+    # every region realign leaves as it is, by status (too_big, not_homologous, ...), where it is seen
+    realigned = summary['realigned']
+    left = {status: n for status, n in realigned.items() if status != 'ok'}
+    if left:
+        RealtimeLogger.warning('pgrealign {}: realign left {} of {} regions as they were: {}'.format(
+            chrom, sum(left.values()), sum(realigned.values()), json.dumps(left)))
+    return (job.fileStore.writeGlobalFile(msas_path),
+            job.fileStore.writeGlobalFile(msas_path + '.manifest.json'), summary)
+
+def pgrealign_replace(job, options, config, vg_path, vg_id, report_id, packages_id, summary, realigned):
+    """ the last of a chromosome's --pgrealign jobs: splice the regions pgrealign_realign aligned
+    (realigned, what it returned) into the graph, and write the stats.  summary and the reports
+    (report_id, packages_id) are pgrealign_vg's.  returns what pgrealign_vg does """
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    job.fileStore.readGlobalFile(vg_id, vg_path)
+    chrom = summary['chrom']
+    ref = options.reference[0]
+    threads = str(job.cores)
+    gfa_path = os.path.join(work_dir, chrom + '.gfa')
+    cactus_call(parameters=['vg', 'convert', '-f', '-t', threads, vg_path], outfile=gfa_path,
+                job_memory=job.memory)
+
+    with tarfile.open(job.fileStore.readGlobalFile(report_id)) as report_tar:
+        # (python 3.14 extracts with this filter, and 3.12 warns without it; older ones may not have it)
+        report_tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+    report_dir = os.path.join(work_dir, chrom + '.pgrealign')
+    extract_dir = os.path.join(report_dir, 'extract')
+    job.fileStore.readGlobalFile(packages_id, os.path.join(extract_dir, 'packages.jsonl.gz'))
+    msas_id, msas_manifest_id, summary['realign'] = realigned
+    msas_path = os.path.join(report_dir, 'msas.jsonl.gz')
+    job.fileStore.readGlobalFile(msas_id, msas_path)
+    job.fileStore.readGlobalFile(msas_manifest_id, msas_path + '.manifest.json')
+
+    realigned_gfa_path = None
+    if summary['realign']['realigned'].get('ok'):
+        realigned_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
+        summary['replace'] = pgrealign_call(job, 'replace', '--graph', gfa_path, '--extract', extract_dir,
+                                            '--msas', msas_path, '-o', realigned_gfa_path, '-t', threads)
+        # (pgrealignVerify is checked by clip_vg, on the vg it makes from this GFA)
+        if getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), 'pgrealignQC', typeFn=bool,
+                             default=False):
+            summary['qc'] = pgrealign_call(job, 'qc', '--extract', extract_dir, '--msas', msas_path,
+                                           '-o', os.path.join(report_dir, 'qc.tsv'), '--graph', gfa_path,
+                                           '--ref-sample', ref, '-j', threads, '-t', threads, '--abpoa', 'abpoa',
+                                           '--max-memory', '{:.1f}'.format(max(1.0, job.memory / 2**30 / 2)))
+    return pgrealign_finish(job, summary, report_dir, gfa_path, realigned_gfa_path)
+
+def pgrealign_finish(job, summary, report_dir, gfa_path, realigned_gfa_path):
+    """ what a chromosome's --pgrealign jobs return, from the last of them to run: the realigned GFA's
+    id (None if realigned_gfa_path is, as nothing was replaced), the chromosome's row of
+    pgrealign-stats.tsv with the archive of its reports (report_dir), and whether anything was replaced """
+    work_dir = os.path.dirname(report_dir)
+    chrom = summary['chrom']
     summary['length_before'] = gfa_sequence_length(gfa_path)
-    summary['length_after'] = gfa_sequence_length(out_gfa_path)
+    summary['length_after'] = gfa_sequence_length(realigned_gfa_path) if realigned_gfa_path else summary['length_before']
     with open(os.path.join(report_dir, 'summary.json'), 'w') as summary_file:
         json.dump(summary, summary_file, indent=1)
+    # everything under report_dir goes in the archive, except the two tables only replace reads
+    report_skip = {'occurrences.tsv.gz', 'interiors.tsv.gz'}
     archive_path = os.path.join(work_dir, 'pgrealign.{}.tar.gz'.format(chrom))
     with tarfile.open(archive_path, 'w:gz') as archive:
         archive.add(report_dir, arcname=os.path.basename(report_dir),
@@ -2064,7 +2176,7 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
                    (summary.get(stage, {}).values() if stage == 'regions' else [summary.get(stage, {})]))
     replace_stats = summary.get('replace', {})
     realign_counts = summary.get('realign', {}).get('realigned', {})
-    row = [chrom, len(contigs), sum(r.get('targets', 0) for r in summary.get('regions', {}).values()),
+    row = [chrom, len(summary['contigs']), sum(r.get('targets', 0) for r in summary.get('regions', {}).values()),
            status_count('regions', 'status', 'ok'), status_count('regions', 'status', 'too_long'),
            status_count('extract', 'status', 'ok'), status_count('extract', 'status', 'invariant'),
            status_count('extract', 'status', 'complex'), status_count('extract', 'status', 'no_runs'),
@@ -2077,10 +2189,10 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
     RealtimeLogger.info('pgrealign {}: {}'.format(chrom, json.dumps({k: v for k, v in summary.items()
                                                                      if k not in ('catalog', 'qc')})))
 
-    out_gfa_id = job.fileStore.writeGlobalFile(out_gfa_path)
-    return out_gfa_id, {'pgrealign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
-                        os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)}, \
-        out_gfa_path != gfa_path
+    return (job.fileStore.writeGlobalFile(realigned_gfa_path) if realigned_gfa_path else None,
+            {'pgrealign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
+             os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)},
+            realigned_gfa_path is not None)
 
 def vg_clip_vg(job , options, config, vg_path, vg_id):
     """ run vg clip, chaining multiple invocations if desired.
