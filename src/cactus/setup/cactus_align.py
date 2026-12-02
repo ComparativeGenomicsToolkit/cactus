@@ -94,6 +94,10 @@ def main():
 
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
     parser.add_argument("--minIdentity", type=float, help = "Ignore PAF lines with identity (column 10/11) < this (overrides minIdentity in <graphmap> in config)")
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
+                        "on the same nodes as the reference's.  For input that was cut at shared anchors, to be aligned piece by piece "
+                        "and put back together (sets endPins in <graphmap> in config)")
     parser.add_argument("--scoresFile", type=str,
                         help = "File containing scoring parameters (a .train file, as made by cactus-minigraph by default, or from last-train)")
     parser.add_argument("--scoresFromChromfile", action="store_true", default=False,
@@ -187,6 +191,8 @@ def main():
     if options.maxCores is not None and options.maxCores < 2**20 and options.consCores > int(options.maxCores):
         raise RuntimeError('--consCores must be <= --maxCores')
 
+    if options.pinEnds and not (options.pangenome and options.reference):
+        raise RuntimeError('--pinEnds can only be used with --pangenome and --reference')
     if options.scoresFile and not options.pangenome:
         raise RuntimeError('--scoresFile is only currently supported with --pangenome')
     if options.scoresFromChromfile and (not options.pangenome or not options.batch or options.scoresFile):
@@ -318,6 +324,8 @@ def make_align_job(options, toil, config_wrapper=None, chrom_name=None):
             findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
         if getattr(options, 'minIdentity', None) is not None:
             findRequiredNode(config_node, "graphmap").attrib["minIdentity"] = str(options.minIdentity)
+        if getattr(options, 'pinEnds', False):
+            findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
     if options.pangenome and getOptionalAttrib(config_node.find("graphmap"), "telomereAnchors", typeFn=bool, default=False):
         # telomere motifs that can't be anchored fail here, not in every chromosome's alignment
         from cactus.refmap.telomere_anchors import config_motifs

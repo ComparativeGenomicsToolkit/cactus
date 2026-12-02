@@ -124,6 +124,12 @@ def pangenome_options(parser):
     # cactus-graphmap options
     parser.add_argument("--collapseRefPAF", help ="Incorporate given reference self-alignments in PAF format")
 
+    # cactus-align options
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
+                        "on the same nodes as the reference's.  For input that was cut at shared anchors, to be aligned piece by piece "
+                        "and put back together (sets endPins in <graphmap> in config)")
+
     parser.add_argument("--branchScale", type=float, default=1.0,
                         help="Scale default branch length. This option is more relevant for progressive cactus but larger values can be used here to reduce chaining thresholds in cactus_consolidated.")
 
@@ -269,6 +275,8 @@ def pangenome_config_overrides(options, config_node):
 
     if options.collapse:
         findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
+    if getattr(options, 'pinEnds', False):
+        findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
 
     # with --mgSplit, each chromosome's second-pass graph is built against the whole primary
     # reference unless <graphmap_split wholeGenomeRef="0">; the workflow reads the result

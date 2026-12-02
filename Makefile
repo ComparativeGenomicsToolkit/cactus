@@ -108,6 +108,7 @@ testModules = \
     preprocessor/lastzRepeatMasking/cactus_lastzRepeatMaskTest.py \
     progressive/multiCactusTreeTest.py \
     refmap/cactus_graphmap_extendTest.py \
+    refmap/end_pinsTest.py \
     refmap/cactus_panpatchTest.py \
     refmap/pangenome_exclusionsTest.py \
     refmap/telomere_anchorsTest.py \

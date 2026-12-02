@@ -248,6 +248,20 @@ Each alignment job chooses its telomere motif from `telomereMotifs` in `<graphma
 
 On 13 *Arabidopsis thaliana* genomes (`--mgSplit`, Col-CC as the reference), every chromosome's job chose `TTTAGGG` and anchored all 104 telomere arrays.  The clip graph kept 99.87% of the telomere sequence, against 69% with neither option (none of any Chr1q telomere), and `vg haplotypes` could sample 95 of the 96 haplotype ends, against 73.  `--ggs-ends` made minigraph's graph construction 57% slower there (30 minutes against 19).  On human chromosomes 16, 19 and 20 of the 40 haplotypes above, one `--noSplit` job anchored the same 245 ends as one job per chromosome, and kept the same 99.91% of the telomere sequence, with the same number of haplotypes reaching each end.  Alignments tagged `ct:i:1` in a pangenome PAF are what `cactus_consolidated` gets as constraints (`--constraintAlignments`), which CAF applies before each annealing round and again after the last melting.
 
+### Input Cut at Shared Anchors (`--pinEnds`)
+
+A pangenome can be built piece by piece: cut every assembly at anchors (sequences that all the haplotypes share exactly, such as unique k-mers or MUMs), align each piece of the genome on its own, and put the graphs back together.  For that, each piece's graph must begin and end on nodes that all of its paths share, and nothing in the alignment guarantees it: a mapping can stop short of a contig's end, and a short alignment at an end can be filtered out.
+
+`--pinEnds` (`cactus-pangenome` and `cactus-align`; `endPins="1"` in `<graphmap>`) guarantees it.  In each alignment job, every contig end that is an exact copy of an end of a contig of the reference (the first `--reference`) is aligned to it, as a constraint that is kept whatever else is filtered.  So if every piece begins with its left anchor and ends with its right one (neighbouring pieces overlap by the anchor), the paths of each piece's graph all begin on the reference's first nodes and end on its last, over at least the anchor, and two neighbours can be joined there.
+
+* A contig end matches a reference end if the two begin with the same `endPinMinLength` bp (20), read from the end inward.  The strand doesn't matter: a reversed contig's 3' end is pinned to the reference's 5' end.
+* The pin is everything the two share exactly from the end, up to `endPinMaxLength` bp (10000) and half of either contig: the whole anchor, and whatever identical sequence follows it.
+* Contig ends that match no reference end are left as they are: a contig that breaks inside the piece, a haplotype that lacks the anchor, a chromosome end.  The ends that `telomereAnchors` anchored are left to it.
+* A reference end is not pinned to if its first `endPinMinLength` bp have an `N`, are a repeat of a short unit (a telomere, a microsatellite), or are those of another reference end.  The two ends of one contig, or two contigs of one genome, that match the same reference end are not pinned.
+* The log of each alignment job has an `end pins` line, with how many contig ends it pinned and over how many bp.
+
+Each reference end with pins gets a target, `pin_<contig>_5p` or `pin_<contig>_3p`, in the `_MINIGRAPH_` genome of the HAL; the graphs (which don't keep that genome's paths) are otherwise the same.  Cutting the input and joining the graphs is not something Cactus does: the pieces are separate `cactus-pangenome` runs, and they are best joined before `cactus-graphmap-join`'s clipping, which treats the ends of each reference contig as chromosome ends.
+
 ### Pipeline
 
 The Minigraph-Cactus pipeline is run via the `cactus-pangenome` command. It consists of five stages which can also be run individually (below). `cactus-pangenome` writes output files into `--outDir` at the end of each stage. So different stages can be rerun with if necessary using the lower-level commands.

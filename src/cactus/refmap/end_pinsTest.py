@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+
+"""
+Unit tests for the end pins of pangenome alignments (end_pins.py): which contig ends are pinned to which reference
+ends, on either strand, how far each pin goes, the targets, and the ends that are passed over, on small synthetic
+pieces cut at shared anchors.  Every run's outputs go through verify_outputs(), which reads the sequences back and
+checks each line against them, independently of the module.
+
+These are fast and offline.
+"""
+
+import gzip
+import os
+import random
+import shutil
+import tempfile
+import unittest
+
+from cactus.refmap.end_pins import PIN_KEYS, low_complexity, pin_ends, pin_summary, shared_prefix, target_name
+
+MG = '_MINIGRAPH_'
+REF = 'REF'
+
+
+def rc(s):
+    return s.translate(str.maketrans('ACGTacgtNn', 'TGCAtgcaNn'))[::-1]
+
+
+def random_dna(rng, n):
+    return ''.join(rng.choice('ACGT') for _ in range(n))
+
+
+def other_base(rng, b):
+    return rng.choice([c for c in 'ACGT' if c != b.upper()])
+
+
+def write_fasta(path, records, gz=False, width=60):
+    data = ''.join('>{}\n{}'.format(name, ''.join(seq[i:i + width] + '\n' for i in range(0, len(seq), width)))
+                   for name, seq in records).encode()
+    with (gzip.open if gz else open)(path, 'wb') as f:
+        f.write(data)
+
+
+def read_fasta(path):
+    with open(path, 'rb') as f:
+        data = f.read()
+    if data[:2] == b'\x1f\x8b':
+        data = gzip.decompress(data)
+    out = []
+    for rec in data.decode().split('>')[1:]:
+        lines = rec.split('\n')
+        out.append((lines[0].split()[0], ''.join(l.strip() for l in lines[1:])))
+    return out
+
+
+def verify_outputs(test, fasta_paths, out_paf, out_mg, pins, min_length, max_length):
+    """ check the pin lines and the targets against the sequences: every line is all matches between the bases it
+    names, starts at its contig's end and at the reference's end of its target, and can't be extended (the next pair
+    of bases differ, or the pin is at max_length or half of either contig, or at an N); every target is the
+    reference's own end, and has its line """
+    seqs = {}
+    for event, path in fasta_paths.items():
+        if event != MG:
+            for name, seq in read_fasta(path):
+                seqs[name] = seq.upper()
+    mg_in = read_fasta(fasta_paths[MG])
+    if not pins:
+        test.assertFalse(os.path.exists(out_paf))
+        test.assertFalse(os.path.exists(out_mg))
+        return
+    mg_out = read_fasta(out_mg)
+    test.assertEqual(mg_out[:len(mg_in)], mg_in)
+    targets = dict(mg_out[len(mg_in):])
+    test.assertEqual(len(targets), len(mg_out) - len(mg_in))
+    with open(out_paf) as f:
+        lines = [l.rstrip('\n').split('\t') for l in f]
+    test.assertEqual(len(lines), len(pins))
+    with_reference_line = set()
+    for t, d in zip(lines, pins):
+        test.assertEqual(sorted(d), sorted(PIN_KEYS))
+        name, ql, qs, qe, strand, target, tl, ts, te, matches, block = t[0], int(t[1]), int(t[2]), int(t[3]), t[4], \
+            t[5], int(t[6]), int(t[7]), int(t[8]), int(t[9]), int(t[10])
+        test.assertEqual((name, ql, qs, qe, strand, target, tl, ts, te),
+                         tuple(d[k] for k in ('contig', 'length', 'q_start', 'q_end', 'strand', 'target',
+                                              'target_length', 't_start', 't_end')))
+        L = qe - qs
+        test.assertEqual((matches, block, te - ts, d['pin_bp']), (L, L, L, L))
+        test.assertIn('cg:Z:{}='.format(L), t[12:])
+        test.assertIn('ct:i:1', t[12:])
+        test.assertIn('tp:A:P', t[12:])
+        test.assertIn('rc:Z:' + d['reference_contig'], t[12:])
+        q, tseq = seqs[name], targets[target]
+        test.assertEqual((len(q), len(tseq)), (ql, tl))
+        test.assertGreaterEqual(L, min_length)
+        # the bases are the same, on the strand the line says
+        piece = q[qs:qe]
+        test.assertEqual(piece if strand == '+' else rc(piece), tseq[ts:te])
+        test.assertNotIn('N', piece)
+        # the query's interval is at one of its ends, and the target's at the reference's end
+        end = d['end']
+        test.assertEqual((qs, qe), (0, L) if end == '5p' else (ql - L, ql))
+        ref_end = d['reference_end']
+        test.assertTrue(target.endswith('_' + ref_end))
+        test.assertEqual((ts, te), (0, L) if ref_end == '5p' else (tl - L, tl))
+        test.assertEqual(strand, '+' if end == ref_end else '-')
+        # the target is the reference's own end
+        ref_name = 'id={}|{}'.format(REF, d['reference_contig'])
+        ref = seqs[ref_name]
+        test.assertEqual(tseq, ref[:tl] if ref_end == '5p' else ref[len(ref) - tl:])
+        if name == ref_name:
+            test.assertEqual((d['event'], end, L, strand), (REF, ref_end, tl, '+'))
+            with_reference_line.add(target)
+            continue
+        # the pin is as long as it can be
+        test.assertIn(target, with_reference_line)
+        if L < min(max_length, ql // 2, len(ref) // 2):
+            inward_q = q if end == '5p' else rc(q)
+            inward_r = ref if ref_end == '5p' else rc(ref)
+            test.assertEqual(inward_q[:L], inward_r[:L])
+            test.assertTrue(inward_q[L] != inward_r[L] or 'N' in (inward_q[L], inward_r[L]))
+    test.assertEqual(with_reference_line, set(targets))
+    # a target is as long as its longest pin
+    for target, tseq in targets.items():
+        test.assertEqual(len(tseq), max(d['pin_bp'] for d in pins if d['target'] == target and d['event'] != REF))
+
+
+class Piece:
+    """ a piece of a reference contig between two anchors, and haplotype copies of it """
+
+    def __init__(self, seed=1, body_bp=3000, left_bp=31, right_bp=45):
+        self.rng = random.Random(seed)
+        self.left, self.right = random_dna(self.rng, left_bp), random_dna(self.rng, right_bp)
+        self.body = random_dna(self.rng, body_bp)
+        self.ref = self.left + self.body + self.right
+
+    def haplotype(self, left=True, right=True, reverse=False, snps=30):
+        """ a copy of the piece with snps in its body, the first and last base of which always differ from the
+        reference's (so that the pins are the anchors exactly); without an anchor it starts or ends with other
+        sequence instead """
+        body = list(self.body)
+        for i in [0, len(body) - 1] + self.rng.sample(range(1, len(body) - 1), snps):
+            body[i] = other_base(self.rng, body[i])
+        s = (self.left if left else random_dna(self.rng, 50)) + ''.join(body) + \
+            (self.right if right else random_dna(self.rng, 50))
+        return rc(s) if reverse else s
+
+
+class PinTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp(prefix='end_pinsTest_')
+        self.piece = Piece()
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.work_dir)
+
+    def run_pins(self, contigs, mg_records=None, gz=False, verify=True, reference=REF, **kwargs):
+        """ contigs: [(event, contig name, sequence)], named id=<event>|<contig name> in the fastas.  Returns (pins,
+        fasta_paths, out paf, out mg) """
+        self.n += 1
+        records = {}
+        for event, name, seq in contigs:
+            records.setdefault(event, []).append(('id={}|{}'.format(event, name), seq))
+        records[MG] = mg_records if mg_records is not None else [('id={}|s1'.format(MG), self.piece.ref)]
+        fasta_paths = {}
+        for event, recs in records.items():
+            fasta_paths[event] = os.path.join(self.work_dir, '{}.{}.fa'.format(event, self.n))
+            write_fasta(fasta_paths[event], recs, gz=gz)
+        out_paf = os.path.join(self.work_dir, 'pins.{}.paf'.format(self.n))
+        out_mg = os.path.join(self.work_dir, 'mg.{}.fa'.format(self.n))
+        pins = pin_ends('test', fasta_paths, out_paf, out_mg, reference, minigraph_event=MG, **kwargs)
+        if verify:
+            verify_outputs(self, fasta_paths, out_paf, out_mg, pins, kwargs.get('min_length', 20),
+                           kwargs.get('max_length', 10000))
+        return pins, fasta_paths, out_paf, out_mg
+
+    def pinned(self, pins):
+        """ {(event, contig name, end): (reference end, pin bp, strand)} of the haplotypes' pins """
+        return {(d['event'], d['contig'].split('|', 1)[1], d['end']): (d['reference_end'], d['pin_bp'], d['strand'])
+                for d in pins if d['event'] != REF}
+
+
+class TestPins(PinTestCase):
+
+    def test_both_ends(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype()), ('B', 'b1', p.haplotype())]
+        pins, _, _, out_mg = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 31, '+'), ('A', 'a1', '3p'): ('3p', 45, '+'),
+                                             ('B', 'b1', '5p'): ('5p', 31, '+'), ('B', 'b1', '3p'): ('3p', 45, '+')})
+        self.assertEqual(dict(read_fasta(out_mg)[1:]), {'id={}|pin_chr1_5p'.format(MG): p.left,
+                                                        'id={}|pin_chr1_3p'.format(MG): p.right})
+        self.assertEqual(pin_summary(pins), '4 contig ends pinned to 2 reference ends over 31-45bp')
+
+    def test_reversed_contig(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(reverse=True)), ('B', 'b1', p.haplotype())]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '3p'): ('5p', 31, '-'), ('A', 'a1', '5p'): ('3p', 45, '-'),
+                                             ('B', 'b1', '5p'): ('5p', 31, '+'), ('B', 'b1', '3p'): ('3p', 45, '+')})
+
+    def test_contig_break(self):
+        # a haplotype in two contigs: only the ends at the anchors are pinned
+        p = self.piece
+        h = p.haplotype()
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', h[:1500]), ('A', 'a2', h[1700:])]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 31, '+'), ('A', 'a2', '3p'): ('3p', 45, '+')})
+
+    def test_one_anchor_missing(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(right=False)), ('B', 'b1', p.haplotype(left=False))]
+        pins, _, _, out_mg = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 31, '+'), ('B', 'b1', '3p'): ('3p', 45, '+')})
+
+    def test_nothing_to_pin(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(left=False, right=False))]
+        pins, _, out_paf, out_mg = self.run_pins(contigs)
+        self.assertEqual(pins, [])
+        self.assertEqual(pin_summary(pins), 'no end pins')
+
+    def test_pin_goes_past_the_anchor(self):
+        # the pin is everything the two share from the end, not just the anchor
+        p = self.piece
+        h = list(p.ref)
+        h[200] = other_base(p.rng, h[200])
+        h[-301] = other_base(p.rng, h[-301])
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', ''.join(h)), ('B', 'b1', p.haplotype())]
+        pins, _, _, out_mg = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 200, '+'), ('A', 'a1', '3p'): ('3p', 300, '+'),
+                                             ('B', 'b1', '5p'): ('5p', 31, '+'), ('B', 'b1', '3p'): ('3p', 45, '+')})
+        # the targets are as long as the longest pin, and the shorter pins are at the reference's end of them
+        self.assertEqual({name: len(seq) for name, seq in read_fasta(out_mg)[1:]},
+                         {'id={}|pin_chr1_5p'.format(MG): 200, 'id={}|pin_chr1_3p'.format(MG): 300})
+        b3 = [d for d in pins if d['event'] == 'B' and d['end'] == '3p'][0]
+        self.assertEqual((b3['t_start'], b3['t_end']), (255, 300))
+
+    def test_max_length_and_half_contig(self):
+        # a copy of the reference is pinned up to max_length, or up to half of it: the two pins don't overlap
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.ref)]
+        pins, _, _, _ = self.run_pins(contigs, max_length=100)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 100, '+'), ('A', 'a1', '3p'): ('3p', 100, '+')})
+        pins, _, _, _ = self.run_pins(contigs)
+        half = len(p.ref) // 2
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', half, '+'), ('A', 'a1', '3p'): ('3p', half, '+')})
+        # half of the shorter contig
+        short = p.ref[:400]
+        pins, _, _, _ = self.run_pins([(REF, 'chr1', p.ref), ('A', 'a1', short)])
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 200, '+')})
+
+    def test_min_length(self):
+        # an end that shares less than min_length with the reference's is not pinned
+        p = self.piece
+        h = list(p.haplotype())
+        h[15] = other_base(p.rng, h[15])
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', ''.join(h))]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '3p'): ('3p', 45, '+')})
+        pins, _, _, _ = self.run_pins(contigs, min_length=16)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '3p'): ('3p', 45, '+')})
+        pins, _, _, _ = self.run_pins(contigs, min_length=15)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '5p'): ('5p', 15, '+'), ('A', 'a1', '3p'): ('3p', 45, '+')})
+        # contigs too short to pin, the reference's or the haplotype's
+        pins, _, _, _ = self.run_pins([(REF, 'chr1', p.ref), ('A', 'a1', p.ref[:39])])
+        self.assertEqual(pins, [])
+        pins, _, _, _ = self.run_pins([(REF, 'chr1', p.ref[:39]), ('A', 'a1', p.ref)])
+        self.assertEqual(pins, [])
+        with self.assertRaises(ValueError):
+            self.run_pins(contigs, min_length=30, max_length=20)
+
+    def test_soft_masked_and_gzipped(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref[:500].lower() + p.ref[500:]), ('A', 'a1', p.haplotype().lower()),
+                   ('B', 'b1', p.haplotype(reverse=True))]
+        pins, _, _, out_mg = self.run_pins(contigs, gz=True)
+        self.assertEqual(len(self.pinned(pins)), 4)
+        self.assertEqual(dict(read_fasta(out_mg))['id={}|pin_chr1_5p'.format(MG)], p.left)   # targets are upper case
+
+    def test_n_stops_a_pin(self):
+        p = self.piece
+        ref = p.ref[:100] + 'N' + p.ref[101:]
+        contigs = [(REF, 'chr1', ref), ('A', 'a1', ref)]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins)[('A', 'a1', '5p')], ('5p', 100, '+'))
+        # an N in the seed: the end is not pinned to
+        ref = p.ref[:10] + 'N' + p.ref[11:]
+        pins, _, _, _ = self.run_pins([(REF, 'chr1', ref), ('A', 'a1', ref)])
+        self.assertEqual(sorted(self.pinned(pins)), [('A', 'a1', '3p')])
+
+    def test_low_complexity_end(self):
+        # a reference end that is a telomere, or any short repeat, is not pinned to
+        p = self.piece
+        for unit in ('CCCTAA', 'A', 'ACACACACAT'):
+            repeat = (unit * 20)[:100]
+            ref = repeat + p.ref
+            pins, _, _, _ = self.run_pins([(REF, 'chr1', ref), ('A', 'a1', repeat + p.haplotype())])
+            self.assertEqual(sorted(self.pinned(pins)), [('A', 'a1', '3p')])
+
+    def test_skip_ends(self):
+        # ends that the telomere anchors took: a reference end is not pinned to, a haplotype's is not pinned
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype()), ('B', 'b1', p.haplotype())]
+        pins, _, _, _ = self.run_pins(contigs, skip_ends=[('id=REF|chr1', '5p'), ('id=B|b1', '3p')])
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '3p'): ('3p', 45, '+')})
+
+    def test_shared_seed(self):
+        # two reference ends with the same seed are not pinned to
+        p, q = self.piece, Piece(seed=2)
+        ref2 = p.left + q.body + q.right
+        contigs = [(REF, 'chr1', p.ref), (REF, 'chr2', ref2), ('A', 'a1', p.haplotype()), ('A', 'a2', q.haplotype())]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(self.pinned(pins), {('A', 'a1', '3p'): ('3p', 45, '+'), ('A', 'a2', '3p'): ('3p', 45, '+')})
+        self.assertEqual({d['reference_contig'] for d in pins}, {'chr1', 'chr2'})
+
+    def test_both_ends_of_a_contig_match(self):
+        # a contig that starts with the anchor and ends with its reverse complement
+        p = self.piece
+        h = p.haplotype(right=False) + rc(p.left)
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', h), ('B', 'b1', p.haplotype())]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(sorted(self.pinned(pins)), [('B', 'b1', '3p'), ('B', 'b1', '5p')])
+
+    def test_two_contigs_of_a_genome_match(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype()), ('A', 'a2', p.haplotype(right=False)),
+                   ('B', 'b1', p.haplotype())]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual(sorted(self.pinned(pins)), [('A', 'a1', '3p'), ('B', 'b1', '3p'), ('B', 'b1', '5p')])
+
+    def test_several_reference_contigs(self):
+        # each reference contig's ends have targets of their own; a _sub_ in a name is written _sub-
+        p, q = self.piece, Piece(seed=2)
+        contigs = [(REF, 'chr1_sub_0_3076', p.ref), (REF, 'chr2', q.ref), ('A', 'a1', p.haplotype()),
+                   ('A', 'a2', q.haplotype(reverse=True))]
+        pins, _, _, out_mg = self.run_pins(contigs)
+        self.assertEqual({(d['contig'], d['target']) for d in pins if d['event'] != REF},
+                         {('id=A|a1', 'id={}|pin_chr1_sub-0_3076_5p'.format(MG)),
+                          ('id=A|a1', 'id={}|pin_chr1_sub-0_3076_3p'.format(MG)),
+                          ('id=A|a2', 'id={}|pin_chr2_5p'.format(MG)), ('id=A|a2', 'id={}|pin_chr2_3p'.format(MG))})
+        self.assertEqual(target_name(MG, 'chr1_sub_0_3076', '5p'), 'id={}|pin_chr1_sub-0_3076_5p'.format(MG))
+        self.assertEqual({d['reference_contig'] for d in pins}, {'chr1_sub_0_3076', 'chr2'})
+
+    def test_no_reference(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype())]
+        for reference in (None, 'other', MG):
+            pins, _, _, _ = self.run_pins(contigs, reference=reference)
+            self.assertEqual(pins, [])
+
+    def test_existing_targets(self):
+        # a minigraph fasta that was pinned before is not pinned again
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype())]
+        pins, fasta_paths, _, out_mg = self.run_pins(contigs)
+        self.assertEqual(len(pins), 4)
+        pins, _, _, _ = self.run_pins(contigs, mg_records=read_fasta(out_mg))
+        self.assertEqual(pins, [])
+
+    def test_order(self):
+        # the lines are in the order of the targets, each reference end before the ends pinned to it
+        p = self.piece
+        contigs = [('B', 'b1', p.haplotype()), ('A', 'a1', p.haplotype(reverse=True)), (REF, 'chr1', p.ref)]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual([(d['event'], d['reference_end']) for d in pins],
+                         [(REF, '3p'), ('A', '3p'), ('B', '3p'), (REF, '5p'), ('A', '5p'), ('B', '5p')])
+
+
+class TestHelpers(unittest.TestCase):
+
+    def test_low_complexity(self):
+        for s in ('AAAAAAAAAAAAAAAAAAAA', 'CCCTAACCCTAACCCTAACC', 'ACGTACGTAAACGTACGTAA'):
+            self.assertTrue(low_complexity(s), s)
+        for s in ('ACGTTGCAAGGCTTAGCATC', 'CCCTAACCCTAACCCTAACG', 'ACGTACGTAACACGTACGTA'):
+            self.assertFalse(low_complexity(s), s)
+
+    def test_shared_prefix(self):
+        rng = random.Random(3)
+        for _ in range(200):
+            a = random_dna(rng, rng.randrange(0, 60))
+            b = a[:rng.randrange(0, len(a) + 1)] + random_dna(rng, rng.randrange(0, 60))
+            limit = rng.randrange(0, 80)
+            expected = 0
+            while expected < min(limit, len(a), len(b)) and a[expected] == b[expected]:
+                expected += 1
+            self.assertEqual(shared_prefix(a, b, limit), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()
