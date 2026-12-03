@@ -141,7 +141,7 @@ pushd minigraph
 # gc-rescue: opt-in --gc-rescue, mapping that keeps the linear chains graph chaining loses although
 # they overlap no other alignment of the query, such as a short flank between a contig end and a
 # rearrangement (off by default in minigraph; cactus's config turns it on for mapping).
-git checkout 6ab3a84df509548fd0ae39aa1f68d5f5c31ad6f0
+git checkout b6a49903d081be2390271dadbfb536d38cea094b
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
