@@ -733,8 +733,10 @@ class TestCase(unittest.TestCase):
         # with the exact GAF overlap filter turned off (<graphmap GAFOverlapFilterExact="0">), for the
         # stock gaffilter rule, whole-record deletion.  the tests run through cactus-pangenome keep
         # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>) stays
-        # on, as it is by default
-        stock_filter_config_path = self._write_pangenome_config('stockfilter', graphmap_attribs={'GAFOverlapFilterExact': '0'})
+        # on, as it is by default, and the divergent-stretch filter (<graphmap PAFDivergentStretchFilter>),
+        # which is off by default, is turned on
+        stock_filter_config_path = self._write_pangenome_config('stockfilter', graphmap_attribs={'GAFOverlapFilterExact': '0',
+                                                                                               'PAFDivergentStretchFilter': '1'})
         subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), seq_file_path, mg_path, paf_path,
                                '--outputFasta', fa_path, '--delFilter', '2000000', '--configFile', stock_filter_config_path,
                                '--logFile', self._yeast_log_path()] + cactus_opts + ['--mapCores', '1'])
@@ -2208,15 +2210,18 @@ class TestCase(unittest.TestCase):
 
     def testYeastPangenomeStepByStepLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset step by step, mapping
-        with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">) and with the
-        target-space one-to-one filter (<graphmap PAFOneToOneFilter>, on by default) """
+        with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">), with the
+        target-space one-to-one filter (<graphmap PAFOneToOneFilter>, on by default) and with the
+        divergent-stretch filter (<graphmap PAFDivergentStretchFilter="1">) """
         name = "local"
         self._run_yeast_pangenome_step_by_step(name)
 
-        # paf-one-to-one ran, once, on the merged PAF: it logs what it read and what it cut
+        # paf-unalign ran, once, on the merged PAF, with both of its steps: each logs what it read and what it cut
         with open(self._yeast_log_path()) as log_file:
-            summaries = [line for line in log_file if '[paf-one-to-one]: ' in line and ' lines in ' in line]
-        self.assertEqual(len(summaries), 1, 'expected one paf-one-to-one summary in the cactus-graphmap log')
+            log_lines = [line for line in log_file if ' lines in ' in line]
+        for step in ('one-to-one', 'divergent'):
+            summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line]
+            self.assertEqual(len(summaries), 1, 'expected one paf-unalign {} summary in the cactus-graphmap log'.format(step))
 
         # the step-by-step join runs standalone without --inputContigSizes, so it writes no
         # clipping report -- only the baseline-free stats

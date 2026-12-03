@@ -431,8 +431,8 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
 
     mg_cores = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "cpu", typeFn=int, default=1)
 
-    # the one-to-one filter runs after all of the mapping: find out now if its tool is missing
-    check_one_to_one_filter_tool(config.xmlRoot)
+    # paf-unalign runs after all of the mapping: find out now if it is missing
+    check_paf_unalign_tool(config.xmlRoot)
 
     # enforce unique prefixes and unzip fastas
     if sanitize:
@@ -571,15 +571,16 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
         paf_was_filtered = del_filter_job.rv(2)
         prev_job = del_filter_job
 
-    # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default).
-    # last of the filters here, so that it judges the lines the others kept, and before the
-    # self-alignments are merged in, which are none of its business
-    one_to_one_opts = one_to_one_filter_options(config.xmlRoot, options.reference, graph_event)
-    if one_to_one_opts is not None:
-        one_to_one_job = prev_job.addFollowOnJobFn(filter_paf_one_to_one_sized, out_paf_id, one_to_one_opts,
-                                                   walltime=cactus_walltime())
-        out_paf_id = one_to_one_job.rv()
-        prev_job = one_to_one_job
+    # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default),
+    # then un-align the divergent stretches beside a strand switch (<graphmap PAFDivergentStretchFilter>,
+    # off by default): one run of paf-unalign.  last of the filters here, so that it judges the lines the
+    # others kept, and before the self-alignments are merged in, which are none of its business
+    unalign_opts = paf_unalign_options(config.xmlRoot, options.reference, graph_event)
+    if unalign_opts is not None:
+        unalign_job = prev_job.addFollowOnJobFn(filter_paf_unalign_sized, out_paf_id, unalign_opts,
+                                                walltime=cactus_walltime())
+        out_paf_id = unalign_job.rv()
+        prev_job = unalign_job
 
     if collapse_paf_id:
         # note: the collapse paf doesn't get merged into unfiltered_paf
@@ -710,10 +711,9 @@ def check_overlap_filter_tools(config_node):
                            'not have: the commit pinned in build-tools/downloadPangenomeTools must be at or after the '
                            'ones adding them'.format(', '.join(missing)))
 
-def one_to_one_filter_options(config_node, reference=None, graph_event="_MINIGRAPH_"):
-    """ the paf-one-to-one options <graphmap PAFOneToOneFilter> asks for, or None when it is off (0, or
-    a config from before the attribute existed).  The lines that take part are those mapped to the
-    graph: a self-alignment (<graphmap collapse>) is many-to-one on purpose """
+def one_to_one_filter_options(config_node):
+    """ the options of paf-unalign's one-to-one step that <graphmap PAFOneToOneFilter> asks for, or None
+    when it is off (0, or a config from before the attribute existed) """
     graphmap_node = findRequiredNode(config_node, "graphmap")
     if not getOptionalAttrib(graphmap_node, "PAFOneToOneFilter", typeFn=bool, default=False):
         return None
@@ -723,54 +723,89 @@ def one_to_one_filter_options(config_node, reference=None, graph_event="_MINIGRA
             raise ValueError()
     except ValueError:
         raise RuntimeError('<graphmap PAFOneToOneFilterMargin> must be a number >= 0, not "{}"'.format(value))
-    opts = ['--margin', value, '--target-prefix', 'id={}|'.format(graph_event)]
+    return (['--one-to-one', '--margin', value] +
+            getOptionalAttrib(graphmap_node, "PAFOneToOneFilterOptions", typeFn=str, default="").split())
+
+def divergent_stretch_filter_options(config_node):
+    """ the options of paf-unalign's divergent step that <graphmap PAFDivergentStretchFilter> asks for, or
+    None when it is off (0, or a config from before the attribute existed) """
+    graphmap_node = findRequiredNode(config_node, "graphmap")
+    if not getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilter", typeFn=bool, default=False):
+        return None
+    rate = getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterMinRate", typeFn=str, default="0.03").strip()
+    try:
+        if not 0 <= float(rate) <= 1:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap PAFDivergentStretchFilterMinRate> must be a number from 0 to 1, not "{}"'.format(rate))
+    distance = getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterMaxDistance", typeFn=str, default="100000").strip()
+    try:
+        if int(distance) < 0:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap PAFDivergentStretchFilterMaxDistance> must be an integer >= 0, not "{}"'.format(distance))
+    return (['--divergent', '--min-rate', rate, '--max-distance', distance] +
+            getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterOptions", typeFn=str, default="").split())
+
+def paf_unalign_options(config_node, reference=None, graph_event="_MINIGRAPH_"):
+    """ the paf-unalign command line that <graphmap PAFOneToOneFilter> and <graphmap
+    PAFDivergentStretchFilter> ask for between them, or None when both are off.  With both on, the one
+    run does the one-to-one step and then the divergent step on what it leaves.  The lines that take part
+    are those mapped to the graph: a self-alignment (<graphmap collapse>) is many-to-one on purpose """
+    one_to_one_opts = one_to_one_filter_options(config_node)
+    divergent_opts = divergent_stretch_filter_options(config_node)
+    if one_to_one_opts is None and divergent_opts is None:
+        return None
+    opts = (one_to_one_opts or []) + (divergent_opts or []) + ['--target-prefix', 'id={}|'.format(graph_event)]
     if reference:
         # the reference is the graph's own backbone: as in filter_paf, its lines are left alone
         opts += ['--ref', reference]
-    opts += getOptionalAttrib(graphmap_node, "PAFOneToOneFilterOptions", typeFn=str, default="").split()
     return opts
 
-def check_one_to_one_filter_tool(config_node):
-    """ with <graphmap PAFOneToOneFilter> on, make sure the cactus-gfa-tools in use has paf-one-to-one,
-    rather than finding out after every genome has been mapped.  It prints its usage, and exits 1,
-    when run without arguments """
-    if one_to_one_filter_options(config_node) is None:
+def check_paf_unalign_tool(config_node):
+    """ with <graphmap PAFOneToOneFilter> or <graphmap PAFDivergentStretchFilter> on, make sure the
+    cactus-gfa-tools in use has paf-unalign, rather than finding out after every genome has been
+    mapped.  It prints its usage, and exits 1, when run without arguments """
+    if paf_unalign_options(config_node) is None:
         return
-    usage = cactus_call(parameters=['bash', '-c', 'paf-one-to-one 2>&1 || true'], check_output=True)
-    if '--margin' not in usage:
-        raise RuntimeError('<graphmap PAFOneToOneFilter="1"> needs paf-one-to-one, which the installed cactus-gfa-tools '
-                           'does not have: the commit pinned in build-tools/downloadPangenomeTools must be at or after '
-                           'the one adding it (PAFOneToOneFilter="0" turns the filter off)')
+    usage = cactus_call(parameters=['bash', '-c', 'paf-unalign 2>&1 || true'], check_output=True)
+    if '--one-to-one' not in usage or '--divergent' not in usage:
+        raise RuntimeError('<graphmap PAFOneToOneFilter="1"> and <graphmap PAFDivergentStretchFilter="1"> need '
+                           'paf-unalign, which the installed cactus-gfa-tools does not have: the commit pinned in '
+                           'build-tools/downloadPangenomeTools must be at or after the one adding it (setting both '
+                           'to "0" turns the filters off)')
 
-# Seconds per GB of PAF for paf-one-to-one, which reads its input twice and the contested lines a
-# third time: 9-11 s (and 0.5 GB of memory) on the 1.1-1.3 GB per-chromosome PAFs of a 464-haplotype
-# human run, so about 10 s/GB, allowed for six times over
-ONE_TO_ONE_SECS_PER_GB = 60
+# Seconds per GB of PAF for paf-unalign.  Each step reads its input two or three times: 27 s for
+# both steps (12 s for the one-to-one step alone, and 0.5 GB of memory) on the 1.2 GB per-chromosome
+# PAFs of a 464-haplotype human run, so about 22 s/GB, allowed for five times over
+PAF_UNALIGN_SECS_PER_GB = 120
 
-def filter_paf_one_to_one(job, paf_id, opts):
-    """ cut out of each haplotype's mappings the stretches that another, better mapping of the same
-    haplotype also places on the same stretch of a graph node (paf-one-to-one, see <graphmap
-    PAFOneToOneFilter>) """
+def filter_paf_unalign(job, paf_id, opts):
+    """ run paf-unalign on the merged PAF: cut out of each haplotype's mappings the stretches that
+    another, better mapping of the same haplotype also places on the same stretch of a graph node
+    (<graphmap PAFOneToOneFilter>), then each contig's divergent stretches beside a strand switch
+    (<graphmap PAFDivergentStretchFilter>), whichever of the two opts asks for """
     work_dir = job.fileStore.getLocalTempDir()
     paf_path = os.path.join(work_dir, 'mg.paf')
-    out_paf_path = os.path.join(work_dir, 'mg.one-to-one.paf')
+    out_paf_path = os.path.join(work_dir, 'mg.unalign.paf')
     job.fileStore.readGlobalFile(paf_id, paf_path)
-    # its summary, on stderr, says how much was covered more than once and how much of that was cut
-    summary = cactus_call(parameters=['paf-one-to-one', paf_path] + opts, outfile=out_paf_path, returnStdErr=True,
+    # each step's summary, on stderr, says what it read and how much it cut.  With both steps, the PAF
+    # between them is written beside the input, and removed
+    summary = cactus_call(parameters=['paf-unalign', paf_path] + opts, outfile=out_paf_path, returnStdErr=True,
                           job_memory=job.memory)
     for line in (summary or '').split('\n'):
         if line.strip():
             RealtimeLogger.info(line.rstrip())
     return job.fileStore.writeGlobalFile(out_paf_path)
 
-def filter_paf_one_to_one_sized(job, paf_id, opts):
-    """ filter_paf_one_to_one, sized off the PAF it is given: whoever schedules it holds a promise.
-    It holds the PAF and its filtered copy on disk, and in memory about 50 bytes a line plus the
-    record table, which came to 0.4 of the PAF's size """
-    return job.addChildJobFn(filter_paf_one_to_one, paf_id, opts,
-                             disk=max(3 * paf_id.size, 2**31), memory=cactus_clamp_memory(max(paf_id.size, 2**32)),
-                             walltime=cactus_walltime(60 + ONE_TO_ONE_SECS_PER_GB * paf_id.size / 1e9,
-                                                      io_bytes=3 * paf_id.size)).rv()
+def filter_paf_unalign_sized(job, paf_id, opts):
+    """ filter_paf_unalign, sized off the PAF it is given: whoever schedules it holds a promise.
+    It holds the PAF, the PAF between its two steps and its filtered copy on disk, and in memory about
+    50 bytes a line plus the one-to-one step's record table, which came to 0.4 of the PAF's size """
+    return job.addChildJobFn(filter_paf_unalign, paf_id, opts,
+                             disk=max(4 * paf_id.size, 2**31), memory=cactus_clamp_memory(max(paf_id.size, 2**32)),
+                             walltime=cactus_walltime(60 + PAF_UNALIGN_SECS_PER_GB * paf_id.size / 1e9,
+                                                      io_bytes=4 * paf_id.size)).rv()
 
 # the columns gaffilter -x writes to its --junctions log, one row per junction between two pieces
 # placed apart on the reference (a jump, an inversion or a cross-chromosome join)
@@ -1585,6 +1620,7 @@ def apply_mgsplit_filter_overrides(config_node):
     # (nor is one haplotype mapping twice to one stretch of the reference something to resolve here:
     # where its contigs go is the question this pass is asking)
     graphmap_node.attrib["PAFOneToOneFilter"] = "0"
+    graphmap_node.attrib["PAFDivergentStretchFilter"] = "0"
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
