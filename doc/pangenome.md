@@ -492,63 +492,24 @@ Things to know:
 
 ### Realigning Centromeres (`--centrolign`)
 
-**Experimental.** [centrolign](https://github.com/jeizenga/centrolign) aligns megabase-scale tandem arrays, such as the active α-satellite arrays of centromeres, which Minigraph-Cactus leaves unaligned. `--centrolign` realigns the reference's α-satellite arrays, or the intervals of a BED, in each chromosome graph that `cactus-align` wrote, before the join's full phase. pgrealign anchors the interval between two nodes of the reference and extracts the haplotypes there, centrolign aligns the haplotypes that cross the region, and pgrealign replaces the region's nodes with centrolign's graph. Every path spells the same sequence afterwards.
-
-The anchors are the nearest reference nodes on either side of the interval that few haplotypes go around (`--max-bypass`). A haplotype whose array never aligned to the reference's can leave the reference before an anchor and come back inside the region, or the reverse; pgrealign extract follows it in and out through those other nodes (`--exit-edges`), so it is aligned with the others, and the replaced region keeps its links to them.
-
-The anchors can lie well outside the interval, so a haplotype's sequence between them can hold much more than its array. pgrealign extract cuts each haplotype's sequence of the region down to its own copy of the interval, with `centrolignTrimMargin` bp on either side: the copy is the stretch densest in k-mers that occur at least twice in the reference's interval and are much rarer in the rest of the reference's region. Where a region holds several intervals, their k-mers are taken together, and the copy runs from the first to the last of that stretch and every other stretch of at least 100 kb, with the sequence between them, leaving out a stretch that reaches a contig's end. The rest stays on the nodes it was on. A haplotype that holds a whole copy is aligned whether or not it crosses the region, as a contig that begins between an array and its anchor does.
-
-A region's haplotypes are aligned in groups, each by a centrolign job of its own. Haplotypes are compared by the share of their rare 31-mers (those occurring at most twice in each) that they have in common, and the groups are clusters by average linkage on it: the two most similar clusters are merged, as long as they share at least `centrolignGroupSimilarity` on average and together have at most `centrolignMaxGroup` haplotypes and `centrolignMaxGroupBp` bases. A haplotype left alone joins the group it shares the most rare 31-mers with on average, if that group has room. The groups' graphs lie side by side in the region.
+**Experimental.** [centrolign](https://github.com/jeizenga/centrolign) aligns megabase-scale tandem arrays, such as the active α-satellite arrays of centromeres, which Minigraph-Cactus leaves largely unaligned. `--centrolign` runs it on each chromosome graph that `cactus-align` wrote, before the join's full phase: [pgrealign](https://github.com/benedictpaten/pgrealign) finds each haplotype's copy of an array, centrolign aligns the copies, in groups of similar haplotypes, and the array's nodes are replaced with the graphs centrolign made. Every path spells the same sequence afterwards.
 
 ```
 cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 --centrolign
 ```
 
-The intervals are on the first `--reference`:
+The arrays are intervals on the first `--reference`:
 
-* `--centrolign` alone finds each chromosome's α-satellite arrays on its reference path, with `pgrealign arrays`. Its `trfind` proposes them, as the tandem repeats whose period is a whole number of monomers of `centrolignMonomer` bp, taken together where they are within `centrolignArrayGap` bp of each other. An array is kept when it is at least `centrolignMinArray` bp long and most of its sequence repeats at one monomer or two and at nothing shorter, which a satellite of another unit does not. It is then cut down to its higher-order repeats, the stretches that match a copy of themselves in at least `centrolignHorIdentity` of their bases with a few kb of the array on either side, and these are realigned where they come to `centrolignMinArray` bp themselves. That leaves out monomeric arrays, and takes in a chromosome's inactive higher-order arrays with its active one. With `centrolignHorIdentity` 0, every array is realigned whole. The arrays found are in the chromosome's archive, as `arrays.bed`.
-* `--centrolign <BED>` takes the intervals from a BED instead, such as the active arrays alone.
-
-The BED's contigs are named as the contig field of the reference's path names (`chr12` for `CHM13#0#chr12`). For CHM13 v2.0, the active arrays of its [CenSat annotation](https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/annotation/chm13v2.0_censat_v2.1.bed) are its `H1L` HORs, merged where they are less than 200 kb apart:
-
-```
-grep -P '\thor_[^\t]*H1L' chm13v2.0_censat_v2.1.bed | cut -f1-4 | sort -k1,1 -k2,2n \
-    | bedtools merge -d 200000 -c 4 -o collapse -i - | awk '$3 - $2 >= 100000' > chm13-active-arrays.bed
-```
-
-It writes two kinds of report to `<outName>.stats/`:
-
-| File | Contents |
-| --- | --- |
-| `centrolign-stats.tsv` | One row per chromosome: the targets, the regions it realigned and those it did not, their alleles, their fragments put back unaligned and those kept on their nodes, the nodes it replaced, and the graph's length before and after. |
-| `centrolign.<chrom>.tar.gz` | The regions and extract tables, a `packages.tsv` with each region's status, haplotype sizes, what trimming cut and the reasons it is complex, a `cores.tsv.gz` with where each haplotype's copy of the interval was found, each group's centrolign log and guide tree, and a `summary.json` of every stage. |
-
-These `<graphmap_join>` config attributes pass options to the stages:
-
-| Attribute | Default | Effect |
-| --- | --- | --- |
-| `centrolignMonomer` | `171` | Length in bp of the monomer of the arrays to find, when no BED is given. |
-| `centrolignMinArray` | `100000` | Shortest array to realign, in bp, when no BED is given. |
-| `centrolignArrayGap` | `20000` | Stretches of an array at most this many bp apart are one array, when no BED is given. |
-| `centrolignRegionsOptions` | `--max-span 10000000 --max-bypass 0.1` | Options to `pgrealign regions`. `--max-bypass` anchors each region on the nearest reference nodes that at most this fraction of the haplotypes go around; without it, the anchors are snarl boundary nodes, which can be megabases apart, past the other satellites around an array. |
-| `centrolignExtractOptions` | `--max-internal-bp 10000000 --allow-inversions --exit-edges --keep-fragments --trim-shared 0.5` | Options to `pgrealign extract`. `--allow-inversions` realigns a region where a haplotype crosses some nodes in the other orientation, aligning its inverted sequence as it reads forward. `--exit-edges` lets a haplotype enter or leave a region through other reference nodes than its anchors, which `--max-bypass` needs. `--keep-fragments` leaves the sequence of a haplotype that does not cross a region, such as a contig that ends inside it, on the nodes it was on, rather than putting it back unaligned; it needs `--exit-edges`. `--trim-shared` leaves the ends of a haplotype's realigned sequence on the nodes they were on, where at least that fraction of the region's haplotypes visit those nodes, so that the groups stay aligned to each other there; it needs `--keep-fragments`. |
-| `centrolignTrimMargin` | `20000` | Bp kept on either side of each haplotype's copy of the interval. A negative value aligns each haplotype's whole sequence of the region, and only haplotypes that cross it. |
-| `centrolignGroupSimilarity` | `0.2` | Haplotypes are put in one group, and aligned together, only where their clusters share at least this share of their rare 31-mers. |
-| `centrolignMaxGroup` | `64` | Most haplotypes aligned in one centrolign job. `0` for no limit. |
-| `centrolignMaxGroupBp` | `0` | Most bases of haplotype sequence aligned in one centrolign job. `0` for no limit. |
-| `centrolignOptions` | | Extra options to `centrolign`. |
-| `centrolignVerify` | `1` | Check that every path of the realigned graph spells what it did before, failing the job if not. |
+* `--centrolign` alone finds the higher-order repeats of each chromosome's α-satellite arrays on its reference path.
+* `--centrolign <BED>` takes the intervals from a BED instead. Its contigs are named as the contig field of the reference's path names (`chr12` for `CHM13#0#chr12`).
 
 Things to know:
 
-* Only each haplotype's whole copy of the interval is aligned. The rest of a region's sequence, such as the satellites between an array and its anchors, or a contig that ends inside its array, stays on the nodes it was on, so keeps the alignment Minigraph-Cactus gave it (`--keep-fragments`). With a negative `centrolignTrimMargin`, only haplotypes that cross a region, in on one side and out on the other, are aligned, all of their sequence between the anchors. A haplotype that goes around the whole region without touching it keeps its own nodes.
-* A region is left as it is when no two of its haplotypes fall in the same group, when it has a base other than A, C, G, T or N, which centrolign cannot keep, or when pgrealign extract finds it complex, as when a haplotype loops back through it.
-* A haplotype that is still in a group of its own, sharing no rare 31-mer with any group that has room, stays in the region unaligned.
-* A centrolign job's time grows with the square of its haplotypes, and its memory faster than their total length.
-* Each group's guide tree is a neighbor-joining tree of its haplotypes' rare 31-mer distances.
-* The realigned haplotypes, other than the reference, are in the full graph only. Minigraph's paths no longer share their nodes once they are realigned, so clipping removes them, even the parts that were aligned before. The clip and filter graphs keep the reference's sequence there, and the parts of the rest of the region's sequence that minigraph's paths share.
-* With `--pgrealign` too, pgrealign runs first, on every target of its own that is not within `centrolignTrimMargin` of a `--centrolign` interval or array, and centrolign realigns the intervals in the graph it made. What pgrealign realigned around an array stays as it is. The paths are checked once, after both, unless `pgrealignVerify` and `centrolignVerify` are both off.
-* It cannot be combined with the bypass options.
+* The realigned haplotypes, other than the reference, are in the full graph only: clipping removes them from the clip and filter graphs.
+* With `--pgrealign` too, pgrealign runs first and leaves the `--centrolign` intervals to centrolign.
+* `<outName>.stats/` gets a `centrolign-stats.tsv`, with one row per chromosome, and a `centrolign.<chrom>.tar.gz` of each chromosome's reports.
+* Its parameters are the `centrolign` attributes of `<graphmap_join>` in the [config](../src/cactus/cactus_progressive_config.xml), which describes each.
+* It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options.
 
 ### Haplotype Sampling Instead of Filtering (NEW)
 
