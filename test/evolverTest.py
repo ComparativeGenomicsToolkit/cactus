@@ -2893,6 +2893,64 @@ class TestCase(unittest.TestCase):
         self.assertEqual(file_sha256(os.path.join(out_path, 'yeast.gbz')),
                          file_sha256(os.path.join(again_path, 'yeast.gbz')))
 
+    def _check_centrolign(self, binariesMode, references):
+        """ cactus-graphmap-join --pgrealign --centrolign on two of the chromosome graphs of a
+        cactus-pangenome run, with a BED of one target for centrolign: chrVIII's CUP1 array, a tandem
+        repeat long enough for each haplotype's copy of it to be found.  pgrealign leaves the target
+        to centrolign and realigns the rest.  The full phase fails the join unless every path spells
+        what it did before, after each of the two (pgrealignVerify, centrolignVerify), so what is
+        left to check here is that centrolign aligned the target, and reported what it did """
+        import json
+        import tarfile
+
+        join_path = os.path.join(self.tempDir, 'join')
+        chroms = ['chrI', 'chrVIII']
+        bed_path = os.path.join(self.tempDir, 'centrolign-targets.bed')
+        with open(bed_path, 'w') as bed_file:
+            bed_file.write('chrVIII\t205000\t240000\n')
+        out_path = os.path.join(self.tempDir, 'centrolign-bed')
+        subprocess.check_call(['cactus-graphmap-join', self._job_store(binariesMode) + '-centrolign-bed', '--vg'] +
+                              [os.path.join(join_path, 'chrom-alignments', c + '.raw.vg') for c in chroms] +
+                              ['--outDir', out_path, '--outName', 'yeast', '--reference'] + references +
+                              ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path,
+                               '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
+                               '--maxCores', '4', '--indexCores', '4'])
+        self.assertTrue(os.path.isfile(os.path.join(out_path, 'yeast.full.gbz')))
+
+        def read_stats(name):
+            with open(os.path.join(out_path, 'yeast.stats', name)) as stats_file:
+                header = stats_file.readline().lstrip('#').split()
+                return {line.split('\t')[0]: dict(zip(header, line.rstrip('\n').split('\t'))) for line in stats_file}
+
+        rows = read_stats('centrolign-stats.tsv')
+        self.assertEqual(sorted(rows), chroms)
+        # nothing to do on the chromosome without a target
+        self.assertEqual((rows['chrI']['targets'], rows['chrI']['aligned']), ('0', '0'))
+        self.assertEqual(rows['chrI']['length_before'], rows['chrI']['length_after'])
+        # the target is one region, whose alleles centrolign aligned
+        row = rows['chrVIII']
+        self.assertEqual((row['targets'], row['regions_ok'], row['extract_ok'], row['aligned'], row['not_aligned']),
+                         ('1', '1', '1', '1', '0'))
+        self.assertGreaterEqual(int(row['alleles']), 2)
+        self.assertGreater(int(row['nodes_added']), 0)
+        with tarfile.open(os.path.join(out_path, 'yeast.stats', 'centrolign.chrVIII.tar.gz')) as archive:
+            names = set(archive.getnames())
+            summary = json.load(archive.extractfile('chrVIII.centrolign/summary.json'))
+        for name in ['regions.tsv.gz', 'msas.jsonl.gz', 'extract/packages.tsv']:
+            self.assertIn('chrVIII.centrolign/' + name, names)
+        self.assertEqual(summary['centrolign'], {'ok': 1})
+        self.assertEqual(summary['centrolign_alleles'], int(row['alleles']))
+        self.assertEqual(sum(sum(groups) for groups in summary['centrolign_groups']), int(row['alleles']))
+        self.assertEqual((summary['length_before'], summary['length_after']),
+                         (int(row['length_before']), int(row['length_after'])))
+
+        # pgrealign ran first, on both chromosomes, and centrolign started from the graphs it wrote
+        pg_rows = read_stats('pgrealign-stats.tsv')
+        self.assertEqual(sorted(pg_rows), chroms)
+        for chrom in chroms:
+            self.assertGreater(int(pg_rows[chrom]['realigned']), 0)
+            self.assertEqual(pg_rows[chrom]['length_after'], rows[chrom]['length_before'])
+
     def testYeastPangenomeMgSplitLocal(self):
         """ Run the pangenome pipeline on yeast with --mgSplit and wholeGenomeRef="0" in
         <graphmap_split>, so that each chromosome's graph is built on that chromosome's reference
@@ -2904,8 +2962,9 @@ class TestCase(unittest.TestCase):
         first pass and runs on each all-sample chromosome graph, which is exported as it was zipped,
         so the bp each zip logs must be exactly the non-reference bp its chromosome's graph lost.
 
-        It also realigns the tandem repeats with --pgrealign (_check_pgrealign).  The graph checks
-        it shares with the other yeast tests are ranges that the realignment stays within. """
+        It also realigns the tandem repeats with --pgrealign (_check_pgrealign), and one of them with
+        --centrolign (_check_centrolign).  The graph checks it shares with the other yeast tests are
+        ranges that the realignment stays within. """
         name = "local"
         self._run_yeast_pangenome(name, mgSplit=True, wholeGenomeRef=False, pgrealign=True)
 
@@ -2922,6 +2981,9 @@ class TestCase(unittest.TestCase):
 
         # its tandem repeats were realigned with pgrealign
         self._check_pgrealign(name, ['S288C', 'DBVPG6044'])
+
+        # and a tandem repeat with centrolign
+        self._check_centrolign(name, ['S288C', 'DBVPG6044'])
 
     def testYeastPangenomeSplitLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset using cactus-pangenome.
