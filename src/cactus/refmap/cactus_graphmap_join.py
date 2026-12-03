@@ -138,10 +138,14 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # 21-128; 8.4n + 2.2n^2 + 10.6B s fits 136 of the groups, all but the largest of chr21's monomeric
 # arrays, to within 0.66-2.2 times.  those took longer for their size, 2.2-4.7 h for 36-64 alleles of
 # about 100 kb each and 8.6 h for one group of 64, and the same group took up to 1.9 times as long in
-# one join as in another (1.15 at the median).  the estimate is 20n + 6n^2 + 25B s, which is at least
+# one join as in another (1.15 at the median).  the estimate was 20n + 6n^2 + 25B s, which was at least
 # the time of all but two of the groups' 251 runs (0.78 and 0.84 of those).  an earlier estimate of
 # 120 s + 25 s per Mb*sqrt(allele), fit to a fork's build on active arrays alone, gave those monomeric
-# groups 30-75 minutes, and none of the eight finished in twice that.
+# groups 30-75 minutes, and none of the eight finished in twice that.  the quadratic term was fit to
+# groups of at most 64, and larger groups do not follow it: with 57d4e69, seven groups of 69-462 alleles
+# took 35-126 s per allele at 16 threads, 12.9 h for 462 alleles of 94 Mb where it asked for 15 days.  so
+# the estimate is now 400n + 25B s, which is at least the time of every one of that build's 95 timed
+# groups (2-467 alleles) and of all but one of the 683 timed before it (the monomeric group of 64 above)
 # memory: centrolign starts by aligning each allele to itself to calibrate its scoring, as many
 # at once as it has threads.  groups of 8-14 alleles, all calibrating at once, ran out of memory there at
 # 840-880 bytes per bp of the group and peaked at 960-1070 when they had room; oct9's chr22 groups of
@@ -167,8 +171,7 @@ CENTROLIGN_CALIBRATE_BYTES_PER_BP = 2500
 CENTROLIGN_MEMORY_PER_ALLELE = 2 * 2**30
 CENTROLIGN_MIN_MEMORY = 16 * 2**30
 CENTROLIGN_MAX_CORES = 16
-CENTROLIGN_SECS_PER_ALLELE = 20
-CENTROLIGN_SECS_PER_ALLELE_SQUARED = 6
+CENTROLIGN_SECS_PER_ALLELE = 400
 CENTROLIGN_SECS_PER_MB = 25
 
 # vg_to_og: vg convert -f | grep, then odgi build.  n=75, 307-310 s/GB at p50, 357-370 at the max
@@ -2284,7 +2287,13 @@ def neighbor_joining(names, dist):
 # it falls below 20% split the haplotypes into groups whose separate alignments, read off the whole one,
 # made the graph 0-2% bigger and left each haplotype's aligned share as it was.  splitting groups down to
 # 64 haplotypes made it 1-10% bigger; aligning 64 haplotypes of chr12 as five groups of up to 16 made it
-# 2% bigger, in an eighth of the wall time (the groups run in parallel) and a quarter of the memory
+# 2% bigger, in an eighth of the wall time (the groups run in parallel) and a quarter of the memory.
+# the groups are the clusters of that tree at the cut, built from the leaves up so that a cap on their
+# size fills them: cutting the tree from the root down until every cluster fit under 64 left chr21's
+# active array (420 haplotypes) in 29 groups, 7% of its pairs of haplotypes sharing one, where merging up
+# to 64 leaves 9 groups and 13%.  on the same 240 pairs, agreement with centrolign's own pairwise
+# alignments (F1) went from 0.15 to 0.20 over all pairs, and from 0.58 to 0.55 for the pairs that share a
+# group either way, for 1.4 times the centrolign time
 CENTROLIGN_RARE_K = 31
 CENTROLIGN_RARE_MAX_COUNT = 2
 
@@ -2353,15 +2362,17 @@ def centrolign_shared_kmers(kmer_sets):
     np.fill_diagonal(shared, sizes)
     return shared
 
-def centrolign_groups(alleles, min_similarity, max_group):
+def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0):
     """ split alleles ([{'id', 'seq'}], with sequence) into the groups that centrolign aligns apart:
     the similarity of two alleles is the share of their rare k-mers (centrolign_rare_kmers) that they
-    have in common, of the smaller set, and groups are the clusters of an average-linkage tree on it,
-    cut where a cluster's two halves have a mean similarity below min_similarity, or where it has more
-    than max_group alleles.  an allele the cut leaves alone joins the group of two or more it has the
-    highest mean similarity to, if that is above 0 and the group has room, as alone it would go in
-    unaligned.  returns [(ids, guide tree)], largest first: the tree is neighbor-joining on
-    1 - similarity, and None for a group of one """
+    have in common, of the smaller set, and groups are clusters by average linkage on it: the two most
+    similar clusters are merged, as long as their mean similarity is at least min_similarity and
+    together they have at most max_group alleles and max_group_bp bases (0: no limit, for either).
+    a pair too big to merge is passed over, and each of the two can still take a smaller cluster, so
+    the limits leave groups that are nearly full and not the halves of a tree cut top-down.  an allele
+    left alone joins the group of two or more it has the highest mean similarity to, if that is above 0
+    and the group has room, as alone it would go in unaligned.  returns [(ids, guide tree)], largest
+    first: the tree is neighbor-joining on 1 - similarity, and None for a group of one """
     import numpy as np
     n = len(alleles)
     if n == 0:
@@ -2371,34 +2382,40 @@ def centrolign_groups(alleles, min_similarity, max_group):
     smaller = np.minimum.outer(sizes, sizes)
     sim = np.divide(shared, smaller, out=np.zeros((n, n)), where=smaller > 0)
     np.fill_diagonal(sim, 1.0)
+    max_group = max_group if max_group > 0 else n
+    lengths = np.array([len(a['seq']) for a in alleles], dtype=np.int64)
+    max_group_bp = max_group_bp if max_group_bp > 0 else int(lengths.sum())
 
-    # average linkage: merge the most similar pair of clusters, whose similarity to the rest is then the
-    # size-weighted mean of theirs.  a tree node is (left, right, merge similarity, leaves)
+    # average linkage: a merged cluster's similarity to the rest is the size-weighted mean of its two
+    # parts'.  link has every pair of clusters, and candidate only the pairs that fit within the limits
     link = sim.copy()
     np.fill_diagonal(link, -np.inf)
-    trees = [(i, None, None, [i]) for i in range(n)]
+    candidate = np.where(lengths[:, None] + lengths[None, :] <= max_group_bp, link, -np.inf) if max_group > 1 \
+                else np.full((n, n), -np.inf)
+    members = [[i] for i in range(n)]
     size = np.ones(n)
-    for _ in range(n - 1):
-        x, y = np.unravel_index(np.argmax(link), link.shape)
+    bp = lengths.copy()
+    while True:
+        x, y = np.unravel_index(np.argmax(candidate), candidate.shape)
+        if not candidate[x, y] >= min_similarity:
+            break
         merged = (size[x] * link[x] + size[y] * link[y]) / (size[x] + size[y])
-        trees[x] = (trees[x], trees[y], link[x, y], trees[x][3] + trees[y][3])
+        members[x] += members[y]
+        members[y] = None
         size[x] += size[y]
+        bp[x] += bp[y]
+        size[y] = bp[y] = 0
         link[x, :] = link[:, x] = merged
         link[y, :] = link[:, y] = -np.inf
         link[x, x] = -np.inf
-        trees[y] = None
-    root = next(t for t in trees if t is not None)
-    groups = []
-    stack = [root]
-    while stack:
-        t = stack.pop()
-        if t[1] is not None and (t[2] < min_similarity or len(t[3]) > max_group):
-            stack += [t[0], t[1]]
-        else:
-            groups.append(t[3])
+        fits = np.where((size[x] + size <= max_group) & (bp[x] + bp <= max_group_bp), link[x], -np.inf)
+        candidate[x, :] = candidate[:, x] = fits
+        candidate[y, :] = candidate[:, y] = -np.inf
+    groups = [m for m in members if m is not None]
     joined = [g for g in groups if len(g) > 1]
     for g in [g for g in groups if len(g) == 1]:
-        best = max(((sim[g[0], h].mean(), k) for k, h in enumerate(joined) if len(h) < max_group), default=None)
+        best = max(((sim[g[0], h].mean(), k) for k, h in enumerate(joined)
+                    if len(h) < max_group and lengths[h].sum() + lengths[g[0]] <= max_group_bp), default=None)
         if best is not None and best[0] > 0:
             joined[best[1]].append(g[0])
         else:
@@ -2559,6 +2576,7 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
     # jobs' follow-on, and not this job's, so that clip_vg, which follows this job, waits for it)
     min_similarity = getOptionalAttrib(join_xml_node, 'centrolignGroupSimilarity', typeFn=float, default=0.2)
     max_group = getOptionalAttrib(join_xml_node, 'centrolignMaxGroup', typeFn=int, default=64)
+    max_group_bp = getOptionalAttrib(join_xml_node, 'centrolignMaxGroupBp', typeFn=int, default=0)
     region_root_job = Job()
     job.addChild(region_root_job)
     region_results = []
@@ -2570,7 +2588,7 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
                   'kept_fragments': pkg.get('kept_fragments', 0), 'kept_fragment_bp': pkg.get('kept_fragment_bp', 0)}
         # centrolign reads any base but ACGTN as a gap, which would change the haplotypes' sequence
         unsupported = [a['id'] for a in alleles if re.search('[^ACGTNacgtn]', a['seq'])]
-        groups = [] if unsupported else centrolign_groups(alleles, min_similarity, max_group)
+        groups = [] if unsupported else centrolign_groups(alleles, min_similarity, max_group, max_group_bp)
         if unsupported:
             record = dict(record, status='unsupported_bases', message='bases other than ACGTN in ' + ','.join(unsupported))
         elif not groups or len(groups[0][0]) < 2:
@@ -2615,7 +2633,6 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
                 cores=cores, disk=max(2**30, allele_bp * 20),
                 memory=cactus_clamp_memory(min(memory, max_mem)),
                 walltime=cactus_walltime(CENTROLIGN_SECS_PER_ALLELE * len(ids) +
-                                         CENTROLIGN_SECS_PER_ALLELE_SQUARED * len(ids) ** 2 +
                                          CENTROLIGN_SECS_PER_MB * allele_bp / 1e6))
             group_results.append(group_job.rv())
         region_results.append((record, group_results, job.fileStore.writeGlobalFile(unaligned_path)))
