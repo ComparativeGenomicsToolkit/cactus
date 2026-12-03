@@ -503,7 +503,7 @@
 	<!-- cactus-graphmap options -->
 	<!-- assemblyName: special name of "virtual" minigraph assembly, which is just the list of sequences from the graph. -->
 	<!-- dotHaplotypes: read a seqfile genome name with no '#' that ends in .N (N an integer), like HG002.1, as the old spelling of haplotype N of its sample (HG002#1). With "0", such a name is taken as it is (GCA_054883195.1 is a sample of that name). This only applies to the names in a seqfile (and the names given on the command line in place of them). This default will change to "0" -->
-	<!-- minigraphMapOptions: flags to pass to minigraph for mapping -->
+	<!-- minigraphMapOptions: flags to pass to minigraph for mapping.  gc-rescue (with a double dash) keeps the alignments that minigraph's graph chaining otherwise loses although they overlap no other alignment of the contig: a stretch whose best link to a neighbouring alignment costs more than the stretch scores, or the two flanks of a rearrangement, which chain to each other across it and are then discarded as secondary to it.  These are mostly short (a few kb) and next to a contig end or between two rearrangements.  It needs the minigraph of the cactus builds (the glennhickey/minigraph fork): stock minigraph exits on it.  Remove it to map as before. -->
 	<!-- minigraphConstructOptions: flags to pass to minigraph for construction.  ggs-cnv (with a double dash; for construction only, not for minigraphMapOptions) places copy-number variants by their own sequence, so that a lost copy is not routed through a near-identical paralog and a gained copy is inserted instead of skipped.  Remove it to build the graph as before.  par-align (also with a double dash) aligns the gaps between anchors in parallel, without changing the output.  It is the default in the minigraph cactus builds, so removing it changes nothing: no-par-align turns it off.  ggs-ends (with ggs-end-min, both double-dashed) adds the part of a query that overhangs a chromosome end of the graph, if it is at least ggs-end-min bp, as a tip of its own, so that a subtelomere that differs from the reference's gets into the graph.  It goes with telomereAnchors: without them, cactus-graphmap-join removes those tips again as stubs.  All three need that minigraph (the glennhickey/minigraph fork): stock minigraph exits on them. -->
 	<!-- minigraphConstructBatchSize: break minigraph construction into chunks of this size. this allows recovering from a failure during graph construction, and avoiding really long argument lists for each job. -->
 	<!-- minimapCollapseOptions: options for minimap2 when using it for  self-alignments. Note these were inspired in part by https://github.com/lh3/minimap2/issues/106 !-->
@@ -553,7 +553,7 @@
 	<graphmap
 		 assemblyName="_MINIGRAPH_"
 		 dotHaplotypes="1"
-		 minigraphMapOptions="-c -xasm --par-align"
+		 minigraphMapOptions="-c -xasm --par-align --gc-rescue"
 		 minigraphConstructOptions="-c -xggs --par-align --ggs-cnv --ggs-ends --ggs-end-min 10000"
 		 minimapCollapseOptions="-c -D -xasm5 -m500"
 		 collapse="none"
