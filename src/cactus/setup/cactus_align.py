@@ -34,7 +34,7 @@ from cactus.pipeline.cactus_workflow import cons_core_scale
 from cactus.shared.common import clean_jobstore_files
 from cactus.shared.version import cactus_commit
 from cactus.shared.configWrapper import ConfigWrapper
-from cactus.refmap.cactus_graphmap import filter_paf
+from cactus.refmap.cactus_graphmap import filter_paf, filter_paf_end_pins, filter_paf_needs_sequences
 from cactus.refmap.cactus_minigraph import check_sample_names
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.paf.last_scoring import parse_train_file, apply_scores_to_config
@@ -96,8 +96,9 @@ def main():
     parser.add_argument("--minIdentity", type=float, help = "Ignore PAF lines with identity (column 10/11) < this (overrides minIdentity in <graphmap> in config)")
     parser.add_argument("--pinEnds", action="store_true", default=False,
                         help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
-                        "on the same nodes as the reference's.  For input that was cut at shared anchors, to be aligned piece by piece "
-                        "and put back together: map it with cactus-graphmap --pinEnds too (sets endPins in <graphmap> in config)")
+                        "on the same nodes as the reference's.  The pinned contigs also keep their mapping blocks under minGAFBlockLength.  "
+                        "For input that was cut at shared anchors, to be aligned piece by piece and put back together: give --pinEnds to "
+                        "cactus-graphmap and cactus-graphmap-split too (sets endPins in <graphmap> in config)")
     parser.add_argument("--scoresFile", type=str,
                         help = "File containing scoring parameters (a .train file, as made by cactus-minigraph by default, or from last-train)")
     parser.add_argument("--scoresFromChromfile", action="store_true", default=False,
@@ -519,13 +520,21 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
     # run spent the split stage preserving those reference alignments and then dropped them here
     # anyway.  that is the common path, not just --noSplit.  referenceEvents[0] matches the "first
     # reference" convention cactus-graphmap-split already normalises to.
+    #
+    # with end pins, the contigs that get one have a minimum block length of their own, and the filter reads the
+    # sanitized sequences to find them (as it does in cactus-graphmap-split): it then follows the job that makes them
     if do_filter_paf:
         paf_filter_mem = max(paf_size * 10, 2**32)
-        paf_filter_job = head_job.addChildJobFn(filter_paf, paf_id, config_wrapper,
-                                                reference=referenceEvents[0] if referenceEvents else None,
-                                                disk = paf_size * 10, memory=paf_filter_mem,
-                                                walltime=cactus_walltime(FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
-                                                                         io_bytes=2 * paf_size))
+        filter_reference = referenceEvents[0] if referenceEvents else None
+        if filter_paf_needs_sequences(config_wrapper, filter_reference):
+            paf_filter_job = sanitize_job.addFollowOnJobFn(filter_paf_end_pins, paf_id, paf_size, config_wrapper,
+                                                           filter_reference, new_seq_id_map, walltime=cactus_walltime())
+        else:
+            paf_filter_job = head_job.addChildJobFn(filter_paf, paf_id, config_wrapper,
+                                                    reference=filter_reference,
+                                                    disk = paf_size * 10, memory=paf_filter_mem,
+                                                    walltime=cactus_walltime(FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
+                                                                             io_bytes=2 * paf_size))
         paf_id = paf_filter_job.rv()
 
     # apply tree scaling to reflect branch scaling and/or uncertainty in ancestor placement/sequences

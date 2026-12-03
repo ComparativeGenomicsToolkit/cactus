@@ -40,7 +40,15 @@ the rest of the contig's end still has to be mapped.  Where a cut falls a few kb
 graph chaining loses the alignment of the stretch between the two (a flank that chains to the piece's other flank
 across the rearrangement is discarded as secondary to it, and one whose link to its neighbour costs more than it
 scores is dropped), and nothing later can align it.  So with end pins on, the contigs are mapped with minigraph's
-gc-rescue option, which keeps such a stretch (end_pin_map_options()).
+gc-rescue option, which keeps such a stretch: it is in the config's minigraphMapOptions, and added to a config's that
+lack it (end_pin_map_options()).
+
+What it keeps is a short mapping block, as are the blocks of a piece on either side of a rearrangement inside it, and
+the PAF filter drops every block under minGAFBlockLength (250 kb) of a contig longer than that: it would take the
+contig's ends back out, and the whole contig if none of its blocks is that long.  So the contigs that get a pin have
+a minimum block length of their own (endPinMinGAFBlockLength, 0: pinned_block_length()), and the filter finds them
+before the alignment with pinned_contigs().  A contig without a pin is filtered as ever, so input that was not cut
+is: the pin, not the option, says that a contig is a piece.
 
 Copyright (C) 2026 by Glenn Hickey
 
@@ -175,39 +183,19 @@ def pin_line(d):
     return '\t'.join(map(str, fields)) + '\n'
 
 
-def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, minigraph_event='_MINIGRAPH_',
-             min_length=20, max_length=10000, skip_ends=(), threads=1):
-    """ pin the contig ends that are exact copies of an end of a contig of event reference to targets
-    pin_<reference contig>_5p and pin_<reference contig>_3p of the minigraph genome (see the top of this file).
-    label names the job in the log, if not None.  fasta_paths maps each event, minigraph_event and reference
-    included, to its fasta, plain or gzipped, whose headers are the PAF's names (id=<event>|<contig>).  An end pins
-    with at least min_length bp, and at most max_length.  skip_ends: (contig, end) pairs, end being 5p or 3p, that
-    are neither pinned nor pinned to.  If anything is pinned, writes out_paf_path, one PAF line (tagged ct:i:1) per
-    pinned end and per reference end they are pinned to, and out_minigraph_path, the minigraph fasta (plain) with
-    the targets appended; otherwise it writes neither.  The fastas are scanned by up to threads processes (fewer for
-    small inputs; spawned, so a script that calls this with threads > 1 needs the usual if __name__ == '__main__'
-    guard).  Returns a dict of PIN_KEYS per line, in the lines' order """
-    start_time = time.time()
-    log_name = 'end pins' if label is None else 'end pins for {}'.format(label)
-    if min_length < 1 or max_length < min_length:
-        raise ValueError('end pins need 1 <= min_length <= max_length, not {} and {}'.format(min_length, max_length))
-    if reference not in fasta_paths or reference == minigraph_event:
-        logger.warning('{}: no reference genome ({}); nothing pinned'.format(log_name, reference))
-        return []
-    skip_ends = set(skip_ends)
-    mg_path = fasta_paths[minigraph_event]
-    target_prefix = target_name(minigraph_event, '', '')[:-1]   # that every target's name starts with
-    existing = [name for name in fasta_names(mg_path) if name.startswith(target_prefix)]
-    if existing:
-        logger.warning('{}: the minigraph fasta already has {} targets, such as {}; nothing pinned'.format(
-            log_name, len(existing), min(existing)))
-        return []
-
+def find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads):
+    """ which contig ends pin to which reference ends, for pin_ends() and pinned_contigs(), whose arguments these are
+    (log_name names the caller in the log; skip_ends is a set).  Returns None if the reference's fasta can't be read
+    (it is logged), otherwise (pinned, reads, ref_length, n_contigs, genomes, ref_reasons, reasons): pinned maps a
+    reference end, (contig, end), to its pins, each a dict of event, contig, end, length and pin_bp; reads is
+    reference_ends()'s; ref_length maps a reference contig to its length; n_contigs counts the contigs of genomes, the
+    events scanned; ref_reasons and reasons count the reference ends without a pin and the matching ends not pinned,
+    by REFERENCE_REASONS and REASONS """
     try:
         ref_contigs = list(fasta_ends(fasta_paths[reference], max_length))
     except (OSError, EOFError, zlib.error) as e:
         logger.warning('{}: {}: {}; nothing pinned'.format(log_name, fasta_paths[reference], e))
-        return []
+        return None
     seeds, reads, ref_reasons = reference_ends(ref_contigs, min_length, max_length, skip_ends)
     ref_length = {name: length for name, length, _, _ in ref_contigs}
 
@@ -245,6 +233,42 @@ def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, mi
             pinned[key].append(dict(event=event, contig=contig, end=end, length=length, pin_bp=bp))
     ref_reasons['no_pins'] = len(reads) - len(pinned)
 
+    return pinned, reads, ref_length, n_contigs, genomes, ref_reasons, reasons
+
+
+def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, minigraph_event='_MINIGRAPH_',
+             min_length=20, max_length=10000, skip_ends=(), threads=1):
+    """ pin the contig ends that are exact copies of an end of a contig of event reference to targets
+    pin_<reference contig>_5p and pin_<reference contig>_3p of the minigraph genome (see the top of this file).
+    label names the job in the log, if not None.  fasta_paths maps each event, minigraph_event and reference
+    included, to its fasta, plain or gzipped, whose headers are the PAF's names (id=<event>|<contig>).  An end pins
+    with at least min_length bp, and at most max_length.  skip_ends: (contig, end) pairs, end being 5p or 3p, that
+    are neither pinned nor pinned to.  If anything is pinned, writes out_paf_path, one PAF line (tagged ct:i:1) per
+    pinned end and per reference end they are pinned to, and out_minigraph_path, the minigraph fasta (plain) with
+    the targets appended; otherwise it writes neither.  The fastas are scanned by up to threads processes (fewer for
+    small inputs; spawned, so a script that calls this with threads > 1 needs the usual if __name__ == '__main__'
+    guard).  Returns a dict of PIN_KEYS per line, in the lines' order """
+    start_time = time.time()
+    log_name = 'end pins' if label is None else 'end pins for {}'.format(label)
+    if min_length < 1 or max_length < min_length:
+        raise ValueError('end pins need 1 <= min_length <= max_length, not {} and {}'.format(min_length, max_length))
+    if reference not in fasta_paths or reference == minigraph_event:
+        logger.warning('{}: no reference genome ({}); nothing pinned'.format(log_name, reference))
+        return []
+    skip_ends = set(skip_ends)
+    mg_path = fasta_paths[minigraph_event]
+    target_prefix = target_name(minigraph_event, '', '')[:-1]   # that every target's name starts with
+    existing = [name for name in fasta_names(mg_path) if name.startswith(target_prefix)]
+    if existing:
+        logger.warning('{}: the minigraph fasta already has {} targets, such as {}; nothing pinned'.format(
+            log_name, len(existing), min(existing)))
+        return []
+
+    found = find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads)
+    if found is None:
+        return []
+    pinned, reads, ref_length, n_contigs, genomes, ref_reasons, reasons = found
+
     # a target per reference end with pins, the reference's own line first
     reference_prefix = 'id={}|'.format(reference)
     pins, targets = [], []
@@ -278,13 +302,45 @@ def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, mi
     return [{k: d[k] for k in PIN_KEYS} for d in pins]
 
 
+def pinned_contigs(fasta_paths, reference, minigraph_event='_MINIGRAPH_', min_length=20, max_length=10000, threads=1):
+    """ the contigs with an end that pin_ends() pins, as a set of (event, contig), given its fastas (the minigraph
+    genome's is not needed, nor read) and lengths.  This is what can be said before the alignment: without skip_ends,
+    so with the ends that the telomere anchors go on to take, which are aligned to the reference's end all the same.
+    The reference's own contigs are not in it """
+    if min_length < 1 or max_length < min_length:
+        raise ValueError('end pins need 1 <= min_length <= max_length, not {} and {}'.format(min_length, max_length))
+    if reference not in fasta_paths or reference == minigraph_event:
+        return set()
+    found = find_pins('end pins', fasta_paths, reference, minigraph_event, min_length, max_length, set(), threads)
+    if found is None:
+        return set()
+    return {(d['event'], d['contig']) for pins in found[0].values() for d in pins}
+
+
+def pinned_block_length(graphmap_node):
+    """ The minimum mapping block length of the contigs that get a pin, or None if it is that of every other contig.
+
+    With endPins on in the config's <graphmap> node, it is endPinMinGAFBlockLength (0 unless given) wherever that is
+    less than minGAFBlockLength: the PAF filter then keeps a pinned contig's mapping blocks from that length on, and
+    has to find the pinned contigs (pinned_contigs()).  With endPins off, or with nothing to gain (minGAFBlockLength
+    is no higher: it is 0 for a split against a reference-only graph), it is None, and the filter is as it ever was.
+    """
+    from cactus.shared.common import getOptionalAttrib
+    if not getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):
+        return None
+    min_block = getOptionalAttrib(graphmap_node, 'minGAFBlockLength', typeFn=int, default=0)
+    pin_block = getOptionalAttrib(graphmap_node, 'endPinMinGAFBlockLength', typeFn=int, default=0)
+    return pin_block if pin_block < min_block else None
+
+
 def end_pin_map_options(graphmap_node, map_options=()):
     """ The options that end pins add to minigraph's mapping options (map_options: those it has already, as a list).
 
     With endPins on in the config's <graphmap> node, and endPinRescue not turned off, that is RESCUE_OPTION, unless it
-    is there already: minigraph then keeps the alignments that its graph chaining otherwise loses although they
-    overlap no other alignment of the contig, such as the flank between a cut and a rearrangement a few kb from it.
-    It takes the minigraph that cactus builds (build-tools/downloadPangenomeTools): an older one exits on the option.
+    is there already, as it is in the config's own minigraphMapOptions: minigraph then keeps the alignments that its
+    graph chaining otherwise loses although they overlap no other alignment of the contig, such as the flank between a
+    cut and a rearrangement a few kb from it.  So the pins get it whatever a config's mapping options are.  It takes
+    the minigraph that cactus builds (build-tools/downloadPangenomeTools): an older one exits on the option.
     """
     from cactus.shared.common import getOptionalAttrib
     if not getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):

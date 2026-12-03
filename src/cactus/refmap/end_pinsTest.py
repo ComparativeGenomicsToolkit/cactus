@@ -19,7 +19,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from cactus.refmap.end_pins import (PIN_KEYS, RESCUE_OPTION, end_pin_map_options, low_complexity, pin_ends, pin_summary,
-                                    shared_prefix, target_name)
+                                    pinned_block_length, pinned_contigs, shared_prefix, target_name)
 
 MG = '_MINIGRAPH_'
 REF = 'REF'
@@ -176,6 +176,13 @@ class PinTestCase(unittest.TestCase):
         if verify:
             verify_outputs(self, fasta_paths, out_paf, out_mg, pins, kwargs.get('min_length', 20),
                            kwargs.get('max_length', 10000))
+        if mg_records is None and not kwargs.get('skip_ends'):
+            # the contigs the PAF filter is told of before the alignment, without the minigraph genome, are the
+            # contigs that get a pin
+            lengths = {k: v for k, v in kwargs.items() if k in ('min_length', 'max_length')}
+            others = {event: path for event, path in fasta_paths.items() if event != MG}
+            self.assertEqual(pinned_contigs(others, reference, minigraph_event=MG, **lengths),
+                             {(d['event'], d['contig']) for d in pins if d['event'] != reference})
         return pins, fasta_paths, out_paf, out_mg
 
     def pinned(self, pins):
@@ -409,6 +416,163 @@ class TestMapOptions(unittest.TestCase):
         node.set('endPins', '1')
         self.assertEqual(end_pin_map_options(node, map_options), [])
         self.assertEqual(end_pin_map_options(node, [o for o in map_options if o != RESCUE_OPTION]), [RESCUE_OPTION])
+
+
+class TestPinnedContigs(PinTestCase):
+    """ the contigs with a pin, as the PAF filter finds them before the alignment """
+
+    def test_pinned_and_not(self):
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype()), ('B', 'b1', p.haplotype(right=False)),
+                   ('C', 'c1', p.haplotype(left=False, right=False)), ('C', 'c2', p.haplotype(reverse=True))]
+        _, fasta_paths, _, _ = self.run_pins(contigs)
+        # one pinned end is enough; the reference's own contigs are not in it
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG),
+                         {('A', 'id=A|a1'), ('B', 'id=B|b1'), ('C', 'id=C|c2')})
+
+    def test_not_cut(self):
+        """ input that was not cut at anchors: nothing is pinned, so nothing is told to the filter """
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(left=False, right=False)),
+                   ('B', 'b1', random_dna(p.rng, 500))]
+        pins, fasta_paths, _, _ = self.run_pins(contigs)
+        self.assertEqual(pins, [])
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG), set())
+
+    def test_anchor_not_single_copy(self):
+        """ the ends that pin_ends() passes over are not pinned here either """
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(right=False)), ('A', 'a2', p.haplotype(right=False)),
+                   ('B', 'b1', p.haplotype())]
+        _, fasta_paths, _, _ = self.run_pins(contigs)
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG), {('B', 'id=B|b1')})
+
+    def test_telomere_anchored_end_counts(self):
+        """ an end the telomere anchors take is not pinned, but its contig is still a piece for the filter, which
+        runs before them """
+        p = self.piece
+        contigs = [(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype(right=False))]
+        pins, fasta_paths, _, _ = self.run_pins(contigs, skip_ends=[('id=A|a1', '5p')])
+        self.assertEqual(pins, [])
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG), {('A', 'id=A|a1')})
+
+    def test_no_reference(self):
+        p = self.piece
+        _, fasta_paths, _, _ = self.run_pins([(REF, 'chr1', p.ref), ('A', 'a1', p.haplotype())])
+        self.assertEqual(pinned_contigs(fasta_paths, 'NOT_THERE', minigraph_event=MG), set())
+        self.assertEqual(pinned_contigs(fasta_paths, MG, minigraph_event=MG), set())
+        with self.assertRaises(ValueError):
+            pinned_contigs(fasta_paths, REF, minigraph_event=MG, min_length=0)
+
+
+class TestBlockLength(unittest.TestCase):
+    """ the minimum mapping block length of the contigs with a pin """
+
+    def length(self, attribs):
+        node = ET.fromstring('<graphmap {}/>'.format(' '.join('{}="{}"'.format(k, v) for k, v in attribs.items())))
+        return pinned_block_length(node)
+
+    def test_off_without_pins(self):
+        self.assertIsNone(self.length({'minGAFBlockLength': '250000'}))
+        self.assertIsNone(self.length({'minGAFBlockLength': '250000', 'endPins': '0', 'endPinMinGAFBlockLength': '0'}))
+
+    def test_with_pins(self):
+        self.assertEqual(self.length({'minGAFBlockLength': '250000', 'endPins': '1'}), 0)
+        self.assertEqual(self.length({'minGAFBlockLength': '250000', 'endPins': '1', 'endPinMinGAFBlockLength': '0'}), 0)
+        self.assertEqual(self.length({'minGAFBlockLength': '250000', 'endPins': '1',
+                                      'endPinMinGAFBlockLength': '10000'}), 10000)
+
+    def test_nothing_to_gain(self):
+        # the same length, a higher one, or no minimum at all (a split against a reference-only graph)
+        self.assertIsNone(self.length({'minGAFBlockLength': '250000', 'endPins': '1',
+                                       'endPinMinGAFBlockLength': '250000'}))
+        self.assertIsNone(self.length({'minGAFBlockLength': '250000', 'endPins': '1',
+                                       'endPinMinGAFBlockLength': '500000'}))
+        self.assertIsNone(self.length({'minGAFBlockLength': '0', 'endPins': '1'}))
+        self.assertIsNone(self.length({'endPins': '1'}))
+
+    def test_default_config(self):
+        from cactus.shared.common import cactusRootPath
+        node = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot().find('graphmap')
+        self.assertIsNone(pinned_block_length(node))
+        node.set('endPins', '1')
+        self.assertEqual(pinned_block_length(node), 0)
+
+
+class TestBlockFilter(unittest.TestCase):
+    """ the PAF line filter (cactus_graphmap.filter_paf_lines()) with pinned contigs """
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp(prefix='end_pinsTest_')
+
+    def tearDown(self):
+        shutil.rmtree(self.work_dir)
+
+    @staticmethod
+    def line(query, query_len, start, end, block, mapq=60, target='id=_MINIGRAPH_|s1'):
+        n = end - start
+        return '\t'.join(map(str, [query, query_len, start, end, '+', target, 10 ** 7, start, end, n, n, mapq,
+                                    'gl:i:{}'.format(block), 'gi:f:1.000', 'tp:A:P'])) + '\n'
+
+    def run_filter(self, lines, **kwargs):
+        from cactus.refmap.cactus_graphmap import filter_paf_lines
+        paf = os.path.join(self.work_dir, 'in.paf')
+        out = os.path.join(self.work_dir, 'out.paf')
+        with open(paf, 'w') as f:
+            f.writelines(lines)
+        read, kept = filter_paf_lines(paf, out, 250000, 5, 0.5, 0, -1, reference='REF', **kwargs)
+        with open(out) as f:
+            return f.readlines(), read, kept
+
+    def lines(self):
+        long_piece = [self.line('id=A|a1', 400000, 0, 3000, 3000), self.line('id=A|a1', 400000, 3000, 190000, 187000),
+                      self.line('id=A|a1', 400000, 210000, 400000, 190000)]
+        whole = [self.line('id=B|b1', 5000000, 0, 300000, 300000), self.line('id=B|b1', 5000000, 300000, 320000, 20000)]
+        short = [self.line('id=C|c1', 30000, 0, 3000, 3000)]
+        ref = [self.line('id=REF|chr1', 400000, 0, 1000, 1000)]
+        low_mapq = [self.line('id=A|a1', 400000, 190000, 195000, 5000, mapq=1)]
+        return long_piece, whole, short, ref, low_mapq
+
+    def test_without_pins(self):
+        """ every block under 250 kb of a contig longer than that goes, and a contig with no other goes with them """
+        long_piece, whole, short, ref, low_mapq = self.lines()
+        out, read, kept = self.run_filter(long_piece + whole + short + ref + low_mapq)
+        self.assertEqual(out, whole[:1] + short + ref)
+        self.assertEqual(read['id=A|a1'], 4)
+        self.assertNotIn('id=A|a1', kept)
+
+    def test_pinned_contig_keeps_its_blocks(self):
+        long_piece, whole, short, ref, low_mapq = self.lines()
+        out, read, kept = self.run_filter(long_piece + whole + short + ref + low_mapq, pinned={'id=A|a1'},
+                                          pin_min_block=0)
+        # the other contigs are filtered as before, and the pinned one by everything but the block length
+        self.assertEqual(out, long_piece + whole[:1] + short + ref)
+        self.assertEqual(kept['id=A|a1'], 3)
+
+    def test_pinned_block_length(self):
+        long_piece, whole, short, ref, low_mapq = self.lines()
+        out, _, _ = self.run_filter(long_piece + whole, pinned={'id=A|a1'}, pin_min_block=10000)
+        self.assertEqual(out, long_piece[1:] + whole[:1])
+
+    def test_short_pinned_contig(self):
+        """ a pinned contig no longer than minGAFBlockLength is exempt as it is: its lines stay with the others """
+        long_piece, whole, short, ref, low_mapq = self.lines()
+        pinned_paf = os.path.join(self.work_dir, 'pinned.paf')
+        out, _, _ = self.run_filter(whole + short + ref, pinned={'id=C|c1'}, pin_min_block=0,
+                                    pinned_paf_path=pinned_paf)
+        self.assertEqual(out, whole[:1] + short + ref)
+        self.assertEqual(os.path.getsize(pinned_paf), 0)
+
+    def test_pinned_lines_apart(self):
+        """ given a second file, the pinned contigs' lines go there, for an overlap filter of their own """
+        long_piece, whole, short, ref, low_mapq = self.lines()
+        pinned_paf = os.path.join(self.work_dir, 'pinned.paf')
+        out, _, kept = self.run_filter(long_piece + whole + short + ref + low_mapq, pinned={'id=A|a1'},
+                                       pin_min_block=0, pinned_paf_path=pinned_paf)
+        self.assertEqual(out, whole[:1] + short + ref)
+        with open(pinned_paf) as f:
+            self.assertEqual(f.readlines(), long_piece)
+        self.assertEqual(kept['id=A|a1'], 3)
 
 
 class TestHelpers(unittest.TestCase):

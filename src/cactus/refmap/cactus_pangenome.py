@@ -127,7 +127,8 @@ def pangenome_options(parser):
     # cactus-graphmap and cactus-align options
     parser.add_argument("--pinEnds", action="store_true", default=False,
                         help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
-                        "on the same nodes as the reference's, and map with minigraph's gc-rescue option, which keeps the alignment of a "
+                        "on the same nodes as the reference's.  The pinned contigs also keep their mapping blocks under minGAFBlockLength, "
+                        "and minigraph maps with its gc-rescue option whatever the config's mapping options, which keeps the alignment of a "
                         "contig end that lies beyond a rearrangement.  For input that was cut at shared anchors, to be aligned piece by piece "
                         "and put back together (sets endPins in <graphmap> in config)")
 
