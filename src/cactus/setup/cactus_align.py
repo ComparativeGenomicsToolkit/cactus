@@ -97,7 +97,7 @@ def main():
     parser.add_argument("--pinEnds", action="store_true", default=False,
                         help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
                         "on the same nodes as the reference's.  For input that was cut at shared anchors, to be aligned piece by piece "
-                        "and put back together (sets endPins in <graphmap> in config)")
+                        "and put back together: map it with cactus-graphmap --pinEnds too (sets endPins in <graphmap> in config)")
     parser.add_argument("--scoresFile", type=str,
                         help = "File containing scoring parameters (a .train file, as made by cactus-minigraph by default, or from last-train)")
     parser.add_argument("--scoresFromChromfile", action="store_true", default=False,

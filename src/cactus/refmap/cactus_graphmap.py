@@ -62,6 +62,10 @@ def main():
     parser.add_argument("--mapCores", type=int, help = "Number of cores for minigraph.  Overrides graphmap cpu in configuration")
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
     parser.add_argument("--collapseRefPAF", help ="Incorporate given (reference-only) self-alignments in PAF format [Experimental]")
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="For input that was cut at shared anchors, to be aligned with cactus-align --pinEnds: map with minigraph's "
+                        "gc-rescue option, which keeps the alignment of a contig end that lies beyond a rearrangement "
+                        "(sets endPins in <graphmap> in config)")
     parser.add_argument("--inGAF", type=str, default=None,
                         help = "Reuse the mappings in this GAF (from a previous cactus-graphmap or cactus-pangenome run) instead "
                         "of running minigraph for the genomes it covers. For use with a graph made by cactus-minigraph --inGFA")
@@ -190,6 +194,10 @@ def graph_map(options):
             if options.batchSystem.lower() in ['single_machine', 'singleMachine']:
                 mg_cores = min(mg_cores, cactus_cpu_count(), int(options.maxCores) if options.maxCores else sys.maxsize)
                 findRequiredNode(config_node, "graphmap").attrib["cpu"] = str(mg_cores)
+
+            # input cut at anchors: minigraph_map_one() adds what end pins need to the mapping options
+            if getattr(options, 'pinEnds', False):
+                findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
 
             # apply the collapse overrides
             if options.collapse:
@@ -1321,6 +1329,9 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
         opts_list += ["-c"]
     if "-t" not in opts_list:
         opts_list += ["-t", str(int(job.cores))]
+    # input cut at anchors (<graphmap endPins>): keep the alignments of contig ends that graph chaining loses
+    from cactus.refmap.end_pins import end_pin_map_options
+    opts_list += end_pin_map_options(xml_node, opts_list)
     # penalties given in minigraphMapOptions win over the trained ones
     if scores_id and "--wfa-pen" not in opts_list and getOptionalAttrib(xml_node, "lastTrainMap", typeFn=bool, default=False):
         scores_path = os.path.join(work_dir, "mg.train")

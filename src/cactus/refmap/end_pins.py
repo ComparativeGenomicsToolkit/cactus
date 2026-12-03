@@ -35,6 +35,13 @@ cactus_consolidated:
 Contig ends that match no reference end (a contig that breaks inside the piece, a chromosome end) are left alone, so
 on input that was not cut at anchors this pins next to nothing.
 
+A pin joins a contig's end to the reference's over what the two share exactly, which stops at the first difference:
+the rest of the contig's end still has to be mapped.  Where a cut falls a few kb from a rearrangement, minigraph's
+graph chaining loses the alignment of the stretch between the two (a flank that chains to the piece's other flank
+across the rearrangement is discarded as secondary to it, and one whose link to its neighbour costs more than it
+scores is dropped), and nothing later can align it.  So with end pins on, the contigs are mapped with minigraph's
+gc-rescue option, which keeps such a stretch (end_pin_map_options()).
+
 Copyright (C) 2026 by Glenn Hickey
 
 Released under the MIT license, see LICENSE.txt
@@ -53,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 PIN_MAPQ = 60
 ENDS = ('5p', '3p')
+# the minigraph mapping option that goes with end pins
+RESCUE_OPTION = '--gc-rescue'
 
 # why a reference end made no target, and why a contig end that matches one was not pinned, in the log's order
 REFERENCE_REASONS = ['short_contig', 'n_in_seed', 'low_complexity', 'shared_seed', 'telomere_anchored', 'no_pins']
@@ -267,6 +276,22 @@ def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, mi
                                      counts(ref_reasons, REFERENCE_REASONS), counts(reasons, REASONS),
                                      time.time() - start_time))
     return [{k: d[k] for k in PIN_KEYS} for d in pins]
+
+
+def end_pin_map_options(graphmap_node, map_options=()):
+    """ The options that end pins add to minigraph's mapping options (map_options: those it has already, as a list).
+
+    With endPins on in the config's <graphmap> node, and endPinRescue not turned off, that is RESCUE_OPTION, unless it
+    is there already: minigraph then keeps the alignments that its graph chaining otherwise loses although they
+    overlap no other alignment of the contig, such as the flank between a cut and a rearrangement a few kb from it.
+    It takes the minigraph that cactus builds (build-tools/downloadPangenomeTools): an older one exits on the option.
+    """
+    from cactus.shared.common import getOptionalAttrib
+    if not getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):
+        return []
+    if not getOptionalAttrib(graphmap_node, 'endPinRescue', typeFn=bool, default=True):
+        return []
+    return [] if RESCUE_OPTION in map_options else [RESCUE_OPTION]
 
 
 def pin_summary(pins):

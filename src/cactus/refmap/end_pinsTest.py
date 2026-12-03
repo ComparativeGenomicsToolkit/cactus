@@ -16,7 +16,10 @@ import shutil
 import tempfile
 import unittest
 
-from cactus.refmap.end_pins import PIN_KEYS, low_complexity, pin_ends, pin_summary, shared_prefix, target_name
+import xml.etree.ElementTree as ET
+
+from cactus.refmap.end_pins import (PIN_KEYS, RESCUE_OPTION, end_pin_map_options, low_complexity, pin_ends, pin_summary,
+                                    shared_prefix, target_name)
 
 MG = '_MINIGRAPH_'
 REF = 'REF'
@@ -366,6 +369,46 @@ class TestPins(PinTestCase):
         pins, _, _, _ = self.run_pins(contigs)
         self.assertEqual([(d['event'], d['reference_end']) for d in pins],
                          [(REF, '3p'), ('A', '3p'), ('B', '3p'), (REF, '5p'), ('A', '5p'), ('B', '5p')])
+
+
+class TestMapOptions(unittest.TestCase):
+    """ what end pins add to minigraph's mapping options """
+
+    def options(self, attribs, map_options='-c -xasm --par-align'):
+        node = ET.fromstring('<graphmap {}/>'.format(' '.join('{}="{}"'.format(k, v) for k, v in attribs.items())))
+        return end_pin_map_options(node, map_options.split())
+
+    def test_off_by_default(self):
+        self.assertEqual(self.options({}), [])
+        self.assertEqual(self.options({'endPins': '0'}), [])
+        # the rescue goes with the pins: on its own it does nothing
+        self.assertEqual(self.options({'endPins': '0', 'endPinRescue': '1'}), [])
+        self.assertEqual(self.options({'endPinRescue': '1'}), [])
+
+    def test_on_with_pins(self):
+        self.assertEqual(RESCUE_OPTION, '--gc-rescue')
+        self.assertEqual(self.options({'endPins': '1'}), [RESCUE_OPTION])
+        self.assertEqual(self.options({'endPins': '1', 'endPinRescue': '1'}), [RESCUE_OPTION])
+        self.assertEqual(self.options({'endPins': 'true'}), [RESCUE_OPTION])
+
+    def test_turned_off(self):
+        self.assertEqual(self.options({'endPins': '1', 'endPinRescue': '0'}), [])
+
+    def test_not_added_twice(self):
+        self.assertEqual(self.options({'endPins': '1'}, '-c -xasm --par-align --gc-rescue'), [])
+
+    def test_default_config(self):
+        """ the shipped config maps with the rescue as it is, so the pins have nothing to add to it; they add it to
+        mapping options without it """
+        from cactus.shared.common import cactusRootPath
+        node = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot().find('graphmap')
+        map_options = node.get('minigraphMapOptions').split()
+        self.assertEqual(node.get('endPins'), '0')
+        self.assertIn(RESCUE_OPTION, map_options)
+        self.assertEqual(end_pin_map_options(node, map_options), [])
+        node.set('endPins', '1')
+        self.assertEqual(end_pin_map_options(node, map_options), [])
+        self.assertEqual(end_pin_map_options(node, [o for o in map_options if o != RESCUE_OPTION]), [RESCUE_OPTION])
 
 
 class TestHelpers(unittest.TestCase):
