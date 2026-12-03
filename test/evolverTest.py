@@ -2777,7 +2777,12 @@ class TestCase(unittest.TestCase):
         repeat long enough for each haplotype's copy of it to be found.  pgrealign leaves the target
         to centrolign and realigns the rest.  The full phase fails the join unless every path spells
         what it did before, after each of the two (pgrealignVerify, centrolignVerify), so what is
-        left to check here is that centrolign aligned the target, and reported what it did """
+        left to check here is that centrolign aligned the target, and reported what it did.
+
+        A haplotype's ends stay on the nodes that half the array's haplotypes visit (pgrealign extract's
+        trim-shared, in centrolignExtractOptions).  Here only four haplotypes reach the array and two
+        hold a copy of it, one of them on such nodes from end to end, which would leave nothing to
+        align: so the nodes that all four visit are the ones kept, and both copies are aligned """
         import json
         import tarfile
 
@@ -2786,11 +2791,18 @@ class TestCase(unittest.TestCase):
         bed_path = os.path.join(self.tempDir, 'centrolign-targets.bed')
         with open(bed_path, 'w') as bed_file:
             bed_file.write('chrVIII\t205000\t240000\n')
+        config_path = os.path.join(self.tempDir, 'config.centrolign.xml')
+        xml_root = ET.parse('src/cactus/cactus_progressive_config.xml').getroot()
+        join_elem = xml_root.find('graphmap_join')
+        self.assertIn('--trim-shared 0.5', join_elem.attrib['centrolignExtractOptions'])
+        join_elem.attrib['centrolignExtractOptions'] = join_elem.attrib['centrolignExtractOptions'].replace(
+            '--trim-shared 0.5', '--trim-shared 1')
+        ET.ElementTree(xml_root).write(config_path)
         out_path = os.path.join(self.tempDir, 'centrolign-bed')
         subprocess.check_call(['cactus-graphmap-join', self._job_store(binariesMode) + '-centrolign-bed', '--vg'] +
                               [os.path.join(join_path, 'chrom-alignments', c + '.raw.vg') for c in chroms] +
                               ['--outDir', out_path, '--outName', 'yeast', '--reference'] + references +
-                              ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path,
+                              ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path, '--configFile', config_path,
                                '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
                                '--maxCores', '4', '--indexCores', '4'])
         self.assertTrue(os.path.isfile(os.path.join(out_path, 'yeast.full.gbz')))
@@ -2817,6 +2829,9 @@ class TestCase(unittest.TestCase):
         for name in ['regions.tsv.gz', 'msas.jsonl.gz', 'extract/packages.tsv']:
             self.assertIn('chrVIII.centrolign/' + name, names)
         self.assertEqual(summary['centrolign'], {'ok': 1})
+        # and their ends were left on the nodes every haplotype visits
+        self.assertGreater(summary['extract']['shared']['cut_bp'], 0)
+        self.assertEqual(summary['extract']['shared']['all_shared'], 0)
         self.assertEqual(summary['centrolign_alleles'], int(row['alleles']))
         self.assertEqual(sum(sum(groups) for groups in summary['centrolign_groups']), int(row['alleles']))
         self.assertEqual((summary['length_before'], summary['length_after']),
