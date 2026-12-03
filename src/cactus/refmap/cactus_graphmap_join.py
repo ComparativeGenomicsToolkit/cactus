@@ -98,12 +98,35 @@ CLIP_VG_SECS_PER_GB = {'full' : 840, 'clip' : 720}
 # a fourth vg clip pass (-d 1, about 38 s/GB) was added after this was measured
 VG_CLIP_VG_SECS_PER_GB = 500
 
-# pgrealign_vg: unmeasured, as --pgrealign is new.  per chromosome it runs vg convert -f (the
-# vg_to_gfa rate, 250 s/GB), vg paths -F and vg snarls, about four single-threaded python passes over
-# a GFA several times the size of the vg, and the realignment itself, whose cost depends on the tandem
-# repeats rather than on bytes.  a guess at well over the clip_vg 'full' rate, until there is a
-# whole-genome run to fit it to
-PGREALIGN_SECS_PER_GB = 2000
+# --pgrealign runs three jobs per chromosome.  measured on the 30-haplotype HPRC graph of the v4.0.0
+# bigeval run, whose 24 chromosome vgs of 0.13-1.07 GB each ran everything in one job of 32 threads:
+# - pgrealign_vg runs everything up to pgrealign extract, and plans the realignment.  its commands took
+#   280-590 s/GB (p50 416) and peaked at 3.5-5.1x the vg's size, in vg snarls.  only vg convert, vg
+#   snarls and pgrealign catalog use the threads, and the jobs kept under two cores busy, so it asks
+#   for at most PGREALIGN_EXTRACT_MAX_CORES of --indexCores, and its rate allows for those three taking
+#   longer with them
+PGREALIGN_EXTRACT_SECS_PER_GB = 1000
+PGREALIGN_EXTRACT_MEMORY_PER_VG = 8
+PGREALIGN_EXTRACT_MAX_CORES = 4
+# - pgrealign_realign runs pgrealign realign, whose cost depends on the tandem repeats, not on bytes:
+#   pgrealign's plan of it gives the memory its largest region needs and how long it would take with a
+#   given number of workers and memory, and pgrealign_vg asks for the job's memory, cores and walltime
+#   from those.  the regions' memory, not the cores, limits how many are aligned at once: with 32
+#   workers and no more memory than the largest region's, the jobs kept 14 cores busy.  so the job
+#   asks for twice the largest region's memory (as that run's single job did, which kept half of it
+#   for the other stages), and for the most cores, of --indexCores halved any number of times, of
+#   which the plan says the regions keep at least PGREALIGN_REALIGN_EFFICIENCY busy.  replayed on
+#   that run's regions with the time each took, that keeps 87% of the cores asked for busy, for 45% as
+#   it ran, in the same time.  since then pgrealign shares abPOA runs within a region and its plan
+#   allows for it: chrY's realign job, 8 cores, kept 73% of them busy and ran in 83% of the plan's
+#   seconds, of which cactus_walltime allows 2.5 times
+PGREALIGN_REALIGN_EFFICIENCY = 0.7
+# - pgrealign_replace runs vg convert -f (the vg_to_gfa rate, 250 s/GB) and pgrealign replace, one
+#   thread of python that took 460-1740 s/GB (p50 870) and peaked at 5.3-13.3x the vg's size, then
+#   reads both GFAs for their lengths.  only vg convert uses the threads
+PGREALIGN_REPLACE_SECS_PER_GB = 2500
+PGREALIGN_REPLACE_MEMORY_PER_VG = 20
+PGREALIGN_REPLACE_MAX_CORES = 2
 # and what pgrealign verify adds to clip_vg's 'full' phase, where it runs by default: vg stats, vg
 # paths -M and vg paths -F on each of two vgs, hashing every base of every path.  also a guess
 PGREALIGN_VERIFY_SECS_PER_GB = 300
@@ -257,9 +280,17 @@ MAKE_XG_SECS_PER_GB = 30
 # which none of the runs built
 MAKE_GIRAFFE_INDEXES_SECS_PER_GB = 12
 
-# make_haplo_index: vg index -j, vg gbwt -r and vg haplotypes -H.  n=3, 8.5-12.1 ks over 408 GB
-# (21-30 s/GB) at 64 cores
-MAKE_HAPLO_INDEX_SECS_PER_GB = 35
+# make_haplo_index: vg index -j, vg gbwt -r and vg haplotypes -H, by the phase of the graph it indexes
+# (for a gref graph, the phase it was made from, whose snarls it has).  'clip': n=3, 8.5-12.1 ks over
+# 408 GB (21-30 s/GB) at 64 cores, and in the v4.0.0 release run, hprc-nov9-mc-chm13, 12.8 ks on the
+# clip graph and 10.2 ks on the gref graph made from it, over 406 GB.  'full': n=1, that run's full
+# graph, 75.1 ks (185 s/GB), 67.9 ks of it in vg haplotypes.  vg haplotypes builds each chromosome on
+# one thread, so the slowest one sets its time, and that follows no size in scope here: its snarls
+# files were 266 MB (clip, 7.7 ks), 534 MB (an earlier --clip 10000000000 graph, 28.1 ks) and 603 MB
+# (full, 67.9 ks).  at the 'clip' rate that job was given 15.2 h and killed.  90 is half the measured
+# rate, not at or above it as the header has these, so with only the one run the factor is all the
+# margin there is: it gives the job 30.7 h, 1.5x what it took
+MAKE_HAPLO_INDEX_SECS_PER_GB = {'full' : 90, 'clip' : 35}
 
 # make_giraffe_indexes starts with vg index -j, as does make_haplo_index unless it is handed the giraffe
 # job's .dist, and it is what needs the most memory on a big graph.  it tracks the snarl decomposition,
@@ -303,9 +334,11 @@ VCF_CAT_SECS_PER_GB = 45
 MERGE_HAL_SECS_PER_GB = 110
 
 # merge_sv_gfa, per GB of gzipped minigraph GFA: pure python, so it issues no command and is
-# invisible in the logs.  a gzipped GFA expands ~8x, and re-compressing that in-process runs at
-# the ~16 MB/s this file already measures for python gzip (see fix_vcf_ploidies)
-MERGE_SV_GFA_SECS_PER_GB = 500
+# invisible in the logs.  this was 500, reasoned from python gzip's speed, until the v4.0.0 release
+# run, hprc-nov9-mc-chm13, where the job took 37 min on 0.89 GB from 25 chromosomes (2.4 ks/GB)
+# after being killed at the 30 min --minWalltime.  n=1, and 1500 is below that rate: it leaves the
+# request (59 min there) 1.6x over what it took and inside an hour-long short partition
+MERGE_SV_GFA_SECS_PER_GB = 1500
 
 # vcf_cat of the vcfwave chunks, per GB of the raw VCF they were cut from.  n=75, 205-272 s/GB at
 # p50 and 289-341 at the max, single-core (that call site asks for no cores)
@@ -323,6 +356,15 @@ VCFNORM_BUB_SECS_PER_GB = 12000
 # the vcflib build from before commit 8f76312f, whose pathological tail is baked into the
 # aggregate; that build also ignored --vcfwaveCores, which is why this is a single-thread rate
 VCFWAVE_SECS_PER_MB = 254
+# and a floor under that, per chunk.  a chunk's time is set by the longest alleles in it, which its
+# bytes do not predict: in the v4.0.0 release run, hprc-nov9-mc-chm13 (5282 chunks at 8 threads),
+# the median chunk took 17 s and the p99 9 min, but 9 chunks of 3-12 MB took 33-100 min against the
+# 30 min --minWalltime that every chunk under ~22 MB got, for 12 --doubleTime retries between them.
+# 6 of the 9 took under an hour, and a seventh took 58 min once and was killed at an hour once.
+# 1420 s, with the staging term, comes to 59-60 min at the default --walltimeFactor, which Slurm,
+# counting in whole minutes, makes an hour: as long as a request can be and still land in an
+# hour-long short partition
+VCFWAVE_CHUNK_SECS = 1420
 
 # cat_stats: concatenate the per-chromosome clip and path stats and gzip them.  those TSVs are
 # promises at the call site and nothing in scope stands in for them, so this is a flat number.
@@ -1013,15 +1055,18 @@ def graphmap_join(options):
 
 def vcflib_checks(job, options, config_node):
     """ run the vcflib checks"""
-        # vcfwave isn't included in the static binary release, so we start by checking it's available
+    # the vcflib tools are in the binary release and docker image, but not in a pip install from
+    # source, so check they're available before any expensive jobs run
     if options.vcfwave and options.vcf:
         vcfwave_check_job = job.addFollowOnJobFn(check_vcfwave, walltime=cactus_walltime())
         job = vcfwave_check_job
 
-    # vcffixup isn't included in the static binary release, so we start by checking it's available
     merge_dup = getOptionalAttrib(findRequiredNode(config_node, "graphmap_join"), "mergeDuplicatesOptions", typeFn=str, default=None) not in [None, "0"]
     wave_norm = getOptionalAttrib(findRequiredNode(config_node, "graphmap_join"), "vcfwaveNorm", typeFn=bool, default=True)
     bub_norm = getOptionalAttrib(findRequiredNode(config_node, "graphmap_join"), "bcftoolsNorm", typeFn=bool, default=False)
+    if options.vcf and (bub_norm or (options.vcfwave and wave_norm)):
+        vcfleftshift_check_job = job.addFollowOnJobFn(check_vcfleftshift, walltime=cactus_walltime())
+        job = vcfleftshift_check_job
     if options.vcf and merge_dup and (bub_norm or (options.vcfwave and wave_norm)):
         vcffixup_check_job = job.addFollowOnJobFn(check_vcffixup, walltime=cactus_walltime())
         job = vcffixup_check_job
@@ -1098,16 +1143,17 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                  typeFn=bool, default=True) for o in realign_options):
             verify_option = ' and '.join(realign_options)
             full_secs_per_gb += PGREALIGN_VERIFY_SECS_PER_GB
-        # the largest job a pgrealign_vg job may start again with, when realign needs more memory, and
-        # the largest a centrolign_region job may have
+        # the most memory a pgrealign_realign job may ask for, and the largest a centrolign_region job
+        # may have
         pgrealign_max_mem = cactus_clamp_memory(max_mem)
         for vg_path, vg_id in zip(options.vg, vg_ids):
             full_resources = dict(disk=vg_id.size * 20, memory=max(2**31, min(vg_id.size * 20, max_mem)),
                                   walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
             if realign_options:
                 # pgrealign_vg or centrolign_vg runs on the graph cactus-align wrote and hands the full phase
-                # the realigned graph as the GFA its gfaffix step would otherwise make from the vg.  with
-                # both, pgrealign_vg runs first, leaving the --centrolign intervals alone, and centrolign_vg
+                # the realigned graph as the GFA its gfaffix step would otherwise make from the vg.  pgrealign_vg
+                # is the first of pgrealign's jobs, and starts the others (pgrealign_realign, pgrealign_replace).
+                # with both, pgrealign_vg runs first, leaving the --centrolign intervals alone, and centrolign_vg
                 # runs on the GFA it made: what pgrealign realigned around an array stays on its nodes
                 # when centrolign_vg cuts each haplotype down to its copy of the array.  each job follows
                 # the one before it
@@ -1126,9 +1172,10 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                       pgrealign_max_mem]
                     pgrealign_resources = dict(
                         exclude_id=chrom_targets_id,
-                        cores=options.indexCores, disk=vg_id.size * 40,
-                        memory=cactus_clamp_memory(min(max(2**33, vg_id.size * 20), max_mem)),
-                        walltime=scaled_walltime(PGREALIGN_SECS_PER_GB, vg_id.size, io_multiple=6))
+                        cores=min(options.indexCores, PGREALIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
+                        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_EXTRACT_MEMORY_PER_VG),
+                                                       max_mem)),
+                        walltime=scaled_walltime(PGREALIGN_EXTRACT_SECS_PER_GB, vg_id.size, io_multiple=6))
                     realign_job = realign_job.addFollowOnJobFn(*pgrealign_args, **pgrealign_resources) \
                         if realign_job else root_job.addChildJobFn(*pgrealign_args, **pgrealign_resources)
                     realign_stats.append(realign_job.rv(1))
@@ -1401,7 +1448,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if workflow_phase in options.xg:
             xg_job = prev_job.addFollowOnJobFn(make_xg, config, options.outName, current_out_dict,
                                                tag=workflow_phase + '.',
-                                               cores=max(options.indexCores, 4),
+                                               cores=options.indexCores,
                                                disk = sum(f.size for f in vg_ids) * 10,
                                                memory=index_mem,
                                                walltime=scaled_walltime(MAKE_XG_SECS_PER_GB,
@@ -1458,7 +1505,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                                   tag=workflow_phase + '.',
                                                   sizing=dict(index_mem=index_mem, index_mem_factor=1.5,
                                                               disk=sum(f.size for f in vg_ids) * 16,
-                                                              walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB,
+                                                              walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB[workflow_phase],
                                                                                        sum(f.size for f in vg_ids),
                                                                                        io_multiple=0.5)),
                                                   walltime=cactus_walltime())
@@ -1628,7 +1675,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
     # siblings in the same phase, and the export would deserialise an unresolved promise and fail.
     exclusion_ids = None
     if do_exclusions and workflow_phases:
-        deepest_phase, deepest_vg_ids, deepest_root_job = workflow_phases[-1]
+        deepest_root_job = workflow_phases[-1][2]
         excl_root_job = Job(walltime=cactus_walltime())
         deepest_root_job.addFollowOn(excl_root_job)
 
@@ -1647,17 +1694,25 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             exclusion_coverage[workflow_phase] = phase_coverage
 
         # the reference is never clipped, so its exclusions can't be measured by absence.  They're
-        # inferred instead as runs with no other assembly aligned, on the deepest graph built.
+        # inferred instead as runs with no other assembly aligned -- on the clip graph, or the full
+        # graph when there is no clip phase (bypass never gets here, so full is always first).
+        # Never on the filter graph, even when it is the deepest: the filter phase removes rare
+        # alleles by design, so reference covered only by rare alleles reads as unaligned there.
+        # On evolverPrimates, where nearly every simulated variant is private to one genome, the d2
+        # graph put 98.8% of the reference in gaps and raised the WARNING; the clip graph has no
+        # gap at all.  On the yeast test the two agree to within 154bp.
+        refgap_phase, refgap_vg_ids, _ = next((p for p in workflow_phases if p[0] == 'clip'),
+                                              workflow_phases[0])
         ref_gap_min = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"),
                                         "refGapMinLength", typeFn=int, default=10000)
         if ref_gap_min > 0 and options.reference:
             ref_event = options.referenceEvents[0]
             gap_ids = []
-            for vg_path, phase_vg_id, input_vg_id in zip(options.vg, deepest_vg_ids, vg_ids):
+            for vg_path, phase_vg_id, input_vg_id in zip(options.vg, refgap_vg_ids, vg_ids):
                 chrom_name = os.path.splitext(os.path.basename(vg_path))[0]
                 gap_job = excl_root_job.addChildJobFn(
                     ref_gaps_job, config, options, vg_path, phase_vg_id, chrom_name, ref_event,
-                    deepest_phase == 'full',
+                    refgap_phase == 'full',
                     disk=input_vg_id.size * 4,
                     # `vg depth -m0` walks the reference at ~53 bytes per base, plus the rest of
                     # the graph on top.  the second term is noise at 6 genomes (which is why this
@@ -1689,9 +1744,10 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             exclusion_ids, full_vg_empty)
 
 def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False, gfa_verify=None):
-    """ run clip-vg.  in the full phase, gfa_id is the graph pgrealign_vg or centrolign_vg made of vg_id,
-    which is used in its place, gfa_realigned says whether it was changed, and gfa_verify names the
-    option that made it (--pgrealign or --centrolign) when its paths are to be checked (pgrealign_verify)
+    """ run clip-vg.  in the full phase, gfa_id is the graph --pgrealign or --centrolign made of vg_id,
+    which is used in its place (None for a graph that was left as it is), gfa_realigned says whether
+    it was changed, and gfa_verify names the option that made it (--pgrealign or --centrolign) when its
+    paths are to be checked (pgrealign_verify)
     """
     assert phase in ['full', 'clip']
     
@@ -1718,8 +1774,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
 
-    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_vg or centrolign_vg, is the graph realigned and
-    # already in GFA, which takes the place of the vg here whether or not gfaffix runs
+    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_replace or centrolign_replace, is
+    # the graph realigned and already in GFA, which takes the place of the vg here whether or not gfaffix runs
     do_gfaffix = phase == 'full' and getOptionalAttrib(join_xml_node, "gfaffix", typeFn=bool, default=True)
     assert not gfa_id or phase == 'full'
     if do_gfaffix or gfa_id:
@@ -1944,10 +2000,10 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     return job.fileStore.writeGlobalFile(clipped_path), out_stats
 
 def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
-    """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_vg or
-    centrolign_vg (as option says) realigned, then gfaffixed, spells what it did in before_path, the vg
+    """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_replace or
+    centrolign_replace (as option says) wrote, then gfaffixed, spells what it did in before_path, the vg
     that cactus-align wrote, and has the same name and metadata, failing the job if not.  Checking the
-    two vgs, rather than the GFAs the realigning job read and wrote, spares vg parsing GFA, and covers
+    two vgs, rather than the GFAs the realigning jobs read and wrote, spares vg parsing GFA, and covers
     gfaffix and the conversion too """
     report_path = after_path + '.pgrealign-verify.json'
     try:
@@ -1982,9 +2038,25 @@ def gfa_sequence_length(gfa_path):
     return length
 
 def pgrealign_call(job, *args):
-    """ run a pgrealign stage, which prints its summary as JSON, and return the summary """
+    """ run a pgrealign stage, and return the summary it prints, as JSON """
     return json.loads(cactus_call(parameters=['pgrealign'] + [str(a) for a in args],
                                   check_output=True, job_memory=job.memory))
+
+def pgrealign_options(config, name):
+    """ the options the config gives a pgrealign stage, as a list """
+    opts = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), name, typeFn=str, default='')
+    return opts.split() if opts else []
+
+def pgrealign_realign_reserve(packages_size):
+    """ the memory of a pgrealign_realign job that is not its regions': realign's own, which holds every
+    package (about 16 times the compressed file, as python objects) and each result as it is made """
+    return max(2**31, 16 * packages_size)
+
+def pgrealign_realign_budget(memory, reserve):
+    """ the GB that the regions pgrealign realign aligns at once may fill (its --max-memory) in a job of
+    this much memory: all but the reserve, less a tenth, as a region's estimate is an upper bound in
+    practice, not a guarantee """
+    return max(0.0, memory - reserve) * 0.9 / 2**30
 
 def pgrealign_reference_contigs(job, vg_path, ref, label, fasta_path=None):
     """ the contigs that the reference sample ref has as one whole path each in the graph vg_path,
@@ -2088,45 +2160,37 @@ def bed_without_overlaps(bed_path, exclude_path, out_path, pad=0):
             out_file.write(line)
     return left_out
 
-def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None, resized=False,
-                 exclude_id=None):
+def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None, exclude_id=None):
     """ realign one chromosome graph with pgrealign, ahead of the full phase: the tandem repeats that
     pgrealign catalog finds on each of its reference paths, or the intervals of targets_id (the
     --pgrealign TARGETS BED), but none that overlaps an interval of exclude_id (the --centrolign TARGETS
-    BED, which centrolign_vg realigns after this job), or lies within centrolignTrimMargin of one.
-    returns the graph as GFA, realigned, for clip_vg to use in place of the
-    vg; the stats: this chromosome's row of pgrealign-stats.tsv and an archive of pgrealign's reports;
-    and whether any region was replaced, for clip_vg to check the paths only then.  a graph pgrealign
-    cannot work on, such as an unplaced bin with no reference path, comes back as it went in.  the
-    memory realign needs is known only once extract has run: a job with too little starts again, as a
-    child with enough (resized), up to max_mem """
+    BED, which centrolign_vg realigns after these jobs), or lies within centrolignTrimMargin of one.
+    returns the graph as GFA, realigned, for clip_vg or centrolign_vg to use in place of the
+    vg, or None if no region was replaced; the stats: this chromosome's row of pgrealign-stats.tsv and
+    an archive of pgrealign's reports; and whether any region was replaced, for clip_vg to check the
+    paths only then.  a graph pgrealign cannot work on, such as an unplaced bin with no reference path,
+    is left as it is.
+
+    this is the first of three jobs: it runs every stage up to extract, which need few cores and little
+    memory, then plans the realignment, which says what pgrealign_realign needs, and starts that job
+    with it, and pgrealign_replace after it, whose results it returns """
     in_vg_path = vg_path
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, vg_path)
     chrom = os.path.splitext(os.path.basename(vg_path))[0]
     ref = options.reference[0]
-    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     threads = str(job.cores)
-
-    def config_opts(name):
-        opts = getOptionalAttrib(join_xml_node, name, typeFn=str, default='')
-        return opts.split() if opts else []
-
-    def pgrealign(*args):
-        return pgrealign_call(job, *args)
 
     # everything under report_dir goes in the archive, except the two tables only replace reads
     report_dir = os.path.join(work_dir, chrom + '.pgrealign')
-    report_skip = {'occurrences.tsv.gz', 'interiors.tsv.gz'}
     os.makedirs(report_dir)
     summary = {'chrom': chrom}
 
-    # pgrealign streams the graph as GFA, and clip_vg's gfaffix reads the same GFA next
+    # pgrealign streams the graph as GFA
     gfa_path = os.path.join(work_dir, chrom + '.gfa')
     cactus_call(parameters=['vg', 'convert', '-f', '-t', threads, vg_path], outfile=gfa_path,
                 job_memory=job.memory)
-    out_gfa_path = gfa_path
 
     # pgrealign anchors its targets on one whole reference path per contig.  Without a targets BED,
     # pgrealign catalog also needs the reference's sequence
@@ -2140,9 +2204,10 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
             job.fileStore.readGlobalFile(targets_id, targets_path)
         else:
             targets_path = os.path.join(report_dir, 'catalog.bed.gz')
-            summary['catalog'] = pgrealign('catalog', '--reference', ref_fa_path, '--contigs', ','.join(contigs),
-                                           '--trfind', 'trfind', '-j', threads, '-o', targets_path,
-                                           *config_opts('pgrealignCatalogOptions'))
+            summary['catalog'] = pgrealign_call(job, 'catalog', '--reference', ref_fa_path,
+                                                '--contigs', ','.join(contigs), '--trfind', 'trfind',
+                                                '-j', threads, '-o', targets_path,
+                                                *pgrealign_options(config, 'pgrealignCatalogOptions'))
         if exclude_id:
             # centrolign_vg replaces each haplotype's copy of its interval, with a margin on either side
             # (centrolignTrimMargin), so what pgrealign made there would be thrown away
@@ -2150,78 +2215,155 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
             targets_path = os.path.join(work_dir, 'targets.kept.bed' + ('.gz' if targets_path.endswith('.gz') else ''))
             exclude_path = os.path.join(work_dir, 'centrolign-targets.bed' + centrolign_targets_suffix(options))
             job.fileStore.readGlobalFile(exclude_id, exclude_path)
-            margin = getOptionalAttrib(join_xml_node, 'centrolignTrimMargin', typeFn=int, default=20000)
+            margin = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), 'centrolignTrimMargin',
+                                       typeFn=int, default=20000)
             summary['targets_left_to_centrolign'] = bed_without_overlaps(all_targets_path, exclude_path, targets_path,
                                                                          pad=max(0, margin))
 
         extract_dir = pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path, work_dir,
-                                                report_dir, summary, config_opts('pgrealignRegionsOptions'),
-                                                config_opts('pgrealignExtractOptions'))
-        if summary.get('extract', {}).get('status', {}).get('ok'):
-            msas_path = os.path.join(report_dir, 'msas.jsonl.gz')
-            packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
-            # whether a region is realigned depends on its package and the config alone, never on the
-            # machine, the batch system or the job: realign has no time limit, and its limits are sizes of
-            # the alignment (--max-cells, --max-work), pgrealign's own or those pgrealignRealignOptions
-            # sets, which leave a region too big for them as it is (too_big).  The memory and time it needs
-            # follow from them, and a job with too little memory starts again, below, rather than realign less
-            realign_opts = ['--abpoa', 'abpoa'] + config_opts('pgrealignRealignOptions')
-            # realign's budget, half the job's memory, covers the regions it aligns at once; extract and
-            # replace, which hold the graph's tables, run before and after it.  The budget decides only
-            # how many run at once, and must hold the largest region realign admits, which plan gives
-            budget_gb = max(1.0, job.memory / 2**30 / 2)
-            plan = pgrealign('realign', '--packages', packages_path, '--plan', '-j', threads,
-                             '--max-memory', '{:.3f}'.format(budget_gb), *realign_opts)
-            summary['realign_plan'] = plan
-            RealtimeLogger.info('pgrealign {}: realign admits {} regions and leaves {} too_big ({}); its largest, '
-                                '{}, needs {} GB, and it should take about {} s'.format(
-                                    chrom, plan['admitted'], sum(plan['too_big'].values()),
-                                    json.dumps(plan['too_big']), plan['largest'], plan['need_gb'], plan['seconds']))
-            if plan['need_gb'] > budget_gb:
-                short = '{} GB of memory for region {}, of which realign has half'.format(plan['need_gb'],
-                                                                                    plan['largest'])
-                want = int((2 * plan['need_gb'] + 1) * 2**30)
-                memory = min(cactus_clamp_memory(want), max_mem or sys.maxsize)
-                if resized or memory < want:
-                    raise RuntimeError('pgrealign {}: realign needs {}, {}.  Raise --maxMemory, or lower pgrealign '
-                                       'realign\'s --max-cells (pgrealignRealignOptions in the config), which bounds '
-                                       'every region\'s memory but changes which are realigned'.format(
-                                           chrom, short,
-                                           'and --maxMemory allows a job at most {:.1f} GiB'.format(memory / 2**30)
-                                           if memory < want else 'even with {:.1f} GiB'.format(job.memory / 2**30)))
-                RealtimeLogger.info('pgrealign {}: starting again with {:.1f} GiB of memory, as realign needs {}'.format(
-                    chrom, memory / 2**30, short))
-                child_job = job.addChildJobFn(pgrealign_vg, options, config, in_vg_path, vg_id, targets_id,
-                                              max_mem, resized=True, exclude_id=exclude_id,
-                                              cores=job.cores, disk=job.disk, memory=memory,
-                                              walltime=scaled_walltime(PGREALIGN_SECS_PER_GB, vg_id.size,
-                                                                       io_multiple=6))
-                return child_job.rv(0), child_job.rv(1), child_job.rv(2)
-            summary['realign'] = pgrealign('realign', '--packages', packages_path, '-o', msas_path, '-j', threads,
-                                           '--max-memory', '{:.3f}'.format(budget_gb), *realign_opts)
-            # every region realign leaves as it is, by status (too_big, not_homologous, ...), where it is seen
-            realigned = summary['realign']['realigned']
-            left = {status: n for status, n in realigned.items() if status != 'ok'}
-            if left:
-                RealtimeLogger.warning('pgrealign {}: realign left {} of {} regions as they were: {}'.format(
-                    chrom, sum(left.values()), sum(realigned.values()), json.dumps(left)))
-            if summary['realign']['realigned'].get('ok'):
-                realigned_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
-                summary['replace'] = pgrealign('replace', '--graph', gfa_path, '--extract', extract_dir,
-                                               '--msas', msas_path, '-o', realigned_gfa_path, '-t', threads)
-                # (pgrealignVerify is checked by clip_vg, on the vg it makes from this GFA)
-                if getOptionalAttrib(join_xml_node, 'pgrealignQC', typeFn=bool, default=False):
-                    summary['qc'] = pgrealign('qc', '--extract', extract_dir, '--msas', msas_path,
-                                              '-o', os.path.join(report_dir, 'qc.tsv'), '--graph', gfa_path,
-                                              '--ref-sample', ref, '-j', threads, '-t', threads,
-                                              '--abpoa', 'abpoa',
-                                              '--max-memory', '{:.1f}'.format(max(1.0, job.memory / 2**30 / 2)))
-                out_gfa_path = realigned_gfa_path
+                                                report_dir, summary,
+                                                pgrealign_options(config, 'pgrealignRegionsOptions'),
+                                                pgrealign_options(config, 'pgrealignExtractOptions'))
 
+    if not summary.get('extract', {}).get('status', {}).get('ok'):
+        # nothing to realign
+        return pgrealign_finish(job, summary, report_dir, gfa_path, None)
+
+    # whether a region is realigned depends on its package and the config alone, never on the machine,
+    # the batch system or the job: realign has no time limit, and its limits are sizes of the alignment
+    # (--max-cells, --max-work), pgrealign's own or those pgrealignRealignOptions sets, which leave a
+    # region too big for them as it is (too_big).  The memory and time it needs follow from them, and
+    # its plan gives both, for pgrealign_realign to ask for
+    packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
+    realign_opts = ['--abpoa', 'abpoa'] + pgrealign_options(config, 'pgrealignRealignOptions')
+    def plan_with(cores, budget_gb=None):
+        return pgrealign_call(job, 'realign', '--packages', packages_path, '--plan', '-j', cores,
+                              *(['--max-memory', '{:.3f}'.format(budget_gb)] if budget_gb else []), *realign_opts)
+    plan = plan_with(1)
+    # the job's memory covers the regions realign aligns at once, which must hold the largest region it
+    # admits (need_gb), and holds nearly twice that where it can, so that the others are not held back
+    # while that one runs
+    reserve = pgrealign_realign_reserve(os.path.getsize(packages_path))
+    need = plan['need_gb'] * 2**30
+    memory = min(cactus_clamp_memory(max(2**33, int(2 * need) + reserve)), max_mem or sys.maxsize)
+    budget_gb = pgrealign_realign_budget(memory, reserve)
+    if budget_gb < plan['need_gb']:
+        raise RuntimeError('pgrealign {}: realign needs a job of {:.1f} GiB, {} GB of it for region {}, and --maxMemory '
+                           'allows a job at most {:.1f} GiB.  Raise --maxMemory, or lower pgrealign realign\'s '
+                           '--max-cells (pgrealignRealignOptions in the config), which bounds every region\'s '
+                           'memory but changes which are realigned'.format(
+                               chrom, (need / 0.9 + reserve) / 2**30, plan['need_gb'], plan['largest'],
+                               memory / 2**30))
+    # and as many cores as the plan says its regions keep busy within that memory
+    cores = options.indexCores
+    while True:
+        plan = plan_with(cores, budget_gb)
+        if cores == 1 or plan['cpu_seconds'] >= PGREALIGN_REALIGN_EFFICIENCY * cores * plan['seconds']:
+            break
+        cores = max(1, cores // 2)
+    summary['realign_plan'] = dict(plan, cores=cores, max_memory=round(budget_gb, 3))
+    RealtimeLogger.info('pgrealign {}: realign admits {} regions and leaves {} too_big ({}); its largest, {}, '
+                        'needs {} GB, and with {} cores and {:.1f} GB for its regions it should take about {} s'.format(
+                            chrom, plan['admitted'], sum(plan['too_big'].values()), json.dumps(plan['too_big']),
+                            plan['largest'], plan['need_gb'], cores, budget_gb, plan['seconds']))
+
+    # the reports so far, for pgrealign_replace: the packages on their own, as pgrealign_realign reads
+    # nothing else
+    report_tar_path = os.path.join(work_dir, chrom + '.pgrealign.tar')
+    with tarfile.open(report_tar_path, 'w') as report_tar:
+        report_tar.add(report_dir, arcname=os.path.basename(report_dir),
+                       filter=lambda info: None if info.name.endswith('/extract/packages.jsonl.gz') else info)
+    report_id = job.fileStore.writeGlobalFile(report_tar_path)
+    packages_id = job.fileStore.writeGlobalFile(packages_path)
+
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+    do_qc = getOptionalAttrib(join_xml_node, 'pgrealignQC', typeFn=bool, default=False)
+    realign_job = job.addChildJobFn(pgrealign_realign, config, chrom, packages_id, reserve,
+                                    cores=cores, memory=memory, disk=2**31 + 4 * packages_id.size,
+                                    walltime=cactus_walltime(plan['seconds'], io_bytes=2 * packages_id.size))
+    # qc aligns as realign does, so with it the job asks for as much, and no walltime, as how long it takes is not planned
+    replace_job = realign_job.addFollowOnJobFn(
+        pgrealign_replace, options, config, in_vg_path, vg_id, report_id, packages_id, summary, realign_job.rv(),
+        cores=cores if do_qc else min(options.indexCores, PGREALIGN_REPLACE_MAX_CORES), disk=vg_id.size * 40,
+        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_REPLACE_MEMORY_PER_VG,
+                                           memory if do_qc else 0), max_mem or sys.maxsize)),
+        walltime=None if do_qc else scaled_walltime(PGREALIGN_REPLACE_SECS_PER_GB, vg_id.size, io_multiple=6))
+    return replace_job.rv(0), replace_job.rv(1), replace_job.rv(2)
+
+def pgrealign_realign(job, config, chrom, packages_id, reserve):
+    """ the second of a chromosome's --pgrealign jobs: align the regions pgrealign_vg extracted, with
+    the cores and memory it asked for from realign's plan.  returns the alignments (msas.jsonl.gz), their
+    manifest, and realign's summary """
+    work_dir = job.fileStore.getLocalTempDir()
+    packages_path = os.path.join(work_dir, 'packages.jsonl.gz')
+    job.fileStore.readGlobalFile(packages_id, packages_path)
+    msas_path = os.path.join(work_dir, 'msas.jsonl.gz')
+    # the budget decides only how many regions run at once: a job that Toil starts again with more
+    # memory runs more of them
+    budget_gb = pgrealign_realign_budget(job.memory, reserve)
+    summary = pgrealign_call(job, 'realign', '--packages', packages_path, '-o', msas_path, '-j', job.cores,
+                             '--max-memory', '{:.3f}'.format(budget_gb), '--abpoa', 'abpoa',
+                             *pgrealign_options(config, 'pgrealignRealignOptions'))
+    # every region realign leaves as it is, by status (too_big, not_homologous, ...), where it is seen
+    realigned = summary['realigned']
+    left = {status: n for status, n in realigned.items() if status != 'ok'}
+    if left:
+        RealtimeLogger.warning('pgrealign {}: realign left {} of {} regions as they were: {}'.format(
+            chrom, sum(left.values()), sum(realigned.values()), json.dumps(left)))
+    return (job.fileStore.writeGlobalFile(msas_path),
+            job.fileStore.writeGlobalFile(msas_path + '.manifest.json'), summary)
+
+def pgrealign_replace(job, options, config, vg_path, vg_id, report_id, packages_id, summary, realigned):
+    """ the last of a chromosome's --pgrealign jobs: splice the regions pgrealign_realign aligned
+    (realigned, what it returned) into the graph, and write the stats.  summary and the reports
+    (report_id, packages_id) are pgrealign_vg's.  returns what pgrealign_vg does """
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    job.fileStore.readGlobalFile(vg_id, vg_path)
+    chrom = summary['chrom']
+    ref = options.reference[0]
+    threads = str(job.cores)
+    gfa_path = os.path.join(work_dir, chrom + '.gfa')
+    cactus_call(parameters=['vg', 'convert', '-f', '-t', threads, vg_path], outfile=gfa_path,
+                job_memory=job.memory)
+
+    with tarfile.open(job.fileStore.readGlobalFile(report_id)) as report_tar:
+        # (python 3.14 extracts with this filter, and 3.12 warns without it; older ones may not have it)
+        report_tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+    report_dir = os.path.join(work_dir, chrom + '.pgrealign')
+    extract_dir = os.path.join(report_dir, 'extract')
+    job.fileStore.readGlobalFile(packages_id, os.path.join(extract_dir, 'packages.jsonl.gz'))
+    msas_id, msas_manifest_id, summary['realign'] = realigned
+    msas_path = os.path.join(report_dir, 'msas.jsonl.gz')
+    job.fileStore.readGlobalFile(msas_id, msas_path)
+    job.fileStore.readGlobalFile(msas_manifest_id, msas_path + '.manifest.json')
+
+    realigned_gfa_path = None
+    if summary['realign']['realigned'].get('ok'):
+        realigned_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
+        summary['replace'] = pgrealign_call(job, 'replace', '--graph', gfa_path, '--extract', extract_dir,
+                                            '--msas', msas_path, '-o', realigned_gfa_path, '-t', threads)
+        # (pgrealignVerify is checked by clip_vg, on the vg it makes from this GFA)
+        if getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), 'pgrealignQC', typeFn=bool,
+                             default=False):
+            summary['qc'] = pgrealign_call(job, 'qc', '--extract', extract_dir, '--msas', msas_path,
+                                           '-o', os.path.join(report_dir, 'qc.tsv'), '--graph', gfa_path,
+                                           '--ref-sample', ref, '-j', threads, '-t', threads, '--abpoa', 'abpoa',
+                                           '--max-memory', '{:.1f}'.format(max(1.0, job.memory / 2**30 / 2)))
+    return pgrealign_finish(job, summary, report_dir, gfa_path, realigned_gfa_path)
+
+def pgrealign_finish(job, summary, report_dir, gfa_path, realigned_gfa_path):
+    """ what a chromosome's --pgrealign jobs return, from the last of them to run: the realigned GFA's
+    id (None if realigned_gfa_path is, as nothing was replaced), the chromosome's row of
+    pgrealign-stats.tsv with the archive of its reports (report_dir), and whether anything was replaced """
+    work_dir = os.path.dirname(report_dir)
+    chrom = summary['chrom']
     summary['length_before'] = gfa_sequence_length(gfa_path)
-    summary['length_after'] = gfa_sequence_length(out_gfa_path)
+    summary['length_after'] = gfa_sequence_length(realigned_gfa_path) if realigned_gfa_path else summary['length_before']
     with open(os.path.join(report_dir, 'summary.json'), 'w') as summary_file:
         json.dump(summary, summary_file, indent=1)
+    # everything under report_dir goes in the archive, except the two tables only replace reads
+    report_skip = {'occurrences.tsv.gz', 'interiors.tsv.gz'}
     archive_path = os.path.join(work_dir, 'pgrealign.{}.tar.gz'.format(chrom))
     with tarfile.open(archive_path, 'w:gz') as archive:
         archive.add(report_dir, arcname=os.path.basename(report_dir),
@@ -2233,7 +2375,7 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
                    (summary.get(stage, {}).values() if stage == 'regions' else [summary.get(stage, {})]))
     replace_stats = summary.get('replace', {})
     realign_counts = summary.get('realign', {}).get('realigned', {})
-    row = [chrom, len(contigs), sum(r.get('targets', 0) for r in summary.get('regions', {}).values()),
+    row = [chrom, len(summary['contigs']), sum(r.get('targets', 0) for r in summary.get('regions', {}).values()),
            status_count('regions', 'status', 'ok'), status_count('regions', 'status', 'too_long'),
            status_count('extract', 'status', 'ok'), status_count('extract', 'status', 'invariant'),
            status_count('extract', 'status', 'complex'), status_count('extract', 'status', 'no_runs'),
@@ -2246,10 +2388,10 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
     RealtimeLogger.info('pgrealign {}: {}'.format(chrom, json.dumps({k: v for k, v in summary.items()
                                                                      if k not in ('catalog', 'qc')})))
 
-    out_gfa_id = job.fileStore.writeGlobalFile(out_gfa_path)
-    return out_gfa_id, {'pgrealign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
-                        os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)}, \
-        out_gfa_path != gfa_path
+    return (job.fileStore.writeGlobalFile(realigned_gfa_path) if realigned_gfa_path else None,
+            {'pgrealign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
+             os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)},
+            realigned_gfa_path is not None)
 
 def neighbor_joining(names, dist):
     """ a Newick tree of names by neighbor-joining on dist, {a: {b: distance}} for every pair """
@@ -2493,8 +2635,8 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     if gfa_id and gfa_realigned:
-        # every step below, and centrolign_replace, starts from a vg.  (a GFA that pgrealign_vg left as
-        # it was is vg_id's own)
+        # every step below, and centrolign_replace, starts from a vg.  (pgrealign_vg returns no GFA for a
+        # graph it left as it was)
         in_gfa_path = os.path.join(work_dir, 'pgrealign.gfa')
         job.fileStore.readGlobalFile(gfa_id, in_gfa_path)
         cactus_call(parameters=['vg', 'convert', '-g', '-p', '-t', str(job.cores), in_gfa_path], outfile=vg_path,
@@ -2992,7 +3134,7 @@ def check_fasta_headers(fa_path, vcf_ref):
     """ fail here, before anything expensive, if the headers are not bare contig names
 
     a header still carrying '#' will not match the CHROM deconstruct emits, and the only symptom
-    is `bcftools norm -f` reporting the contig missing, once every deconstruct, vcfbub and
+    is vcfleftshift reporting the contig missing, once every deconstruct, vcfbub and
     vcfwave job has been paid for
     """
     bad = []
@@ -3358,7 +3500,7 @@ def vcfbub(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_allele, fasta
 
 
 def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
-    """ run bcftools norm and merge_duplicates.py """
+    """ split, left-align with vcfleftshift, and run merge_duplicates.py """
     if vcf_id is None:
         return None, None
     work_dir = job.fileStore.getLocalTempDir()
@@ -3373,11 +3515,24 @@ def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
     view_cmd = ['bcftools', 'view', '-H']
     if getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "filterAC0", typeFn=bool, default=False):
         view_cmd += ['-e', 'AC=0']
+    # left-align with vcfleftshift rather than bcftools norm -f.  norm -f places each record by the
+    # reference alone, so it can slide an insertion onto the base of a SNP the same haplotype
+    # carries (which merge_duplicates.py then fuses into one SNP+indel allele, losing the SNP), or
+    # a deletion across that haplotype's own SNPs.  vcfleftshift trims and shifts the same way,
+    # but stops an indel before it reaches another variant on one of its haplotypes.
+    # it needs sorted input, which vcfwave's output is not, and moving records can unsort them
+    # again.  the two sorts are separate calls, with the sorted records compressed in between,
+    # so that their temporary files never take up disk at the same time
+    sorted_path = os.path.join(work_dir, 'sorted.' + os.path.basename(vcf_path))
     cactus_call(parameters=[['bcftools', 'norm', '-m', '-any', vcf_path],
-                            ['bcftools', 'norm', '-f', fa_ref_path],
                             view_cmd,
                             ['sort', '-k1,1', '-k2,2n', '-s', '-T', work_dir],
+                            ['bgzip']], outfile=sorted_path)
+    cactus_call(parameters=[['bgzip', '-dc', sorted_path],
+                            ['vcfleftshift', '-f', fa_ref_path],
+                            ['sort', '-k1,1', '-k2,2n', '-s', '-T', work_dir],
                             ['bgzip']], outfile=norm_path, outappend=True)
+    os.remove(sorted_path)
     merge_duplicates_opts = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "mergeDuplicatesOptions", typeFn=str, default=None)
     if merge_duplicates_opts not in [None, "0"]:
         merge_path = os.path.join(work_dir, 'merge.' + os.path.basename(vcf_path))
@@ -3387,8 +3542,40 @@ def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
         cactus_call(parameters=merge_cmd)
         norm_path = merge_path
 
+    # join the biallelic records back into multiallelic ones.  "sameref" (the default) joins only the
+    # records at a position that share a REF (see join_same_ref_records()); "any" and "both" are
+    # bcftools norm -m +any / +both, which pad every allele at a position to its longest REF, so that
+    # a SNP or small indel starting where a long deletion does is written as kilobases of REF and
+    # ALT; "none" leaves the records biallelic
+    join_mode = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "vcfJoinMultiallelic",
+                                  typeFn=str, default="sameref")
+    if join_mode not in ['sameref', 'any', 'both', 'none']:
+        raise RuntimeError('vcfJoinMultiallelic must be one of sameref, any, both or none, not "{}"'.format(join_mode))
+
+    # the AC=0 filter above runs before merge_duplicates.py, which then makes AC=0 records of its
+    # own: when it concatenates, say, a SNP and an insertion at the same position on one haplotype,
+    # it moves those haplotypes onto the new allele but still writes both source records out.  the
+    # join would turn every record nobody carries any more into an ALT of the site.
+    # merge_duplicates.py writes biallelic records and recomputes their AC, so a plain AC=0 is exact
+    filter_ac0 = merge_duplicates_opts not in [None, "0"] and \
+        getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), "filterAC0", typeFn=bool, default=False)
+
     multi_path = os.path.join(work_dir, 'multi.' + os.path.basename(vcf_path))
-    postmerge_cmd = [['bcftools', 'norm', '-m', '+any', norm_path]]
+    if join_mode in ['any', 'both']:
+        postmerge_cmd = [['bcftools', 'norm', '-m', '+' + join_mode, norm_path]]
+        if filter_ac0:
+            postmerge_cmd = [['bcftools', 'view', '-e', 'AC=0', norm_path],
+                             ['bcftools', 'norm', '-m', '+' + join_mode, '-']]
+    else:
+        if filter_ac0:
+            filter_path = os.path.join(work_dir, 'filter.' + os.path.basename(vcf_path))
+            cactus_call(parameters=['bcftools', 'view', '-e', 'AC=0', '-Oz', '-o', filter_path, norm_path])
+            norm_path = filter_path
+        if join_mode == 'sameref':
+            join_path = os.path.join(work_dir, 'join.' + os.path.basename(vcf_path))
+            join_same_ref_records(norm_path, join_path)
+            norm_path = join_path
+        postmerge_cmd = [['bgzip', '-dc', norm_path]]
     if merge_duplicates_opts not in [None, "0"]:
         # note, we use vcffixup to fix up AC, AF, NS tags.  bcftools +fill-tags is about 1000 times faster
         # and does more, but isn't in the static binary being delivered with cactus so am using vcflib
@@ -3403,6 +3590,242 @@ def vcfnorm(job, config, vcf_ref, vcf_id, vcf_path, tbi_id, fasta_ref_dict):
     job.fileStore.deleteGlobalFile(tbi_id)
 
     return job.fileStore.writeGlobalFile(multi_path), job.fileStore.writeGlobalFile(tbi_path)
+
+def join_same_ref_records(in_vcf_path, out_vcf_path):
+    """ join the records at each position that share a REF into one multiallelic record, the way
+    bcftools norm -m +any joins records, but leave records with different REFs at a position apart.
+
+    -m +any joins every record at a position, so a SNP or small insertion that starts where a long
+    deletion does is padded to that deletion's REF: a 1 bp change written as kilobases of REF and
+    ALT, which a plain split (bcftools norm -m -any without -f) leaves as it is.  records that share
+    a REF need no padding, so joining only those leaves every allele as small as vcfleftshift made
+    it.  the cost is that a position can have more than one record (deletions of different lengths,
+    say): a VCF may have those, and they overlap no more than the records starting at different
+    positions inside a deletion already do.
+
+    the join follows bcftools' merge_biallelics_to_multiallelic() (vcfnorm.c), so that where all the
+    records at a position share a REF the output is what -m +any writes:
+      QUAL is the largest; ID is the first record's, with each other record's added if not there;
+      FILTER is the first record's plus the other records' filters other than PASS;
+      INFO has the first record's keys.  Number=A and Number=R values are gathered per allele (for
+      numbers, the first record's and then each later record's own alleles; for strings, from every
+      record) and anything else is the first record's value;
+      GT takes each later record's alleles into the first record's, never writing a missing allele
+      over anything or a ref allele over anything but missing.  a haplotype that already has an ALT
+      is a conflict, and its new allele goes to the first slot holding ref or missing, unphased.
+    only GT is merged: a group with any other FORMAT field, or an INFO field of Number=G, is written
+    out unjoined.  the input is a sorted VCF, plain or gzipped, and the output is gzipped (at level
+    1, since bgzip -dc reads it once more to recompress it)
+    """
+    info_header_re = re.compile(rb'^##INFO=<ID=([^,>]+),Number=([^,>]+),Type=([^,>]+)')
+    info_defs = {}
+
+    def open_read(path):
+        return gzip.open(path, 'rb') if path.endswith('.gz') else open(path, 'rb')
+
+    def info_items(info):
+        if info == b'.':
+            return []
+        items = []
+        for kv in info.split(b';'):
+            key, eq, val = kv.partition(b'=')
+            items.append((key, val if eq else None))
+        return items
+
+    def add_id(ids, new_id):
+        # htslib's bcf_add_id(): new_id is added unless it is already there as whole ;-separated entries
+        if ids == b'.':
+            return new_id
+        start = 0
+        while True:
+            i = ids.find(new_id, start)
+            if i < 0:
+                break
+            end = i + len(new_id)
+            if (end == len(ids) or ids[end:end+1] == b';') and (i == 0 or ids[i-1:i] == b';'):
+                return ids
+            start = i + 1
+        return ids + b';' + new_id
+
+    def parse_gt(gt):
+        # [allele, phased] per slot, allele -1 for missing.  as in htslib, the first slot is unphased
+        slots = []
+        phased = False
+        start = 0
+        for i in range(len(gt) + 1):
+            if i == len(gt) or gt[i] in b'|/':
+                allele = gt[start:i]
+                slots.append([-1 if allele == b'.' else int(allele), phased])
+                if i < len(gt):
+                    phased = gt[i:i+1] == b'|'
+                start = i + 1
+        return slots
+
+    def format_gt(slots):
+        out = []
+        for k, slot in enumerate(slots):
+            if slot is None:
+                break
+            if k > 0:
+                out.append(b'|' if slot[1] else b'/')
+            out.append(b'.' if slot[0] < 0 else str(slot[0]).encode())
+        return b''.join(out)
+
+    def join_rows(rows):
+        """ the joined line for rows (lists of fields) that share CHROM, POS and REF, or None to
+        write them unjoined """
+        has_format = [len(row) > 8 for row in rows]
+        if any(has_format) and (not all(has_format) or any(row[8] != b'GT' for row in rows)):
+            return None
+        if any(row[4] == b'.' for row in rows):
+            return None
+
+        # the joined ALTs, and for each row a map from its allele indexes to the joined ones
+        alts = rows[0][4].split(b',')
+        maps = [list(range(len(alts) + 1))]
+        for row in rows[1:]:
+            allele_map = [0]
+            for alt in row[4].split(b','):
+                if alt in alts:
+                    allele_map.append(alts.index(alt) + 1)
+                else:
+                    alts.append(alt)
+                    allele_map.append(len(alts))
+            maps.append(allele_map)
+
+        qual = b'.'
+        best = None
+        for row in rows:
+            if row[5] != b'.' and (best is None or float(row[5]) > best):
+                best, qual = float(row[5]), row[5]
+
+        ids = rows[0][2]
+        for row in rows[1:]:
+            if row[2] != b'.':
+                ids = add_id(ids, row[2])
+
+        filters = [] if rows[0][6] == b'.' else rows[0][6].split(b';')
+        for row in rows[1:]:
+            for flt in ([] if row[6] == b'.' else row[6].split(b';')):
+                if flt != b'PASS' and flt not in filters:
+                    filters = [flt] if filters == [b'PASS'] else filters + [flt]
+
+        infos = [dict(info_items(row[7])) for row in rows]
+        joined_info = []
+        for key, val in info_items(rows[0][7]):
+            number, info_type = info_defs.get(key, (b'.', b'String'))
+            if val is None or info_type == b'Flag':
+                joined_info.append(key)
+            elif number == b'G':
+                return None
+            elif number in [b'A', b'R']:
+                skip = 1 if number == b'A' else 0
+                vals = [b'.'] * (len(alts) + 1 - skip)
+                if info_type in [b'Integer', b'Float']:
+                    # bcftools takes the numbers from the first record, then each later one over its alleles
+                    first_vals = val.split(b',')
+                    if len(first_vals) != len(maps[0]) - skip:
+                        return None
+                    vals[:len(first_vals)] = first_vals
+                    sources = zip(infos[1:], maps[1:])
+                else:
+                    # and strings from every record
+                    sources = zip(infos, maps)
+                for info, allele_map in sources:
+                    if info.get(key) is None:
+                        continue
+                    row_vals = info[key].split(b',')
+                    if info_type in [b'Integer', b'Float'] and len(row_vals) != len(allele_map) - skip:
+                        return None
+                    for j in range(skip, min(len(allele_map), len(row_vals) + skip)):
+                        vals[allele_map[j] - skip] = row_vals[j - skip]
+                joined_info.append(key + b'=' + b','.join(vals))
+            else:
+                joined_info.append(key + b'=' + val)
+
+        fields = [rows[0][0], rows[0][1], ids, rows[0][3], b','.join(alts), qual,
+                  b';'.join(filters) if filters else b'.', b';'.join(joined_info) if joined_info else b'.']
+
+        if has_format[0]:
+            # htslib's genotype arrays: every sample padded to the record's widest ploidy with a
+            # vector-end (None here), which is where printing a genotype stops
+            def gt_arrays(row):
+                gts = [parse_gt(gt.partition(b':')[0]) for gt in row[9:]]
+                width = max(len(gt) for gt in gts)
+                return [gt + [None] * (width - len(gt)) for gt in gts], width
+
+            dest, dest_width = gt_arrays(rows[0])
+            for row, allele_map in zip(rows[1:], maps[1:]):
+                src, src_width = gt_arrays(row)
+                ploidy_changed = dest_width != src_width
+                width = max(dest_width, src_width)
+                for gts in (dest, src):
+                    for gt in gts:
+                        gt.extend([None] * (width - len(gt)))
+                dest_width = width
+                for gt, gt2 in zip(dest, src):
+                    for k2 in range(width):
+                        if gt2[k2] is None:
+                            if ploidy_changed and gt[k2] is not None and gt[k2][0] < 0:
+                                gt[k2] = None
+                            break
+                        allele = gt2[k2][0]
+                        if allele < 0:
+                            continue
+                        if allele == 0 and gt[k2] is not None and gt[k2][0] >= 0:
+                            continue
+                        joined_allele = allele_map[allele]
+                        if gt[k2] is None or gt[k2][0] <= 0:
+                            gt[k2] = [joined_allele, gt[k2] is not None and gt[k2][1]]
+                        else:
+                            for k in range(width):
+                                if gt[k] is None or gt[k][0] <= 0:
+                                    gt[k] = [joined_allele, False]
+                                    break
+            fields.append(b'GT')
+            fields += [format_gt(gt) for gt in dest]
+
+        return b'\t'.join(fields) + b'\n'
+
+    def write_position(lines, out_file):
+        if len(lines) == 1:
+            out_file.write(lines[0])
+            return
+        # the records at this position, grouped by REF in the order they first appear
+        groups = {}
+        for line in lines:
+            row = line.rstrip(b'\n').split(b'\t')
+            groups.setdefault(row[3], []).append((line, row))
+        for group in groups.values():
+            joined = join_rows([row for line, row in group]) if len(group) > 1 else None
+            if joined is not None:
+                out_file.write(joined)
+            else:
+                for line, row in group:
+                    out_file.write(line)
+
+    with open_read(in_vcf_path) as in_file, gzip.open(out_vcf_path, 'wb', compresslevel=1) as out_file:
+        position = None
+        lines = []
+        for line in in_file:
+            if line.startswith(b'#'):
+                match = info_header_re.match(line)
+                if match:
+                    info_defs[match.group(1)] = (match.group(2), match.group(3))
+                out_file.write(line)
+                continue
+            if not line.endswith(b'\n'):
+                line += b'\n'
+            # CHROM and POS, the bytes up to the second tab
+            line_position = line[:line.index(b'\t', line.index(b'\t') + 1)]
+            if line_position != position:
+                if lines:
+                    write_position(lines, out_file)
+                position = line_position
+                lines = []
+            lines.append(line)
+        if lines:
+            write_position(lines, out_file)
 
 def fix_vcf_ploidies(in_vcf_path, out_vcf_path, threads=1):
     """ since we're deconstructing chromosomes independently, we can have cases where a sample
@@ -3533,7 +3956,7 @@ def check_vcfwave(job):
     try:
         cactus_call(parameters=['vcfwave', '-h'])
     except:
-        raise RuntimeError('--vcfwave option used, but vcfwave tool not found in PATH. vcfwave is *not* included in the cactus binary release, but it is in the cactus Docker image. If you have Docker installed, you can try running again with --binariesMode docker. Or running your whole command with docker run. If you cannot use Docker, then you will need to build vcflib yourself before retrying: source code and details here: https://github.com/vcflib/vcflib.  Running the ./build-tools/downloadVCFWave script (from the cactus/ directory) will attemp to download and build vcfwave.')
+        raise RuntimeError('--vcfwave option used, but vcfwave could not be run from PATH. vcfwave is in the bin/ directory of the cactus binary release and in the cactus Docker image. In a source checkout, the ./build-tools/downloadVCFWave script (run from the cactus/ directory) builds it into bin/.')
 
     version = None
     try:
@@ -3549,8 +3972,15 @@ def check_vcffixup(job):
     try:
         cactus_call(parameters=[['echo', '##fileformat=VCFv4.2'], ['vcffixup', '-']])
     except:
-        raise RuntimeError('vcf normalization with merge_duplicates enabled, but vcffixup tool (used in postprocessing) not found in PATH. vcffixup is *not* included in the cactus binary release, but it is in the cactus Docker image. If you have Docker installed, you can try running again with --binariesMode docker. Or running your whole command with docker run. If you cannot use Docker, then you will need to build vcflib yourself before retrying: source code and details here: https://github.com/vcflib/vcflib. Running the ./build-tools/downloadVCFWave script (from the cactus/ directory) will attemp to download and build vcfwave.')    
-    
+        raise RuntimeError('vcf normalization with merge_duplicates enabled, but vcffixup (used in postprocessing) could not be run from PATH. vcffixup is in the bin/ directory of the cactus binary release and in the cactus Docker image. In a source checkout, the ./build-tools/downloadVCFWave script (run from the cactus/ directory) builds it into bin/.')
+
+def check_vcfleftshift(job):
+    """ check to make sure vcfleftshift is installed """
+    try:
+        cactus_call(parameters=['vcfleftshift', '-h'])
+    except:
+        raise RuntimeError('vcf normalization enabled, but vcfleftshift (used to left-align indels) could not be run from PATH. vcfleftshift is in the bin/ directory of the cactus binary release and in the cactus Docker image. In a source checkout, the ./build-tools/downloadVCFWave script (run from the cactus/ directory) builds it into bin/.')
+
 def chunked_vcfwave(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_allele, fasta_ref_dict, tag,
                     max_mem=sys.maxsize):
     """ run vcfwave in parallel chunks.  max_mem is --indexMemory, which no job may ask for more than """
@@ -3635,14 +4065,17 @@ def chunked_vcfwave(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_alle
         # 800x the chunk covers the bulk of the distribution, but peak RSS really tracks the
         # longest alleles vcfwave realigns rather than the chunk's bytes, and each thread pays
         # that separately -- so the floor catches the tail and scales per thread.  no chunk of
-        # two whole-genome HPRC runs, at 24 and 32 threads, exceeded these values.
+        # two whole-genome HPRC runs, at 24 and 32 threads, exceeded these values.  at 8 threads
+        # (the v4.0.0 release run) the per-thread term gave 7.5Gi, which killed one chunk of 5282,
+        # and that chunk peaked at 8.2Gi on its retry; hence the 10Gi under it all.
         # job.memory is --vcfwaveMemory, already clamped, and caps all of it
-        wave_mem = min(job.memory, max(6 * 2**30, job.cores * 960 * 2**20, chunk_id.size * 800))
+        wave_mem = min(job.memory, max(10 * 2**30, job.cores * 960 * 2**20, chunk_id.size * 800))
         vcfwave_job = root_job.addChildJobFn(vcfwave, config, chunk_path, chunk_id,
                                              disk=chunk_id.size * 10, cores=job.cores,
                                              memory=wave_mem,
                                              walltime=cactus_walltime(
-                                                 VCFWAVE_SECS_PER_MB * chunk_id.size / 1e6 / max(1, job.cores or 1),
+                                                 max(VCFWAVE_CHUNK_SECS,
+                                                     VCFWAVE_SECS_PER_MB * chunk_id.size / 1e6 / max(1, job.cores or 1)),
                                                  io_bytes=chunk_id.size * 4))
         chunk_vcf_tbi_ids.append(vcfwave_job.rv())
 
@@ -4008,10 +4441,10 @@ def build_vg_indexes_and_vcf(parent_job, options, config, phase_vg_ids, vg_ids,
 
     # optional haplo index
     if do_haplo:
-        # see the other make_haplo_index call site
+        # see the other make_haplo_index call site.  the rate is the source phase's, whose topology this has
         sizing = dict(index_mem=index_mem, index_mem_factor=1.5,
                       disk=sum(f.size for f in vg_ids) * 16,
-                      walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB,
+                      walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB[source_tag.rstrip('.')],
                                                sum(f.size for f in vg_ids),
                                                io_multiple=0.5))
         if source_index_job:

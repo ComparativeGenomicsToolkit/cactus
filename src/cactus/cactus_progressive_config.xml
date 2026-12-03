@@ -24,8 +24,8 @@
 	<preprocessor memory="littleMemory" preprocessJob="checkUniqueHeaders" checkAssemblyHub="1" active="1"/>
 	<!-- Use RED (Repeat DEtector) to masks repetitive sequence. -->
 	<!-- unmask: discard any previous masking on the input fasta, only masking from Red is kept -->
-	<!-- redOpts: command line options to pass to Red.  -cap 99.8 also masks every k-mer whose count is above the 99.8th percentile of the genome's distinct k-mer counts, and -sketch 1 also masks runs of seeds that are high-copy across the whole genome, which helps with genomes that come with little or no repeat masking.  Set redOpts="" for Red alone. -->
-	<preprocessor unmask="0" memory="mediumMemory" preprocessJob="red" redOpts="-cap 99.8 -sketch 1" active="1"/>
+	<!-- redOpts: command line options to pass to Red.  -cap 99.8 also masks every k-mer whose count is above the 99.8th percentile of the genome's distinct k-mer counts, and -sketch 1 also masks runs of seeds that are high-copy across the whole genome, which helps with genomes that come with little or no repeat masking.  -mincopy 8 leaves unmasked any repeat Red finds in fewer than 8 copies, such as a 3- or 4-copy tandem gene array: masking it would save lastz almost nothing and would leave the copies without anchors.  Set redOpts="" for Red alone. -->
+	<preprocessor unmask="0" memory="mediumMemory" preprocessJob="red" redOpts="-cap 99.8 -sketch 1 -mincopy 8" active="1"/>
 	<!-- Use FasTAN (A Fast Repeat Tandem Repeat Finder) to masks repetitive sequence. -->
 	<!-- unmask: discard any previous masking on the input fasta, only masking from FasTAN is kept -->
 	<!-- fastanOpts: any command line options can be passed to FasTAN here -->
@@ -305,7 +305,18 @@
 		with an area larger than splitMatrixBiggerThanThis squared, so reducing the total DP -->
 		<!-- anchorMatrixBiggerThanThis Search for anchors within DP matrices with an area of
 		anchorMatrixBiggerThanThis squared or larger -->
-		<!-- repeatMaskMatrixBiggerThanThis  -->
+		<!-- repeatMaskMatrixBiggerThanThis  Search for anchors in DP matrices with an area larger than
+		repeatMaskMatrixBiggerThanThis squared using only sequence that is not soft-masked (a seed touching a lower case
+		base is skipped). -->
+		<!-- shallowRepeatMaskDivergence, shallowRepeatMaskMatrixBiggerThanThis: for the ancestors whose ingroups are less
+		than shallowRepeatMaskDivergence apart (the sum of the ancestor's two longest child branches, in the same scaled
+		tree as deepAlignerDivergence), use shallowRepeatMaskMatrixBiggerThanThis in place of
+		repeatMaskMatrixBiggerThanThis.  Between close genomes, soft-masked repeats are as conserved as the rest and
+		usually orthologous, so anchoring only in unmasked sequence leaves them unaligned: between rice lines (ingroups
+		0.002 to 0.013 apart) it cost a point or more of coverage.  Between distant genomes masking keeps paralogous
+		repeat copies from anchoring.  The default of 0.025 takes in the human-chimp-gorilla ancestor (0.021) but not
+		the human-orangutan one (0.043), past which, on five primate genomes, it began to cost coding accuracy.  0 turns
+		this off.  shallowRepeatMaskMatrixBiggerThanThis's default, 10000000, means in effect never masked. -->
 		<!-- diagonalExpansion Expand the DP around anchors by this many diagonal coordinates. -->
 		<!-- constraintDiagonalTrim Trim anchors at their ends by this many bases. -->
 		<!-- alignAmbiguityCharacters Align together Ns or other wildcards. -->
@@ -331,6 +342,8 @@
 			splitMatrixBiggerThanThis="3000"
 			anchorMatrixBiggerThanThis="500"
 			repeatMaskMatrixBiggerThanThis="500"
+			shallowRepeatMaskDivergence="0.025"
+			shallowRepeatMaskMatrixBiggerThanThis="10000000"
 			diagonalExpansion="20"
 			constraintDiagonalTrim="14"
 			alignAmbiguityCharacters="1"
@@ -511,6 +524,9 @@
 	<!-- GAFOverlapFilterExactOptions: further gaffilter -x options, passed as they are (see gaffilter's usage: for example min-remainder, min-remainder-ident, id-floor, skip-onetoone, each with a double dash) -->
 	<!-- PAFOverlapFilterRatio: Same as GAFOverlapFilterRatio, but applied after conversion to PAF -->
 	<!-- PAFOverlapFilterMinLengthRatio: Same as GAFOverlapFilterMinLengthRatio, but applies after conversion to PAF -->
+	<!-- PAFOneToOneFilter: make each haplotype's mappings one-to-one in the graph's coordinates (paf-one-to-one), which the overlap filters above only do in the haplotype's. A haplotype here is a query name up to its first "|", so an input genome. Wherever two or more stretches of one haplotype are mapped to the same position of the same minigraph node, those whose local mismatch rate is less than PAFOneToOneFilterMargin above the best one's are kept, and the stretch is cut out of the others, exactly; the rest of each mapping is kept. Two copies about as close to the node as each other (a real duplication) both stay, while a paralog placed on the wrong copy, which shows by its mismatches, goes. Runs once, on the merged PAF, after delFilter. The first reference is never cut, and mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
+	<!-- PAFOneToOneFilterMargin: how much above the best mismatch rate (mismatches / aligned bases, measured over the contested stretch and 25 kb either side) a mapping may be and still keep a stretch that another mapping of its haplotype also covers. 0.005 is one more mismatch per 200 bases -->
+	<!-- PAFOneToOneFilterOptions: further paf-one-to-one options, passed as they are (see its usage) -->
 	<!-- maskFilter: any softmasked sequence intervals > than this many bp will be hardmasked before being read by the minigraph mapper [negative value = disable]-->
 	<!-- delFilter: any deletions implied by split-read mappings greater than this are removed from the paf (by removing all lines of the smallest block bordering deletion)-->
 	<!-- delFilterThreshold: only remove deletion if it costs < delFilterThreshold * deletion-size matches. must be in range (0, 1] -->
@@ -532,6 +548,7 @@
 	<!-- zipOptions: options passed to rgfa-zip as they are. The default (also used when this attribute is missing) is rgfa-zip's own defaults, "-b 5000 -i 0.95 -G 50 -x asm20" (the minimum chain bp, minimum gap-compressed identity, indel length that splits an alignment, and minimap2 preset), plus its no-alt flag (double-dashed, as in the value below), which zips onto the reference only. Drop the no-alt flag to add a second pass that zips alleles onto parallel alleles with the same bounding nodes. cactus adds the minimap2 it ships (-m), the job's cores (-t and -j), the memory left for the aligners once the graph is loaded (mem) and the job's temporary directory (tmpdir), unless they are set here. The output files and the walk source (zipWalks) cannot be set here -->
 	<!-- zipWalks: which haplotype walks rgfa-zip aligns and checks its edits against. "creator" (default): one walk per minigraph insertion, rebuilt from the graph alone. "gaf": first map every input genome to the unzipped graph as cactus-graphmap does, and give rgfa-zip the walks observed in that GAF, which is exported as <x>.sv.unzipped.gaf.gz. This costs an extra round of mapping, and recovers zips the graph alone cannot show to be safe. "witness": the graph-only fallback walks, for testing. -->
 	<!-- telomereAnchors: in each pangenome alignment (cactus-align, and so cactus-pangenome), find the telomere array at every contig end and align it to a synthetic telomere for its chromosome arm (tel_CONTIGp or tel_CONTIGq, added to the assemblyName genome, CONTIG being the reference contig that the rc:Z: tags of the contig's mappings mostly put it on, or for the reference, its own name), as constraints that caf keeps whatever its minimum chain length.  Telomeres then align across haplotypes whatever subtelomere they hang off, and clipping keeps them, along with the subtelomere tips that ggs-ends (minigraphConstructOptions) adds.  The reference's array (bar's poaReferenceEvent) is aligned one repeat unit further in, so that the haplotypes' paths pass through the reference's chromosome end, as vg haplotypes needs in order to sample them there.  An array is a run of the job's telomere motif (telomereMotifs) that starts within telomereMaxOuter bp of the contig end, is at least telomereMinArray bp long and has telomereMinRun bp of perfect repeat, which interstitial telomeric repeats lack; the two lengths were set on human data.  A job of several reference contigs (cactus-pangenome noSplit, the chrOther bin, or cactus-align without batch) gets a pair of targets for each.  0 turns it off. -->
+	<!-- telomereSupportWindow, telomereSupportMin: a contig end's telomere array is anchored only if the contig's alignments to its reference contig (after the PAF filters, so not those pruned to another reference contig, dropped by minMAPQ, minGAFBlockLength or minIdentity, or never mapped) cover at least telomereSupportMin bp of the telomereSupportWindow bp inward of the array.  Otherwise the telomere would be the only part of its end aligned to the arm's end, as at most acrocentric p arms, whose subtelomeres map to other acrocentrics: the clip graph keeps it as a path fragment cut off from the rest of its contig, and the full graph a bubble from the telomere to wherever the contig aligns again, megabases in.  The reference is anchored regardless.  Either at 0 turns this off. -->
 	<!-- telomereMotifs: the telomere repeat units that telomereAnchors looks for, comma-separated, each as conventionally written, on the G strand (which runs 5' to 3' toward the chromosome end): 5-12 bp, not a repeat of a shorter unit, and no two a rotation of one another or of one another's reverse complement.  With one, every alignment job takes it.  With several, each job takes the one with a perfect run (of at least 12 units and telomereMinRun bp, starting within telomereMaxOuter bp of the end) at the most contig ends, read inward, if those are at least 2, at least 4 times as many as have one read the other way (as a satellite would) and at least 3 times as many as any other unit has; otherwise the job anchors nothing, and says so in the log.  The default covers vertebrates and most animals (TTAGGG), plants (TTTAGGG), most insects (TTAGG), nematodes (TTAGGC), beetles (TCAGG, TTGGG), green algae (TTTTAGGG), Cestrum (TTTTTTAGGG), ciliates (TTGGGG, TTTTGGGG) and Allium (CTCGGTTATGGG). -->
 	<graphmap
 		 assemblyName="_MINIGRAPH_"
@@ -557,6 +574,9 @@
 		 GAFOverlapFilterExactOptions=""
 		 PAFOverlapFilterRatio="5"
 		 PAFOverlapFilterMinLengthRatio="0"
+		 PAFOneToOneFilter="1"
+		 PAFOneToOneFilterMargin="0.005"
+		 PAFOneToOneFilterOptions=""
 		 maskFilter="-1"
 		 delFilter="10000000"
 		 delFilterThreshold="0.01"
@@ -582,6 +602,8 @@
 		 telomereMinArray="500"
 		 telomereMaxOuter="3000"
 		 telomereMinRun="72"
+		 telomereSupportWindow="50000"
+		 telomereSupportMin="1000"
 		 telomereMotifs="TTAGGG,TTTAGGG,TTAGG,TTAGGC,TCAGG,TTGGG,TTTTAGGG,TTTTTTAGGG,TTGGGG,TTTTGGGG,CTCGGTTATGGG"
 		 />
 	<!-- cactus-graphmap-split options -->
@@ -598,7 +620,8 @@
 	<!-- refContigDropoff: When detecting refContigs, sort in reverse order by size, and pick refContigs up until contig N is this many times smaller than contig 1 (or maxRefContigs) is reached.  The general idea is to have a refContig for each chromosome then lump all the tiny ones into their own graphs. -->
 	<!-- refContigRegex: If specified, automatically promote any matching contig name into its own graph, regardless of how small it is.  Useful for making sure chrM doesn't get mixed with KI270322.1 etc. By defaulat it's anything beginning with chr (any case) followed by 0-3 chracters. This takes precedence over refContigDropoff -->
 	<!-- otherContigName: When determining refContigs automatically, other contigs get lumped into a graph with this name. This affects the file structure but has zero bearing on whole-genome graphs/indexes -->
-	<!-- wholeGenomeRef: with cactus-pangenome's mgSplit option, build each chromosome's second-pass minigraph against the whole primary reference genome rather than just that chromosome, so off-chromosome mappings can compete and be filtered the way they are in the whole-genome pipeline. The off-chromosome material is pruned back out before cactus-align. Set to 0 to build each chromosome's graph on that chromosome's reference only (as the step-by-step interface does). Ignored without mgSplit. [0: off, 1: on (default)] -->
+	<!-- wholeGenomeRef: with cactus-pangenome's mgSplit option, build each chromosome's second-pass minigraph against the whole primary reference genome rather than just that chromosome, so off-chromosome mappings can compete and be filtered the way they are in the whole-genome pipeline. The off-chromosome material is cut back out (by the separation pass) before cactus-align. Set to 0 to build each chromosome's graph on that chromosome's reference only (as the step-by-step interface does). Ignored without mgSplit. [0: off, 1: on (default)] -->
+	<!-- pruneOtherContigs: with wholeGenomeRef, prune each chromosome's second-pass minigraph right after construction, before it is zipped (zipAlleles) or mapped to, so that its only variation is what that chromosome's haplotypes added to that chromosome's reference: the non-reference components attached only to other reference contigs go, as do the sample edges that touch another contig's reference (deletions and translocations).  Every reference segment and reference edge stays, so the other contigs are still in the graph, as linear reference, for mappings to compete for.  The separation pass cuts what lies on other contigs out before cactus-align either way, but until then it distorts the mapping: copies of a repeat array added to another chromosome's push the array's minimizers past minigraph's occurrence cap, so that the haplotypes' own arrays cannot be mapped, and a deletion edge added to another chromosome gives blocks a path to chain onto it.  It changes MAPQ too: a chromosome's own reference carries its haplotypes' variation and the others carry none, so a near-tie between near-identical paralogs on different chromosomes goes to the chromosome the first pass assigned the contig to.  In a full-scale HPRC test build (CHM13 reference) it took the T2T contig ends whose mappings had a gap of 20 kb or more from 562 to 482 of 12,340, all of them on the acrocentric p arms and chrY, opened no new one, and returned the chr21 p-arm blocks that a deletion edge on chr13 had pulled onto chr13.  The otherContigName bin is pruned back to its own reference contigs.  Ignored without wholeGenomeRef. [0: off, 1: on (default)] -->
   	<graphmap_split
 		 minQueryCoverages="0.75 0.5 0.25"
 		 minQueryCoverageThresholds="100000 1000000"
@@ -610,6 +633,7 @@
 		 refContigRegex="[c,C][h,H][r,R].?.?.?"
 		 otherContigName="chrOther"
 		 wholeGenomeRef="1"
+		 pruneOtherContigs="1"
 		 />
 	<!-- cactus-graphmap-join options -->
 	<!-- maxNodeLength: chop graphs so that nodes have at most this many bases. set to 0 to disable chopping. if this value exceeds 1024 then vg-based files will have different node id spaces than GFA (GBZ will contain translation) -->
@@ -633,14 +657,15 @@
 	<!-- haplOptions: options to vg haplotypes as used to make haplotype sampling index -->
 	<!-- vcfwaveOptions: options to pass to vcfwave (from vcflib) -->
 	<!-- vcfwaveChunkLines: number of VCF lines to send to each vcfwave job (use <= 0 to disable chunking) -->
-	<!-- vcfwaveNorm: run bcftools norm -f (left shift) after vcfwave -->
-	<!-- bcftoolsNorm: Run bcftools norm -f (left shifting) on (non-raw, non-wave) VCF output (may result in overlapping variants) -->
-	<!-- mergeDuplicatesOptions: Run merge_duplicates script with these options (empty string means default options) after bcftools norm to prevent multiple entries at the same position.  If "0", merge_duplicates will not be run.  This applies to normalization as toggled by vcfwaveNorm and/or bctoolsNorm (and is ever run after bcftools norm) -->
+	<!-- vcfwaveNorm: left-align indels with vcfleftshift after vcfwave (like bcftools norm -f, but never moving an indel onto or across another variant on one of its haplotypes) -->
+	<!-- bcftoolsNorm: left-align indels with vcfleftshift on the (non-raw, non-wave) VCF output -->
+	<!-- mergeDuplicatesOptions: Run merge_duplicates script with these options (empty string means default options) after left-alignment to prevent multiple entries at the same position.  If "0", merge_duplicates will not be run.  This applies to normalization as toggled by vcfwaveNorm and/or bcftoolsNorm (and is only ever run after left-alignment) -->
+	<!-- vcfJoinMultiallelic: how normalization (vcfwaveNorm and/or bcftoolsNorm) joins its biallelic records back into multiallelic ones at the end.  "sameref" joins the records at a position that share a REF, so no allele is padded, but a position can have several records (deletions of different lengths, say).  "any" (bcftools norm -m +any) joins every record at a position into one, padding each allele to the longest REF there, so a SNP or small indel starting where a long deletion does is written as kilobases of REF and ALT.  "both" (bcftools norm -m +both) joins SNPs and indels separately.  "none" leaves the records biallelic -->
 	<!-- filterAC0: sometimes vg deconstruct will report "conflict" sites where there are no alt genotypes found.  Setting this flag to 1 will filter these out: a site with no carried allele at all is dropped, and any allele nothing carries is trimmed off the sites that remain, so a big bubble is reported with just the alleles its samples actually take.  Never applies to .raw.vcf.gz, which keeps every traversal the graph has -->
 	<!-- pgrealignCatalogOptions: options to pgrealign catalog, which finds each chromosome's tandem repeats on its reference path when the pgrealign option is given no targets.  It always runs pgrealign's trfind, for periods of 7 to 2000 bp.  The default also runs strf, through pgrealign catalog's strf option naming the binary strf: pgrealign's reimplementation of the part of TRF that RepeatMasker uses to find simple repeats, for the shorter periods.  To run TRF itself instead, give its trf option naming a TRF binary in place of the strf option -->
 	<!-- pgrealignRegionsOptions: options to pgrealign regions (pad, max-span), which anchors each target between two snarl boundary nodes of the reference -->
 	<!-- pgrealignExtractOptions: options to pgrealign extract (max-internal-bp) -->
-	<!-- pgrealignRealignOptions: options to pgrealign realign (select, centre, max-excess, max-cells, max-work, min-share, scores).  Its limits are sizes of the alignment, never of the machine, so the realigned graph depends only on the input and the config: max-cells is the largest alignment run unbanded, and max-work bounds the cells of a region's alignments in all.  A region too big for them is left as it is.  realign's jobs and max-memory come from the job's cores and memory, and a job with too little memory for its largest region starts again with enough; a run that cannot have that stops rather than realign less -->
+	<!-- pgrealignRealignOptions: options to pgrealign realign (select, centre, max-excess, max-cells, max-work, min-share, scores).  Its limits are sizes of the alignment, never of the machine, so the realigned graph depends only on the input and the config: max-cells is the largest alignment run unbanded, and max-work bounds the cells of a region's alignments in all.  A region too big for them is left as it is.  realign's jobs and max-memory come from the cores and memory of its job, which asks for what realign's plan says it needs; a run that cannot have the memory of its largest region stops rather than realign less -->
 	<!-- pgrealignVerify: check that every path of each realigned graph spells what it did before (pgrealign verify), failing the job if not -->
 	<!-- pgrealignQC: measure each realigned region's alignment, and the graph's before it, against optimal pairwise alignments (pgrealign qc), into the archive of reports.  Off by default: it can take longer than the realignment -->
 	<!-- centrolignMonomer: the length in bp of the monomer of the arrays that the centrolign option looks for on the reference when it is given no targets: 171 for alpha satellite -->
@@ -681,6 +706,7 @@
 		 vcfwaveNorm="1"
 		 bcftoolsNorm="0"
 		 mergeDuplicatesOptions=""
+		 vcfJoinMultiallelic="sameref"
 		 filterAC0="1"
 		 minGrefLen="50"
 		 pgrealignCatalogOptions="--strf strf"
@@ -777,6 +803,11 @@
 	<!-- retain_pages_release_pct: with retention on, the pages are handed back for good once rss
 	     reaches this percentage of the job's memory, and the run continues without retention.  A wrong
 	     guess then runs slower instead of dying.  0 disables. -->
+	<!-- walltime_coefficient_secs, walltime_pecan_coefficient_secs: cactus_consolidated's estimated runtime, in
+	     seconds per GB of its disk request (5x the sequence plus 2x the paf), with abpoa or minipoa, or with pecan,
+	     as bar's base aligner.  When bar's bandingLimit is under walltime_banding_threshold the estimate is
+	     walltime_banded_coefficient_secs * GB^walltime_banded_exponent instead.  The walltimeFactor option goes
+	     on top. -->
 	<consolidated
 		 retain_pages="auto"
 		 memory_retain_multiple="2"
@@ -788,7 +819,8 @@
 		 pecan_memory_sequence_gb="4"
 		 pecan_memory_paf_gb="80"
 		 walltime_coefficient_secs="400"
-		 walltime_banded_coefficient_secs="550"
+		 walltime_pecan_coefficient_secs="100"
+		 walltime_banded_coefficient_secs="1100"
 		 walltime_banded_exponent="0.35"
 		 walltime_banding_threshold="100000"
 		 og_size_scale_pct="75"

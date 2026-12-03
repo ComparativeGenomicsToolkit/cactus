@@ -10,13 +10,12 @@
 import os
 import copy
 import sys
-from toil.lib.bioio import system
-from toil.lib.bioio import getLogLevelString
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.conversions import bytes2human
 from sonLib.nxnewick import NXNewick
 from cactus.shared.common import makeURL
 from cactus.shared.common import cactus_call
+from cactus.shared.common import system, getLogLevelString
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import findRequiredNode, getOptionalAttrib
 from cactus.shared.common import cactus_clamp_memory
@@ -72,6 +71,22 @@ def bar_base_aligner(tree, ancestor_event, config_node, name=None):
             return deep_aligner
     return base_aligner
 
+def pecan_repeat_mask(tree, ancestor_event, config_node, name=None):
+    """ The <pecan repeatMaskMatrixBiggerThanThis> bar uses for this ancestor: <pecan
+    shallowRepeatMaskMatrixBiggerThanThis> when its ingroups are less than <pecan shallowRepeatMaskDivergence>
+    apart, else None, to leave the config's own. """
+    pecan_node = findRequiredNode(config_node, 'bar').find('pecan')
+    shallow_divergence = getOptionalAttrib(pecan_node, 'shallowRepeatMaskDivergence', typeFn=float, default=0.0)
+    shallow_mask = getOptionalAttrib(pecan_node, 'shallowRepeatMaskMatrixBiggerThanThis', typeFn=int, default=None)
+    if shallow_divergence > 0 and shallow_mask is not None:
+        divergence = ingroup_divergence(tree, ancestor_event)
+        if divergence < shallow_divergence:
+            RealtimeLogger.info('cactus_consolidated({}): ingroups {:g} apart, below shallowRepeatMaskDivergence {:g}, so pecan anchors with repeatMaskMatrixBiggerThanThis {} rather than {}'.format(
+                name if name else ancestor_event, divergence, shallow_divergence, shallow_mask,
+                getOptionalAttrib(pecan_node, 'repeatMaskMatrixBiggerThanThis', typeFn=str, default='')))
+            return shallow_mask
+    return None
+
 def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                                cons_cores = None, cons_memory = None, intermediate_results_url = None, chrom_name = None,
                                cons_retain_pages = None):
@@ -122,6 +137,7 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # runs), so it gets a model of its own, capped by the power law, which it was not fitted far enough to replace
     # (see <consolidated pecan_memory_base_gb> in the config)
     base_aligner = bar_base_aligner(tree, ancestor_event, config_node, name)
+    repeat_mask = pecan_repeat_mask(tree, ancestor_event, config_node, name) if base_aligner == 'pecan' else None
     if base_aligner != 'pecan':
         estimate = max(estimate, int(4e9))
     else:
@@ -227,13 +243,21 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # be optimistic.  `disk` is the size term because it already combines the sequence and paf
     # sizes in the proportions that drive the work (5:2).
     #
+    # For the pangenome it was optimistic, so walltime_banded_coefficient_secs is back up to 1100:
+    # divided by 2, not 4.  At 550, 13 of 80 first attempts on chromosomes of 128 to 465 genomes
+    # were killed at their time limit (chr9, chr15, chr14, chr1 and chr22), the slowest needing
+    # 1.66x its request.  Replayed at 1100 against those and 795 completed chromosome alignments
+    # of 6 to 465 genomes, none runs over, and the slowest (a chr9) is at 0.83 of its request.
+    # The exponent is left alone, which leaves small pangenomes over-asked: a 30-genome
+    # chromosome that takes up to 7 minutes is asked for up to 2.8 h.
+    #
     # Only the two measured banding values are in real use, so this selects between them rather
     # than interpolating a curve through data that does not exist.  Anything between them takes
     # the unbanded model, which is the conservative side.
     banding_limit = getOptionalAttrib(findRequiredNode(config_node, 'bar'), 'bandingLimit', typeFn=int, default=0)
     banding_threshold = getOptionalAttrib(cons_node, 'walltime_banding_threshold', typeFn=int, default=100000)
     if banding_limit and banding_limit < banding_threshold:
-        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=550.0)
+        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=1100.0)
         wt_exp = getOptionalAttrib(cons_node, 'walltime_banded_exponent', typeFn=float, default=0.35)
     else:
         # the progressive fit's exponent was 0.906 and rounded to 0.95 here, which is near enough
@@ -242,7 +266,19 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
         # boundary, and always upward.  The banded exponent below is a different matter -- 0.35 is
         # genuinely concave, and linearising it either under-provisions the middle of the range by
         # 1.7x or over-provisions the top by 4.4x -- so that one stays.
-        wt_coef = getOptionalAttrib(cons_node, 'walltime_coefficient_secs', typeFn=float, default=400.0)
+        #
+        # Those 576 alignments were abPOA's.  pecan, the base aligner by default since v4.0.0, is
+        # several times faster in bar and no different anywhere else, so it gets a coefficient of
+        # its own.  Over 29 pecan alignments -- the four ancestors of busco5, in bigeval's run of
+        # master just before v4.0.0 and in six development runs, at 6 to 37 GB of `disk`, and
+        # salamander Anc3 at 551 GB -- consolidated took 42 to 141 s per GB, where the abPOA
+        # coefficient is 400.  The slowest is always busco5's root, the fish-tetrapod split.
+        # Salamander Anc3 took 51 (7.8 h, against 40.8 h with abPOA), and was asked for 6.4 days.
+        # 100 leaves that worst case 1.8x under the request once cactus_walltime()'s factor is on.
+        if base_aligner == 'pecan':
+            wt_coef = getOptionalAttrib(cons_node, 'walltime_pecan_coefficient_secs', typeFn=float, default=100.0)
+        else:
+            wt_coef = getOptionalAttrib(cons_node, 'walltime_coefficient_secs', typeFn=float, default=400.0)
         wt_exp = 1.0
     walltime_secs = wt_coef * ((disk / 1e9) ** wt_exp) if disk > 0 else 0
     # bar is 63.5% of consolidated's time across those 576 alignments, caf 20.3%, reference
@@ -257,12 +293,13 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     cons_job = job.addChildJobFn(cactus_cons, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                                  intermediate_results_url=intermediate_results_url, chrom_name=chrom_name, cores = cons_cores,
                                  memory=cactus_clamp_memory(mem), disk=disk, retain_pages=retain_pages,
-                                 poa_window=poa_window, base_aligner=base_aligner, walltime=cactus_walltime(walltime_secs))
+                                 poa_window=poa_window, base_aligner=base_aligner, repeat_mask=repeat_mask,
+                                 walltime=cactus_walltime(walltime_secs))
     return cons_job.rv()
 
 def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                 intermediate_results_url = None, chrom_name = None, retain_pages = None,
-                poa_window = None, base_aligner = None):
+                poa_window = None, base_aligner = None, repeat_mask = None):
     ''' run cactus_consolidated '''
 
     # a multifurcation's alignments come with the alignments of each pair of its ingroups as secondaries, which
@@ -274,7 +311,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
 
     # cactus_consolidated reads its settings from the config, so the resolved page retention
     # goes into the copy it is given (this job's copy of the node, so nothing else sees it)
-    if retain_pages is not None or poa_window is not None or base_aligner is not None or pair_secondary_filter:
+    if retain_pages is not None or poa_window is not None or base_aligner is not None or repeat_mask is not None or \
+       pair_secondary_filter:
         config_node = copy.deepcopy(config_node)
         if retain_pages is not None:
             findRequiredNode(config_node, 'consolidated').set('retain_pages', str(retain_pages))
@@ -286,6 +324,9 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
         # likewise the base aligner, if <bar deepAligner> chose it for this ancestor
         if base_aligner is not None:
             findRequiredNode(config_node, 'bar').set('baseAligner', base_aligner)
+        # and pecan's repeat masking, if <pecan shallowRepeatMaskDivergence> chose it for this ancestor
+        if repeat_mask is not None:
+            findRequiredNode(config_node, 'bar').find('pecan').set('repeatMaskMatrixBiggerThanThis', str(repeat_mask))
         if pair_secondary_filter:
             findRequiredNode(config_node, 'caf').set('secondaryAlignmentFilter', 'sharedSpecies')
 
@@ -328,7 +369,10 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
                                    motifs=config_motifs(graphmap_node),
                                    threads=job.cores,
                                    reference=getOptionalAttrib(config_node.find('bar'), 'poaReferenceEvent') or None,
-                                   log_choice=log_choice)
+                                   log_choice=log_choice,
+                                   support_window=getOptionalAttrib(graphmap_node, 'telomereSupportWindow', typeFn=int,
+                                                                    default=0),
+                                   support_bp=getOptionalAttrib(graphmap_node, 'telomereSupportMin', typeFn=int, default=0))
         if anchors:
             # the input PAF goes, so the disk holds no more PAFs than it was sized for
             job.fileStore.deleteLocalFile(paf_id)

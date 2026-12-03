@@ -10,7 +10,6 @@ Released under the MIT license, see LICENSE.txt
 
 from toil.job import Job
 from toil.statsAndLogging import logger
-from toil.lib.bioio import getLogLevelString
 from toil.realtimeLogger import RealtimeLogger
 from sonLib.bioio import newickTreeParser
 import glob
@@ -26,6 +25,7 @@ from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
 from cactus.preprocessor.cactus_preprocessor import clean_if_different
 from cactus.shared.common import cactus_clamp_memory
+from cactus.shared.common import getLogLevelString
 
 def get_divergence_class(distance, params):
     """ The <constants><divergences> bucket a pair at the given distance falls in ("one" through
@@ -901,7 +901,10 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
                             '--logLevel', getLogLevelString()],
                 job_memory=job.memory)
 
-    split_paths = glob.glob(split_prefix + '*.paf')
+    # glob's order is the directory's, which differs between filesystems and so between runs: sort, so the merged
+    # output (and everything cactus_consolidated does with it) comes out the same.  The names are the contigs', or
+    # small_<i> for the files grouping small contigs, and which contig goes in which file depends only on the input
+    split_paths = sorted(glob.glob(split_prefix + '*.paf'))
     processed_rvs = []
     for split_path in split_paths:
         split_size = os.path.getsize(split_path)

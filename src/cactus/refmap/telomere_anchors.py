@@ -56,6 +56,18 @@ reference contigs), just before cactus_consolidated:
    targets of the chromosome that most of its contig lies on.  The contig's orientation is the PAF strand that holds
    most of the bases its lines on its key align (all its lines, if none is tagged with it), and puts each array on the
    p or q arm.  A contig without PAF lines can't be oriented, and is not anchored.
+   With a support window (telomereSupportWindow, telomereSupportMin), an end is anchored only if the contig's lines on
+   its key cover enough of the window inward of its array: the lines are the ones left after the PAF filters, so a
+   subtelomere pruned to another reference contig (cactus-graphmap-split), filtered (MAPQ, GAF block length,
+   identity) or never mapped doesn't count.  Its telomere would otherwise be all of its end that is aligned to the
+   arm's end.  In the v4.0.0 HPRC graph (462 haplotypes and GRCh38), a 50kb window with 1kb of support would have left
+   out 717 of its 18,910 haplotype anchors: 469 of the 797 at acrocentric p arms (subtelomeres pruned to another
+   acrocentric, or filtered), 83 of 85 at chrYp (CHM13's PAR is masked, so they map to chrX), 113 at 4q and 10q (D4Z4
+   arrays with no alignment, or sent to the other arm), 23 at 17p and Xp and 5 of 49 at chrYq, but 5 of the 1,795 at
+   6p/8p/9q/16p (1 of the 791 that carry a swapped subtelomere block, aligned to their own chromosome's minigraph end
+   tips) and 19 of the 14,663 at other arms.  The clip graph kept those telomeres as path fragments cut off from the
+   rest of their contigs, and the full graph made a bubble of each, from the telomere to wherever its contig aligns
+   again, megabases in at the acrocentric p arms.  A reference contig is anchored regardless.
 3. Target id=<minigraph event>|tel_<key>p is the unit's repeat, (CCCTAA)n, with the chromosome end at position 0, and
    tel_<key>q is its reverse complement, (TTAGGG)n with the end at its last base; a _sub_ in tel_<key> is written
    _sub-, as hal2vg would read tel_X_sub_0_100p and tel_X_sub_0_100q as the same subpath of X.  Each is the longest
@@ -67,12 +79,17 @@ reference contigs), just before cactus_consolidated:
    them constraints for cactus_consolidated, kept whatever chain they end up in.
    The reference's array is pinned one repeat unit further in (p to 2p - 1bp into the target, against 0 to p - 1bp
    for the others), at the offset whose alignment of its outermost 600bp has the fewest edits and starts with an
-   aligned pair.
+   aligned pair, and that pair a match: a reference whose outermost base is out of the phase of the rest starts at
+   the column of that unit with its base, if there is one, with an indel after it.
    vg haplotypes only samples a chromosome end from the haplotypes that pass through the reference's outermost node,
    and the arrays' outer ends differ by a few bp (the phase they end in, and slips near the end): pinned with the
    others, the reference's end was reached by as few as 3 of 40 haplotypes, whose ends were then the only ones
    sampled.  One unit further in, the other arrays overhang it by up to 14bp, which the join clips as stubs, so that
    their paths start on the reference's end, unless a slip puts a deletion or a mismatch on its outermost base.
+   The reference's own outermost base has to match for the same reason: CHM13's chr1p, chr3p, chr4p and chrXp arrays
+   start with a base out of phase (CACCCTAA..., TCTAACCC..., ATAACCC..., ACCTAACC...), which, paired as a mismatch,
+   made the reference's end node its own, and in the v4.0.0 HPRC graph (464 haplotypes) vg haplotypes could sample 7,
+   5, 2 and 31 of them there, against 400-450 at the ends whose reference starts in phase.
 5. The existing PAF lines of an anchored contig are trimmed out of its anchored ends (the array and anything outside
    it), cutting their cigars, so that nothing else pairs the telomere up some other way.  A line left with no aligned
    pair is dropped.  Every other line is written unchanged.
@@ -134,7 +151,7 @@ WHITESPACE = b'\r\n\t '
 # why a contig end was not anchored, in the order the log lists them
 REASONS = ['no_motif', 'no_array', 'short_array', 'array_beyond_max_outer', 'degenerate_array', 'duplicate_name',
            'no_paf_lines', 'bad_paf_line', 'no_reference_contig', 'ambiguous_reference_contig', 'length_mismatch',
-           'arrays_overlap', 'already_anchored']
+           'arrays_overlap', 'unsupported_subtelomere', 'already_anchored']
 
 
 def reverse_complement(s):
@@ -575,13 +592,34 @@ def pin_outer_base(array, target, start, ops):
     return s, [(1, '=' if a == b else 'X') for a, b in zip(array[:i_bp], target[s:s + i_bp])] + ops[k:]
 
 
+def match_outer_base(array, target, motif):
+    """ (start, ops) of an alignment of a reference array to target that pairs its outermost base with an equal one:
+    at the column of the unit it is pinned in (the motif's reference inset to p - 1bp further) that has its base and
+    from which the rest of its outermost PHASE_BP aligns with the fewest edits, the rest aligned as in
+    anchor_alignment(); None if no column of the unit has its base """
+    best = None
+    for s in range(motif.reference_inset, motif.reference_inset + motif.p):
+        if target[s] == array[0]:
+            d = edlib.align(array[1:PHASE_BP], target[s + 1:s + 1 + 2 * PHASE_BP], mode='SHW')['editDistance']
+            if best is None or d < best[0]:
+                best = (d, s)
+    if best is None:
+        return None
+    s = best[1]
+    ops = cigar_ops(edlib.align(array[1:], target[s + 1:], mode='SHW', task='path')['cigar'])
+    if ops and ops[0][1] == '=':
+        return s, [(ops[0][0] + 1, '=')] + ops[1:]
+    return s, [(1, '=')] + ops
+
+
 def anchor_alignment(array, target_length, reference=False, motif=TTAGGG):
     """ align array (read from its outer edge inward as the motif's unit, CCCTAA) to the unit's repeat, (CCCTAA)n, of
     target_length (a whole number of units) with the outer ends pinned: (repeat offset r, target start, ops outer end
     first, target bp used from the start).  The array starts at r, the offset that matches best over its outermost
     PHASE_BP.  The reference's starts a repeat unit further in, at r + the motif's reference inset, r being the offset
     whose alignment of those bp has the fewest edits and, of those, the fewest before its first aligned pair, and
-    starts with an aligned pair """
+    starts with an aligned pair.  If that pair is a mismatch, the reference's starts instead where its outermost base
+    matches (match_outer_base()), if any column of the unit has that base """
     target = motif.unit * (target_length // motif.p)
     if reference:
         def cost(r):
@@ -599,6 +637,10 @@ def anchor_alignment(array, target_length, reference=False, motif=TTAGGG):
     ops = cigar_ops(edlib.align(array, target[start:], mode='SHW', task='path')['cigar'])
     if reference:
         start, ops = pin_outer_base(array, target, start, ops)
+        matched = match_outer_base(array, target, motif) if ops and ops[0][1] != '=' else None
+        if matched:
+            start, ops = matched
+            r = start - motif.reference_inset
     return r, start, ops, sum(n for n, op in ops if op in '=XD')
 
 
@@ -609,12 +651,12 @@ def target_name(minigraph_event, ref_contig, arm):
     return 'id={}|{}{}'.format(minigraph_event, ('tel_' + ref_contig).replace('_sub_', '_sub-'), arm)
 
 
-def read_paf_strands(paf_path, target_prefix):
+def read_paf_strands(paf_path, target_prefix, near_end=0):
     """ one pass over the PAF.  Returns (queries, n_lines, n_bad, n_to_targets): queries maps each query to [bp
     aligned on +, bp aligned on -, its length, whether all its lines parse and agree on its length, {reference
-    contig: [bp aligned on +, bp aligned on -]}] (by the lines' rc:Z: tags, None for lines without one); n_bad counts
-    the lines that don't parse, n_to_targets those already aligned to a target (a name starting with target_prefix,
-    bytes) """
+    contig: [bp aligned on +, bp aligned on -]}, [(start, end, reference contig) of its lines that reach within
+    near_end bp of either end of it]] (by the lines' rc:Z: tags, None for lines without one); n_bad counts the lines
+    that don't parse, n_to_targets those already aligned to a target (a name starting with target_prefix, bytes) """
     queries = {}
     n_lines = n_bad = n_to_targets = 0
     with open(paf_path, 'rb') as f:
@@ -626,7 +668,7 @@ def read_paf_strands(paf_path, target_prefix):
                 continue
             q = queries.get(t[0])
             if q is None:
-                q = queries[t[0]] = [0, 0, None, True, {}]
+                q = queries[t[0]] = [0, 0, None, True, {}, []]
             try:
                 ql, qs, qe = int(t[1]), int(t[2]), int(t[3])
                 good = len(t) == 7 and t[4] in (b'+', b'-') and 0 <= qs < qe <= ql
@@ -649,12 +691,15 @@ def read_paf_strands(paf_path, target_prefix):
             if by_ref is None:
                 by_ref = q[4][ref_contig] = [0, 0]
             by_ref[strand] += qe - qs
+            if qs < near_end or qe > ql - near_end:
+                q[5].append((qs, qe, ref_contig))
             if q[2] is None:
                 q[2] = ql
             elif q[2] != ql:
                 q[3] = False
     for q in queries.values():
         q[4] = {r if r is None else r.decode('utf-8', 'surrogateescape'): bp for r, bp in q[4].items()}
+        q[5] = [(qs, qe, r if r is None else r.decode('utf-8', 'surrogateescape')) for qs, qe, r in q[5]]
     return ({name.decode('utf-8', 'surrogateescape'): q for name, q in queries.items()}, n_lines, n_bad,
             n_to_targets)
 
@@ -672,6 +717,23 @@ def contig_key(q, own_name=None):
     if 2 * tagged[key] <= sum(tagged.values()):
         return None, 'ambiguous_reference_contig'
     return key, None
+
+
+def subtelomere_support(lines, key, d, window):
+    """ bp of the window bp inward of contig end d's array (within its contig) that its lines (read_paf_strands()'s
+    (start, end, reference contig) near its ends) on reference contig key cover, and that window's length """
+    if d['end'] == '5p':
+        lo = d['outer_bp'] + d['array_bp']
+        hi = min(d['length'], lo + window)
+    else:
+        hi = d['length'] - d['outer_bp'] - d['array_bp']
+        lo = max(0, hi - window)
+    covered, last = 0, lo
+    for qs, qe in sorted((max(lo, qs), min(hi, qe)) for qs, qe, r in lines if r == key and qs < hi and lo < qe):
+        if qe > last:
+            covered += qe - max(qs, last)
+            last = qe
+    return covered, max(0, hi - lo)
 
 
 def write_trimmed_paf(paf_path, out, zones):
@@ -775,7 +837,7 @@ def anchor_line(d, alignment, target, target_length):
 
 def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_path,
                      minigraph_event='_MINIGRAPH_', min_array=500, max_outer=3000, min_run=72, threads=1,
-                     reference=None, motifs=DEFAULT_MOTIFS, log_choice=None):
+                     reference=None, motifs=DEFAULT_MOTIFS, log_choice=None, support_window=0, support_bp=0):
     """ anchor the telomere arrays of the contigs to targets tel_<reference contig>p and tel_<reference contig>q of the
     minigraph genome, a pair for each reference contig with anchors (see the top of this file).  label names the job
     in the log, if not None.  fasta_paths maps each event, minigraph_event included, to its fasta, plain or gzipped,
@@ -790,8 +852,11 @@ def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_p
     out_minigraph_path, the minigraph fasta (plain) with the targets of the arms that have anchors appended.  If nothing
     is anchored, the two are copies of the inputs.  A contig end that can't be anchored is skipped, and counted in the
     log.  The fastas are scanned, and the anchors aligned, by up to threads processes (fewer for small inputs; spawned,
-    so a script that calls this with threads > 1 needs the usual if __name__ == '__main__' guard).  Returns a dict per
-    anchored contig end, in the order of the anchor lines """
+    so a script that calls this with threads > 1 needs the usual if __name__ == '__main__' guard).  support_window and
+    support_bp, if not 0: a contig end is anchored only if its PAF lines on its reference contig cover at least
+    support_bp of the support_window bp inward of its array (or all of them, on a contig shorter than that), so that a
+    telomere is not aligned to its chromosome's end when the sequence behind it was not (see the top of this file).
+    Returns a dict per anchored contig end, in the order of the anchor lines """
     start_time = time.time()
     motifs = check_motifs(motifs)
     log_name = 'telomere anchors' if label is None else 'telomere anchors for {}'.format(label)
@@ -807,7 +872,8 @@ def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_p
                  for event in genomes]
         mg_names = pool.submit(fasta_names, mg_path)
         queries, n_lines, n_bad, n_to_targets = read_paf_strands(paf_path,
-                                                                 target_prefix.encode('utf-8', 'surrogateescape'))
+                                                                 target_prefix.encode('utf-8', 'surrogateescape'),
+                                                                 max_outer + SCAN + support_window if support_bp else 0)
 
         # the job's motif: the only one, or the one its contig ends choose
         scanned = []
@@ -853,7 +919,11 @@ def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_p
         # names', unless no PAF line has a rc:Z: tag (a PAF not made by cactus-graphmap, which anchors nothing)
         tagged = any(r is not None for q in queries.values() for r in q[4])
         reference_prefix = 'id={}|'.format(reference)
-        anchored, degenerate = [], []
+        anchored, degenerate, unsupported = [], [], []
+
+        def supported(q, key, d):
+            covered, window = subtelomere_support(q[5], key, d, support_window)
+            return covered >= min(support_bp, window)
         for name, ds in candidates.items():
             q = queries.get(name)
             own_name = None
@@ -886,6 +956,12 @@ def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_p
                     d['reference_contig'] = key
                     d['orientation'] = '+' if plus >= minus else '-'
                     d['arm'] = ARM[(d['end'], d['orientation'])]
+                    if support_bp and own_name is None and not supported(q, key, d):
+                        # the sequence behind the telomere is not aligned to the reference contig (pruned to another
+                        # one, filtered or never mapped): its telomere would be all of it that is, at the arm's end
+                        unsupported.append(d)
+                        reasons['unsupported_subtelomere'] += 1
+                        continue
                     anchored.append(d)
                     continue
                 reasons[reason] += 1
@@ -951,6 +1027,11 @@ def anchor_telomeres(label, fasta_paths, paf_path, out_paf_path, out_minigraph_p
                     'where a contig breaks, or not {} telomeres), the longest of them {}bp at {} {} (its longest '
                     'perfect run {}bp)'.format(log_name, len(degenerate), min_run, motif.g, d['array_bp'], d['contig'],
                                                d['end'], d['perfect_run']))
+    if unsupported:
+        n_arm = collections.Counter(d['arm'] for d in unsupported)
+        logger.info('{}: {} telomere arrays are not anchored ({} p, {} q), as their contigs\' lines on their reference '
+                    'contigs cover less than {}bp of the {}bp inward of them'.format(
+                        log_name, len(unsupported), n_arm['p'], n_arm['q'], support_bp, support_window))
     at_limit = [d for d in anchored if d['at_scan_limit']]
     if at_limit:
         logger.warning('{}: {} arrays reach the {}bp scan limit, such as {}'.format(

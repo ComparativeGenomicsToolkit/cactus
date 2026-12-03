@@ -263,7 +263,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools.git
 cd cactus-gfa-tools
-git checkout a2e932793f06573eb4e63f67485702f8565cf314
+git checkout 8174ba191966c86e8a4b8727a84a203bf06ada3e
 make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd paf2lastz | grep so | wc -l) -eq 0 ]]
 then
@@ -286,6 +286,13 @@ fi
 if [[ $STATIC_CHECK -ne 1 || $(ldd gaffilter | grep so | wc -l) -eq 0 ]]
 then
 	 mv gaffilter ${binDir}
+else
+	 exit 1
+fi
+# paf-one-to-one (<graphmap PAFOneToOneFilter>)
+if [[ $STATIC_CHECK -ne 1 || $(ldd paf-one-to-one | grep so | wc -l) -eq 0 ]]
+then
+	 mv paf-one-to-one ${binDir}
 else
 	 exit 1
 fi
@@ -404,7 +411,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout 02eb7d37a3579334c421b465a507f916141c19d3
+git checkout e9e6cb1cac4b43c20e8c5cc68159cf521a2f0490
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then
@@ -567,15 +574,12 @@ else
     exit 1
 fi
 
-# vcfwave
+# vcfwave and the other vcflib tools: on Linux downloadVCFWave always builds them fully static,
+# and fails if they are not, so they go in the binary release too
 cd ${CWD}
-# todo: it's be nice to figure out a static build. for now we skip entirely if static enabled.
-if [[ $STATIC_CHECK -ne 1 ]]
-then
-    build-tools/downloadVCFWave
-    cd ${CWD}
-    mkdir -p ${pangenomeBuildDir}
-fi
+build-tools/downloadVCFWave
+cd ${CWD}
+mkdir -p ${pangenomeBuildDir}
 
 cd ${CWD}
 rm -rf ${pangenomeBuildDir}

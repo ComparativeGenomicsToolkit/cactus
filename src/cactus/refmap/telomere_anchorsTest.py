@@ -27,7 +27,7 @@ import edlib
 from cactus.refmap import telomere_anchors
 from cactus.refmap.telomere_anchors import DEFAULT_MOTIFS, anchor_alignment, anchor_telomeres, anchor_summary, \
     array_at_end, check_motifs, choose_motif, config_motifs, fasta_ends, make_motif, perfect_run, pin_outer_base, \
-    run_finder, target_name, telomere_run, trim_paf
+    run_finder, subtelomere_support, target_name, telomere_run, trim_paf
 
 MG = '_MINIGRAPH_'
 CHROM = 'chrT'
@@ -698,11 +698,27 @@ class TestAnchorAlignment(unittest.TestCase):
         self.assertEqual(sum(n for n, op in ops if op in 'XI'), 0)
 
     def test_reference_outer_mismatch(self):
-        """ a reference array whose outermost base is not telomeric starts with that base as a mismatch, not an
-        insertion, in the phase of the rest, one repeat unit in """
+        """ a reference array whose outermost base is not telomeric (no column of the unit has it) starts with that base
+        as a mismatch, not an insertion, in the phase of the rest, one repeat unit in """
         self.assertEqual(anchor_alignment('G' + 'CCCTAA' * 100, 1200, reference=True), (5, 11, [(1, 'X'), (600, '=')],
                                                                                           601))
         self.assertEqual(anchor_alignment('CCCTAA' * 100, 1200, reference=True), (0, 6, [(600, '=')], 600))
+
+    def test_reference_outer_base_matched(self):
+        """ a reference array whose outermost base is out of the phase of the rest, but a base of the unit (CHM13's
+        chr1p, chr3p, chr4p and chrXp arrays start like these), starts with that base matched, at a column of the
+        unit one repeat unit in that has it, and an indel or two after it: as a mismatch it would make the
+        reference's end node its own, which no haplotype passes through """
+        target = 'CCCTAA' * 200
+        for array in ('CA' + 'CCCTAA' * 100, 'TC' + 'TAACCC' * 100, 'A' + 'TAACCC' * 100, 'A' + 'CCTAAC' * 100):
+            r, start, ops, used = anchor_alignment(array, 1200, reference=True)
+            self.assertEqual(ops[0][1], '=', array[:8])
+            self.assertEqual((target[start], start - r), (array[0], 6), array[:8])
+            self.assertTrue(6 <= start < 12, array[:8])
+            self.assertEqual(sum(n for n, op in ops if op in '=XI'), len(array), array[:8])
+            self.assertLessEqual(sum(n for n, op in ops if op in 'XID'), 3, array[:8])
+        # an outermost base in phase with the rest is aligned as it was
+        self.assertEqual(anchor_alignment('A' + 'CCCTAA' * 100, 1200, reference=True), (5, 11, [(601, '=')], 601))
 
     def test_pin_outer_base(self):
         target = 'CCCTAA' * 10
@@ -1108,6 +1124,78 @@ class TestAnchorTelomeres(AnchorTestCase):
         self.assertSameFile(out_mg, again_mg)
 
 
+class TestSubtelomereSupport(AnchorTestCase):
+    """ support_window/support_bp: a contig end is anchored only if its lines on its reference contig cover enough of
+    the subtelomere inward of its array """
+
+    def test_support(self):
+        d = dict(end='5p', outer_bp=0, array_bp=1000, length=10000)
+        lines = [(500, 1500, CHROM), (1400, 2000, CHROM), (2500, 3000, 'chrO'), (2900, 3500, CHROM), (9000, 9500, CHROM)]
+        # [1000, 3000): 1000-2000 by the first two (overlapping), 2900-3000 by the fourth; the chrO line not
+        self.assertEqual(subtelomere_support(lines, CHROM, d, 2000), (1100, 2000))
+        self.assertEqual(subtelomere_support(lines, 'chrO', d, 2000), (500, 2000))
+        self.assertEqual(subtelomere_support(lines, CHROM, d, 0), (0, 0))
+        # a 3' end, its array 100bp in: [7000, 9000), which the last line doesn't reach
+        d = dict(end='3p', outer_bp=100, array_bp=900, length=10000)
+        self.assertEqual(subtelomere_support(lines + [(8500, 9100, CHROM)], CHROM, d, 2000), (500, 2000))
+        # a contig shorter than the window
+        d = dict(end='5p', outer_bp=0, array_bp=1000, length=2500)
+        self.assertEqual(subtelomere_support([(0, 2500, CHROM)], CHROM, d, 2000), (1500, 1500))
+
+    def lines_of(self, contigs, i):
+        return contigs[i][3]
+
+    def test_gate(self):
+        """ H1 loses its p end's line (s1), H3's q end line (s3) is on another reference contig, H5's s1 line only
+        covers 800bp of its subtelomere: those three ends are anchored without the gate, and not with it.  Every
+        other end, and every end of the contigs reverse complemented, as without the gate """
+        for reverse in (False, True):
+            contigs = self.plain_contigs(lambda i: reverse)
+            n1 = contigs[1][3]
+            contigs[1] = contigs[1][:3] + ([t for t in n1 if not t[5].endswith('|s1')],)
+            contigs[3] = retag(contigs[3], [CHROM, CHROM, 'chrO'])
+            seq5, lines5 = contigs[5][2], contigs[5][3]
+            P = 4800   # H5's p array
+            if not reverse:
+                lines5 = [trim_paf(t, 0, P + 800) if t[5].endswith('|s1') else t for t in lines5]
+            else:
+                L = len(seq5)
+                lines5 = [trim_paf(t, L - P - 800, L) if t[5].endswith('|s1') else t for t in lines5]
+            contigs[5] = contigs[5][:3] + (lines5,)
+            tag = 'r' if reverse else 'f'
+            ends = lambda anchors: sorted((a['event'], a['arm']) for a in anchors)
+            plain = self.run_anchors(contigs, tag=tag + '0')[0]
+            self.assertEqual(len(plain), 12)
+            gated = self.run_anchors(contigs, tag=tag + '1', support_window=3000, support_bp=1000)[0]
+            self.assertEqual(ends(gated), sorted(set(ends(plain)) - {('H1#1', 'p'), ('H3#1', 'q'), ('H5#1', 'p')}))
+            # what's left of an anchor is unchanged by the gate
+            same = lambda anchors: sorted(tuple(sorted(a.items())) for a in anchors)
+            self.assertEqual(same(gated), same(a for a in plain if (a['event'], a['arm']) in set(ends(gated))))
+            # 800bp of support is enough for 800
+            gated = self.run_anchors(contigs, tag=tag + '2', support_window=3000, support_bp=800)[0]
+            self.assertEqual(ends(gated), sorted(set(ends(plain)) - {('H1#1', 'p'), ('H3#1', 'q')}))
+
+    def test_reference_exempt(self):
+        """ the reference's ends are anchored whatever its lines cover """
+        ref = 'id=REF|' + CHROM
+        seq, lines = self.chrom.contig(ref, 'CCCTAA' * 400, 'CCCTAA' * 300)
+        contigs = self.plain_contigs()[:2] + [('REF', ref, seq, [t for t in lines if not t[5].endswith('|s1')])]
+        anchors = self.run_anchors(contigs, reference='REF', support_window=3000, support_bp=1000)[0]
+        self.assertEqual(sorted((a['event'], a['arm']) for a in anchors if a['event'] == 'REF'), [('REF', 'p'), ('REF', 'q')])
+        # as a haplotype its p end is not
+        anchors = self.run_anchors(contigs, tag='h', support_window=3000, support_bp=1000)[0]
+        self.assertEqual(sorted((a['event'], a['arm']) for a in anchors if a['event'] == 'REF'), [('REF', 'q')])
+
+    def test_log(self):
+        contigs = self.plain_contigs()
+        contigs[1] = contigs[1][:3] + ([t for t in contigs[1][3] if not t[5].endswith('|s1')],)
+        with self.assertLogs(telomere_anchors.logger, level='INFO') as cm:
+            self.run_anchors(contigs, support_window=3000, support_bp=1000)
+        text = '\n'.join(cm.output)
+        self.assertIn('1 telomere arrays are not anchored (1 p, 0 q)', text)
+        self.assertIn('unsupported_subtelomere 1', text)
+
+
 class TestReferenceContigs(AnchorTestCase):
     """ a job of any number of reference contigs: each contig is anchored to the targets of the reference contig that
     the rc:Z: tags of its lines put it on (the reference's contigs to their own names'), whatever the job is called """
@@ -1311,16 +1399,24 @@ class MotifTests:
 
     def test_anchor_alignment(self):
         """ an array in any phase at its offset r, pinned at r (the reference's at r + p, p to 2p - 1bp in); a
-        reference whose outermost base is not telomeric starts with it as a mismatch, in the phase of the rest """
+        reference whose outermost base is out of the phase of the rest starts with it as a mismatch, in the phase of the
+        rest, if the unit has no such base, and matched at a column of the unit p to 2p - 1bp in that has it if it
+        does """
         u, p, motif = self.v.u, self.v.p, self.motif
         for r in range(p):
             array = (u * 101)[r:r + 100 * p]
             self.assertEqual(anchor_alignment(array, 120 * p, motif=motif), (r, r, [(100 * p, '=')], 100 * p))
             self.assertEqual(anchor_alignment(array, 120 * p, reference=True, motif=motif),
                              (r, r + p, [(100 * p, '=')], 100 * p))
-        b = next(b for b in 'GTCA' if b not in (u[0], u[-1]))
-        self.assertEqual(anchor_alignment(b + u * 100, 120 * p, reference=True, motif=motif),
-                         (p - 1, 2 * p - 1, [(1, 'X'), (100 * p, '=')], 100 * p + 1))
+        for b in (b for b in 'GTCA' if b not in (u[0], u[-1])):
+            r, start, ops, used = anchor_alignment(b + u * 100, 120 * p, reference=True, motif=motif)
+            if b not in u:
+                self.assertEqual((r, start, ops, used), (p - 1, 2 * p - 1, [(1, 'X'), (100 * p, '=')], 100 * p + 1))
+            else:
+                self.assertEqual((ops[0][1], (u * 3)[start], start - r), ('=', b, p), b)
+                self.assertTrue(p <= start < 2 * p, b)
+                self.assertEqual(sum(n for n, op in ops if op in '=XI'), 100 * p + 1, b)
+                self.assertLess(sum(n for n, op in ops if op in 'XID'), p, b)
 
     def test_anchor_telomeres(self):
         """ six haplotypes, three reverse complemented, and a reference, with arrays of the motif: every end anchored
