@@ -138,11 +138,12 @@ PGREALIGN_VERIFY_SECS_PER_GB = 300
 # threads only speed up vg convert, vg snarls and pgrealign, so it asks for at most
 # CENTROLIGN_EXTRACT_MAX_CORES of --indexCores
 CENTROLIGN_EXTRACT_SECS_PER_GB = 300
-# centrolign_arrays loads the vg once, for vg paths -F, then runs pgrealign arrays: trfind (seconds) and
-# a test of the arrays it proposes (under a minute a chromosome), then a scan of each array for its
-# higher-order repeats (10 minutes on 4 cores for all of CHM13).  it took 26 to 48 s on oct9's chr21
-# (a 9.9 GB vg)
+# centrolign_arrays loads the vg once, for vg paths -F, then runs pgrealign targets, which reads it once
+# more through vg convert -f and scans its walks in one thread.  on oct9's graphs (463 haplotypes) pgrealign
+# targets took 1.6 to 21 minutes a chromosome, 33 to 48 s per GB of vg (chrY 83), kept 1.1 of 4 cores
+# busy, and peaked at vg convert's memory, about 1.15x the vg's size (38.6 GB for chr1)
 CENTROLIGN_ARRAYS_SECS_PER_GB = 150
+CENTROLIGN_ARRAYS_CORES = 2
 CENTROLIGN_EXTRACT_MEMORY_PER_VG = 3
 CENTROLIGN_EXTRACT_MAX_CORES = 16
 # centrolign_replace runs vg convert -f and pgrealign replace, which streams the GFA but keeps a map of
@@ -557,7 +558,8 @@ def graphmap_join_options(parser):
                         "on the first --reference's contigs (named as the contig field of its path "
                         "names, such as chr1). Per-chromosome reports go in <outDir>/<outName>.stats/")
     parser.add_argument("--centrolign", nargs='?', const=True, default=None, metavar='TARGETS',
-                        help="[EXPERIMENTAL] Realign each chromosome's alpha-satellite arrays with centrolign "
+                        help="[EXPERIMENTAL] Realign the tandem arrays of each chromosome that its graph leaves "
+                        "unaligned, such as the active alpha-satellite arrays of centromeres, with centrolign "
                         "(https://github.com/jeizenga/centrolign) before the full graph is normalized. "
                         "TARGETS, if given, is a BED of the intervals to realign instead, such as the "
                         "reference's active arrays, on the first --reference's contigs (named as the contig "
@@ -1174,9 +1176,10 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 realign_job = None
                 chrom_targets_id = centrolign_targets_id
                 if options.centrolign and not centrolign_targets_id:
-                    # --centrolign with no targets: this chromosome's arrays, found on its reference path
+                    # --centrolign with no targets: this chromosome's arrays, found from its graph and reference
                     realign_job = root_job.addChildJobFn(
-                        centrolign_arrays, options, config, vg_path, vg_id, disk=vg_id.size * 3,
+                        centrolign_arrays, options, config, vg_path, vg_id, cores=CENTROLIGN_ARRAYS_CORES,
+                        disk=vg_id.size * 3,
                         memory=cactus_clamp_memory(min(max(2**33, vg_id.size * CENTROLIGN_EXTRACT_MEMORY_PER_VG),
                                                        max_mem)),
                         walltime=scaled_walltime(CENTROLIGN_ARRAYS_SECS_PER_GB, vg_id.size))
@@ -2593,14 +2596,19 @@ def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0, rare_k
         result.append((ids, tree))
     return result
 
-# centrolign_arrays: the arrays --centrolign realigns when it is given no targets, which pgrealign arrays
-# finds on the reference's sequence.  trfind proposes them, as the repeats whose period is a whole number
-# of monomers, and pgrealign tests each on windows of its sequence for a base period of one or two
-# monomers, since a short satellite recurs near every multiple of 171 bp too: about half of what trfind
-# proposed on CHM13 was HSat2 or HSat3.  measured against CHM13's cenSat annotation, this keeps 68
-# arrays, 82.4 Mb: 34 mostly higher-order alpha satellite and 34 mostly monomeric, 58-100% of each one's
-# windows passing, and none of another satellite, whose windows never pass.  they hold all 26 of its
-# active arrays, whole but for 2.4% of one, which a 74 kb gap splits.  the test took 5-23 s a chromosome
+# centrolign_arrays: the arrays --centrolign realigns when it is given no targets, which pgrealign targets
+# finds from the graph and the reference's sequence: the tandem arrays that the graph's haplotypes go
+# around on sequence no other haplotype has.  a target's windows must score centrolignMinScore on average
+# (the share of the haplotypes spanning a window that go around it so), and the 31-mers of its tandem
+# stretches must be single-copy in it in centrolignMinSingleCopy of cases at least.  on oct9's graphs that
+# gives 62 arrays, 154 Mb of CHM13: all 26 active alpha-satellite arrays, and HSat1-3, beta satellite,
+# inactive higher-order arrays and 7 arrays on chromosome arms.  centrolign in one group, F1 over all pairs
+# against its own pairwise alignments, MC -> centrolign: chr17's HSat3 (score 0.47) 0.175 -> 0.629,
+# chr19:39.94 (0.33) 0.071 -> 0.157, chr19:53.10 (0.21) 0.232 -> 0.177, hence a score of 0.25; DXZ4
+# (single-copy 0.0023) 0.064 -> 0.064, and 0.080 -> 0.024 against edlib, while chr6's active array is at
+# 0.0037, hence 0.003
+CENTROLIGN_MIN_SCORE = 0.25
+CENTROLIGN_MIN_SINGLE_COPY = 0.003
 
 def centrolign_targets_suffix(options):
     """ how the --centrolign targets file's name ends when it is gzipped (the arrays centrolign_arrays
@@ -2609,33 +2617,40 @@ def centrolign_targets_suffix(options):
 
 def centrolign_arrays(job, options, config, vg_path, vg_id):
     """ find the arrays that --centrolign realigns in one chromosome graph when it is given no targets:
-    the tandem arrays of a monomer of centrolignMonomer bp, at least centrolignMinArray bp long, on each
-    contig the reference has as one whole path (pgrealign arrays).  returns the file ID of a BED of
-    them, on the reference's contigs, which is empty for a graph with none """
+    the tandem arrays, at least centrolignMinArray bp long, that the graph leaves unaligned, where its
+    haplotypes go around the reference on sequence no other haplotype has, on each contig the reference
+    has as one whole path (pgrealign targets).  returns the file ID of a BED of them, on the reference's
+    contigs, which is empty for a graph with none """
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, vg_path)
     chrom = os.path.splitext(os.path.basename(vg_path))[0]
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
-    monomer = getOptionalAttrib(join_xml_node, 'centrolignMonomer', typeFn=int, default=171)
     min_length = getOptionalAttrib(join_xml_node, 'centrolignMinArray', typeFn=int, default=100000)
     gap = getOptionalAttrib(join_xml_node, 'centrolignArrayGap', typeFn=int, default=20000)
-    hor_identity = getOptionalAttrib(join_xml_node, 'centrolignHorIdentity', typeFn=float, default=0.9)
+    min_score = getOptionalAttrib(join_xml_node, 'centrolignMinScore', typeFn=float, default=CENTROLIGN_MIN_SCORE)
+    min_single_copy = getOptionalAttrib(join_xml_node, 'centrolignMinSingleCopy', typeFn=float,
+                                        default=CENTROLIGN_MIN_SINGLE_COPY)
 
     ref_fa_path = os.path.join(work_dir, chrom + '.ref.fa')
     contigs = pgrealign_reference_contigs(job, vg_path, options.reference[0], 'centrolign', fasta_path=ref_fa_path)
     bed_path = os.path.join(work_dir, chrom + '.centrolign-arrays.bed')
-    arrays = []
+    found = []
     if contigs:
-        arrays = pgrealign_call(job, 'arrays', '--reference', ref_fa_path, '--contigs', ','.join(contigs),
-                                '--monomer', str(monomer), '--min-length', str(min_length), '--gap', str(gap),
-                                '--hor-identity', str(hor_identity),
-                                '--trfind', 'trfind', '-o', bed_path)['by_array']
+        found = pgrealign_call(job, 'targets', '--graph', vg_path, '--reference', ref_fa_path,
+                               '--contigs', ','.join(contigs), '--ref-sample', options.reference[0],
+                               '--min-length', str(min_length), '--gap', str(gap), '--min-score', str(min_score),
+                               '--min-single-copy', str(min_single_copy), '-t', str(job.cores),
+                               '-o', bed_path)['by_target']
     else:
         open(bed_path, 'w').close()
-    RealtimeLogger.info('centrolign {}: found {} arrays, {} bp, on {}: {}'.format(
-        chrom, len(arrays), sum(a['end'] - a['start'] for a in arrays), ', '.join(contigs) or 'no contig',
-        ', '.join('{chrom}:{start}-{end} ({share:.2f})'.format(**a) for a in arrays)))
+    arrays = [t for t in found if t['status'] == 'kept']
+    RealtimeLogger.info('centrolign {}: found {} arrays, {} bp, on {}: {}{}'.format(
+        chrom, len(arrays), sum(a['length'] for a in arrays), ', '.join(contigs) or 'no contig',
+        ', '.join('{chrom}:{start}-{end} (score {score:.2f}, single-copy {single_copy:.4f})'.format(**a)
+                  for a in arrays),
+        ''.join('; left out {chrom}:{start}-{end} ({status}: score {score:.2f}, single-copy {single_copy:.4f})'.format(**t)
+                for t in found if t['status'] != 'kept')))
     return job.fileStore.writeGlobalFile(bed_path)
 
 def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa_id=None, gfa_realigned=False):

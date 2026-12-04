@@ -500,7 +500,7 @@ cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 -
 
 The arrays are intervals on the first `--reference`:
 
-* `--centrolign` alone finds the higher-order repeats of each chromosome's α-satellite arrays on its reference path.
+* `--centrolign` alone finds the tandem arrays of each chromosome that its graph leaves unaligned: those whose haplotypes go around the reference on sequence that no other haplotype has.
 * `--centrolign <BED>` takes the intervals from a BED instead. Its contigs are named as the contig field of the reference's path names (`chr12` for `CHM13#0#chr12`).
 
 Things to know:

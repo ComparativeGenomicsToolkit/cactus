@@ -668,10 +668,10 @@
 	<!-- pgrealignRealignOptions: options to pgrealign realign (select, centre, max-excess, max-cells, max-work, min-share, scores).  Its limits are sizes of the alignment, never of the machine, so the realigned graph depends only on the input and the config: max-cells is the largest alignment run unbanded, and max-work bounds the cells of a region's alignments in all.  A region too big for them is left as it is.  realign's jobs and max-memory come from the cores and memory of its job, which asks for what realign's plan says it needs; a run that cannot have the memory of its largest region stops rather than realign less -->
 	<!-- pgrealignVerify: check that every path of each realigned graph spells what it did before (pgrealign verify), failing the job if not -->
 	<!-- pgrealignQC: measure each realigned region's alignment, and the graph's before it, against optimal pairwise alignments (pgrealign qc), into the archive of reports.  Off by default: it can take longer than the realignment -->
-	<!-- centrolignMonomer: the monomer length, in bp, of the arrays that the centrolign option finds on the reference when it is given no BED: 171 for alpha satellite -->
 	<!-- centrolignMinArray: the shortest array, in bp, that the centrolign option realigns when it is given no BED -->
 	<!-- centrolignArrayGap: stretches of an array at most this many bp apart are one array, when the centrolign option is given no BED -->
-	<!-- centrolignHorIdentity: given no BED, the centrolign option realigns only an array's higher-order repeats: the stretches that match a copy of themselves in at least this share of their bases.  0 realigns every array whole -->
+	<!-- centrolignMinScore: given no BED, the centrolign option realigns the tandem arrays that the graph's haplotypes go around on sequence of their own: over an array's 10 kb windows, the share of the haplotypes spanning a window that go around it, each weighted by the share of its detour on nodes no other haplotype visits, must be at least this on average -->
+	<!-- centrolignMinSingleCopy: given no BED, an array is realigned only when at least this share of its 31-mers occur once in it, as copies with almost nothing to tell them apart are not ones centrolign can place -->
 	<!-- centrolignRegionsOptions: options to pgrealign regions, which anchors each array of the centrolign option on the reference -->
 	<!-- centrolignExtractOptions: options to pgrealign extract, which collects the haplotypes of each array of the centrolign option -->
 	<!-- centrolignTrimMargin: bp kept on either side of each haplotype's copy of an array, which is what the centrolign option aligns.  A negative value aligns each haplotype's whole sequence between the array's anchors -->
@@ -715,10 +715,10 @@
 		 pgrealignRealignOptions=""
 		 pgrealignVerify="1"
 		 pgrealignQC="0"
-		 centrolignMonomer="171"
 		 centrolignMinArray="100000"
 		 centrolignArrayGap="20000"
-		 centrolignHorIdentity="0.9"
+		 centrolignMinScore="0.25"
+		 centrolignMinSingleCopy="0.003"
 		 centrolignRegionsOptions="--max-span 10000000 --max-bypass 0.1"
 		 centrolignExtractOptions="--max-internal-bp 10000000 --allow-inversions --exit-edges --keep-fragments --trim-shared 0.5"
 		 centrolignTrimMargin="20000"
