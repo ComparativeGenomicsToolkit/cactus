@@ -421,18 +421,20 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         self.assertEqual(self.commands(root)[1:], (None, None))
 
     def test_one_to_one_filter(self):
+        # (the divergent step, also on by default, is off here: test_divergent_stretch_filter has the two together)
         # off at 0, and for a config from before the attribute existed
-        root = self.config(PAFOneToOneFilter='0')
+        root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='0')
         self.assertIsNone(one_to_one_filter_options(root))
         self.assertIsNone(paf_unalign_options(root, 'S288C'))
         del root.find('graphmap').attrib['PAFOneToOneFilter']
         self.assertIsNone(paf_unalign_options(root, 'S288C'))
         # on by default: the step and its margin, the graph's nodes as the only targets that take part, the reference left alone
-        root = self.config()
+        root = self.config(PAFDivergentStretchFilter='0')
         self.assertEqual(paf_unalign_options(root, 'S288C'),
                          ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
         self.assertEqual(paf_unalign_options(root), ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
-        root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -a 2000')
+        root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -a 2000',
+                           PAFDivergentStretchFilter='0')
         self.assertEqual(paf_unalign_options(root, 'S288C', 'mg'),
                          ['--one-to-one', '--margin', '0.02', '--pad', '10000', '-a', '2000', '--target-prefix', 'id=mg|', '--ref', 'S288C'])
         for value in ('-0.01', 'x', ''):
@@ -444,17 +446,16 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         self.assertIsNone(paf_unalign_options(root, 'S288C'))
 
     def test_divergent_stretch_filter(self):
-        # off by default, at 0, and for a config from before the attribute existed
+        # on by default, with the one-to-one filter: one paf-unalign run of both steps
         root = self.config()
-        self.assertIsNone(divergent_stretch_filter_options(root))
-        self.assertIsNone(divergent_stretch_filter_options(self.config(PAFDivergentStretchFilter='0')))
-        del root.find('graphmap').attrib['PAFDivergentStretchFilter']
-        self.assertIsNone(divergent_stretch_filter_options(root))
-        # on, with the one-to-one filter: one paf-unalign run of both steps
-        root = self.config(PAFDivergentStretchFilter='1')
+        self.assertEqual(divergent_stretch_filter_options(root), ['--divergent', '--min-rate', '0.03', '--max-distance', '100000'])
         self.assertEqual(paf_unalign_options(root, 'S288C'),
                          ['--one-to-one', '--margin', '0.005', '--divergent', '--min-rate', '0.03', '--max-distance', '100000',
                           '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        # off at 0, and for a config from before the attribute existed
+        self.assertIsNone(divergent_stretch_filter_options(self.config(PAFDivergentStretchFilter='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchFilter']
+        self.assertIsNone(divergent_stretch_filter_options(root))
         # on its own
         root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='1', PAFDivergentStretchFilterMinRate='0.05',
                            PAFDivergentStretchFilterMaxDistance='10000', PAFDivergentStretchFilterOptions='--min-bins 4 -k 100')

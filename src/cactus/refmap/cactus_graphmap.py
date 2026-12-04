@@ -573,7 +573,7 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
 
     # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default),
     # then un-align the divergent stretches beside a strand switch (<graphmap PAFDivergentStretchFilter>,
-    # off by default): one run of paf-unalign.  last of the filters here, so that it judges the lines the
+    # on by default): one run of paf-unalign.  last of the filters here, so that it judges the lines the
     # others kept, and before the self-alignments are merged in, which are none of its business
     unalign_opts = paf_unalign_options(config.xmlRoot, options.reference, graph_event)
     if unalign_opts is not None:
