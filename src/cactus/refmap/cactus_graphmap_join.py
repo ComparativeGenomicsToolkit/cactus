@@ -170,10 +170,12 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # the estimate is now 400n + 25B s, which is at least the time of every one of that build's 95 timed
 # groups (2-467 alleles) and of all but one of the 683 timed before it (the monomeric group of 64 above)
 # memory: centrolign starts by aligning each allele to itself to calibrate its scoring, as many
-# at once as it has threads.  groups of 8-14 alleles, all calibrating at once, ran out of memory there at
-# 840-880 bytes per bp of the group and peaked at 960-1070 when they had room; oct9's chr22 groups of
-# 2-14 peaked at 700-980, but chr14's at up to 2060, so the job gets CENTROLIGN_CALIBRATE_BYTES_PER_BP
-# for each bp of its longest alleles, one per thread.  past that, memory follows the number of alleles
+# at once as it has threads.  before 57d4e69, groups of 8-14 alleles, all calibrating at once, ran out
+# of memory there at 840-880 bytes per bp of the group, and peaked at up to 2060 (chr14).  with 57d4e69,
+# the 226 groups of up to 16 alleles, each calibrating all of its alleles at once at 16 threads, peaked
+# at no more than 16 GiB plus 230 bytes per bp of the group, and 790 bytes per bp all told (chr21, 9
+# alleles of 22.5 Mb), so the job gets CENTROLIGN_CALIBRATE_BYTES_PER_BP for each bp of its longest
+# alleles, one per thread.  past that, memory follows the number of alleles
 # more than their bp.  with the input trimmed to the array (centrolignTrimMargin), chr12-21's groups of
 # 20-62 peaked at 1.0-1.4 GiB per allele whatever their length, and one monomeric array's groups of 36-64
 # at 1.3-1.8 (upstream's main, before 57d4e69).  with 57d4e69 the rate per allele belongs to the array
@@ -188,15 +190,15 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # per allele asked 1.15 TiB.  the slope rests on one array of high r, and the cap per allele keeps an
 # array of r over 0.15 at the old rate: CHM13's copies of chr21's monomeric arrays have r 0.36-0.90.  a
 # group asking for more than --maxMemory gets --maxMemory, with a warning, as it may run out of memory
-# hours in.  at 32 threads the jobs
-# kept only 2-5 cores busy on average (4-8 at 48-64 alleles), so they ask for at most
-# CENTROLIGN_MAX_CORES of --indexCores
-CENTROLIGN_CALIBRATE_BYTES_PER_BP = 2500
+# hours in.  cores: before 57d4e69, jobs of 32 threads kept 2-5 cores busy on average (4-8 at 48-64
+# alleles).  with it, groups of 36 alleles and up kept 11-14 of 16 busy, and one group of 461-467 kept
+# 26-28 of 32: chr19:38.82's took 22,516 s at 32 threads against 46,404 at 16, for about the same
+# memory (47.0 and 46.6 GB).  so a group asks for --indexCores, but for no more cores than it has alleles
+CENTROLIGN_CALIBRATE_BYTES_PER_BP = 1000
 CENTROLIGN_MEMORY_PER_ALLELE = int(2.5 * 2**30)
 CENTROLIGN_MEMORY_PER_ALLELE_BASE = 2**28
 CENTROLIGN_MEMORY_PER_RARE_PER_BP = 15 * 2**30
 CENTROLIGN_MIN_MEMORY = 16 * 2**30
-CENTROLIGN_MAX_CORES = 16
 CENTROLIGN_SECS_PER_ALLELE = 400
 CENTROLIGN_SECS_PER_MB = 25
 
@@ -2782,7 +2784,7 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
             with gzip.open(package_path, 'wt') as package_file:
                 json.dump([by_id[x] for x in ids], package_file)
             allele_bp = sum(len(by_id[x]['seq']) for x in ids)
-            cores = min(options.indexCores, CENTROLIGN_MAX_CORES)
+            cores = min(options.indexCores, len(ids))
             # calibration aligns up to one allele per thread to itself at once
             calibrate_bp = sum(sorted((len(by_id[x]['seq']) for x in ids), reverse=True)[:cores])
             rare_per_bp = sum(rare_count[x] for x in ids) / allele_bp
