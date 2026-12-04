@@ -173,31 +173,28 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # at once as it has threads.  groups of 8-14 alleles, all calibrating at once, ran out of memory there at
 # 840-880 bytes per bp of the group and peaked at 960-1070 when they had room; oct9's chr22 groups of
 # 2-14 peaked at 700-980, but chr14's at up to 2060, so the job gets CENTROLIGN_CALIBRATE_BYTES_PER_BP
-# for each bp of its longest alleles, one per thread.  whole runs of 48-64 alleles peaked at 490-810
-# bytes per bp (chr22's 440-590), and the earlier test at 550-610 up to 32 alleles but 780 at 64, so
-# the job also gets 800 + 6n bytes per bp, and at least 16 GB.  chr14's groups of 35-60 peaked at
-# 540-1020, but one of 61 at 1510; covering it would double every large group's request, so a group
-# like that is left to --doubleMem (on by default) to retry.  with the input trimmed to the array
-# (centrolignTrimMargin), the alleles are short and memory follows their number more than their bp: chr12-21's
-# groups of 20-62 alleles peaked at 1.0-1.4 GiB per allele whatever their length (chr21's 60 alleles of
-# 52 Mb at 1,710 bytes per bp, chr12's 62 of 209 Mb at 440), so the job also gets
-# CENTROLIGN_MEMORY_PER_ALLELE for each allele.  upstream's main peaked at 12.8-30.6 GB on three of
-# those groups, a third to a half of what the fork-built binary did there, and at 0.6-1.0 GiB per
-# allele on most of chr21's groups of 100 kb alleles.  one monomeric array's groups of 36, 46 and 64
-# peaked at 1.7, 1.3 and 1.8 GiB per allele though, and at 1.5 the first ran out of memory after 39
-# minutes and the last after 6 hours, so it was 2 GiB.  with 57d4e69, the per-allele rate stays with the
-# array whatever the size of the group (centrolignMaxGroup): chr17's HSat3 array (alleles of about 400 kb)
-# peaked at 1.3-2.0 GiB per allele in groups of 54-60 (111.8 GiB of the 112 asked for a group of 56) and
-# at 1.9 in one group of all 462 (871 GiB), where chr19's and chr21's arrays took 0.1-0.7 in groups of
-# 24-468.  so it is 2.5 GiB, a quarter over chr17's highest, which asks 4-20 times what chr19's and
-# chr21's large groups used.  a group asking for more than --maxMemory gets --maxMemory, with a warning,
-# as it may run out of memory hours in.  at 32 threads the jobs
+# for each bp of its longest alleles, one per thread.  past that, memory follows the number of alleles
+# more than their bp.  with the input trimmed to the array (centrolignTrimMargin), chr12-21's groups of
+# 20-62 peaked at 1.0-1.4 GiB per allele whatever their length, and one monomeric array's groups of 36-64
+# at 1.3-1.8 (upstream's main, before 57d4e69).  with 57d4e69 the rate per allele belongs to the array
+# whatever the size of the group (centrolignMaxGroup), and goes with the share of an allele's 31-mers
+# that occur at most twice in it, as centrolign_groups counts them (r, distinct ones per bp, over the
+# group): chr17's HSat3 array, r 0.13, peaked at 1.3-2.0 GiB per allele in groups of 54-60 and at 1.9
+# in one group of 462 (872 GiB), where chr19's and chr21's arrays, r 0.01-0.03, took 0.1-0.5 in groups
+# of 40-467 and up to 1.1 in smaller ones (bp per allele explains neither).  so a group gets 16 GiB, plus
+# for each allele 0.25 GiB and 15 GiB times r, at most CENTROLIGN_MEMORY_PER_ALLELE (2.5): over all 248
+# groups of that build (2-467 alleles) the peak was at most 0.92 of that and 0.22 at the median, and one
+# group of a chr19 locus asks 216-323 GiB for peaks of 45-140, where 800 + 6n bytes per bp and 2.5 GiB
+# per allele asked 1.15 TiB.  the slope rests on one array of high r, and the cap per allele keeps an
+# array of r over 0.15 at the old rate: CHM13's copies of chr21's monomeric arrays have r 0.36-0.90.  a
+# group asking for more than --maxMemory gets --maxMemory, with a warning, as it may run out of memory
+# hours in.  at 32 threads the jobs
 # kept only 2-5 cores busy on average (4-8 at 48-64 alleles), so they ask for at most
 # CENTROLIGN_MAX_CORES of --indexCores
-CENTROLIGN_BYTES_PER_BP = 800
-CENTROLIGN_BYTES_PER_BP_PER_ALLELE = 6
 CENTROLIGN_CALIBRATE_BYTES_PER_BP = 2500
 CENTROLIGN_MEMORY_PER_ALLELE = int(2.5 * 2**30)
+CENTROLIGN_MEMORY_PER_ALLELE_BASE = 2**28
+CENTROLIGN_MEMORY_PER_RARE_PER_BP = 15 * 2**30
 CENTROLIGN_MIN_MEMORY = 16 * 2**30
 CENTROLIGN_MAX_CORES = 16
 CENTROLIGN_SECS_PER_ALLELE = 400
@@ -2519,9 +2516,10 @@ def centrolign_shared_kmers(kmer_sets):
     np.fill_diagonal(shared, sizes)
     return shared
 
-def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0):
+def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0, rare_kmers=None):
     """ split alleles ([{'id', 'seq'}], with sequence) into the groups that centrolign aligns apart:
-    the similarity of two alleles is the share of their rare k-mers (centrolign_rare_kmers) that they
+    the similarity of two alleles is the share of their rare k-mers (centrolign_rare_kmers, or rare_kmers,
+    one set per allele in the same order, when the caller has them) that they
     have in common, of the smaller set, and groups are clusters by average linkage on it: the two most
     similar clusters are merged, as long as their mean similarity is at least min_similarity and
     together they have at most max_group alleles and max_group_bp bases (0: no limit, for either).
@@ -2534,7 +2532,9 @@ def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0):
     n = len(alleles)
     if n == 0:
         return []
-    shared = centrolign_shared_kmers([centrolign_rare_kmers(a['seq']) for a in alleles])
+    if rare_kmers is None:
+        rare_kmers = [centrolign_rare_kmers(a['seq']) for a in alleles]
+    shared = centrolign_shared_kmers(rare_kmers)
     sizes = np.diag(shared)
     smaller = np.minimum.outer(sizes, sizes)
     sim = np.divide(shared, smaller, out=np.zeros((n, n)), where=smaller > 0)
@@ -2745,7 +2745,11 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
                   'kept_fragments': pkg.get('kept_fragments', 0), 'kept_fragment_bp': pkg.get('kept_fragment_bp', 0)}
         # centrolign reads any base but ACGTN as a gap, which would change the haplotypes' sequence
         unsupported = [a['id'] for a in alleles if re.search('[^ACGTNacgtn]', a['seq'])]
-        groups = [] if unsupported else centrolign_groups(alleles, min_similarity, max_group, max_group_bp)
+        rare_kmers = [] if unsupported else [centrolign_rare_kmers(a['seq']) for a in alleles]
+        rare_count = {a['id']: len(k) for a, k in zip(alleles, rare_kmers)}
+        groups = [] if unsupported else centrolign_groups(alleles, min_similarity, max_group, max_group_bp,
+                                                          rare_kmers=rare_kmers)
+        del rare_kmers
         if unsupported:
             record = dict(record, status='unsupported_bases', message='bases other than ACGTN in ' + ','.join(unsupported))
         elif not groups or len(groups[0][0]) < 2:
@@ -2781,9 +2785,11 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
             cores = min(options.indexCores, CENTROLIGN_MAX_CORES)
             # calibration aligns up to one allele per thread to itself at once
             calibrate_bp = sum(sorted((len(by_id[x]['seq']) for x in ids), reverse=True)[:cores])
-            memory = max(CENTROLIGN_MIN_MEMORY, calibrate_bp * CENTROLIGN_CALIBRATE_BYTES_PER_BP,
-                         allele_bp * (CENTROLIGN_BYTES_PER_BP + CENTROLIGN_BYTES_PER_BP_PER_ALLELE * len(ids)),
-                         len(ids) * CENTROLIGN_MEMORY_PER_ALLELE)
+            rare_per_bp = sum(rare_count[x] for x in ids) / allele_bp
+            per_allele = min(CENTROLIGN_MEMORY_PER_ALLELE,
+                             CENTROLIGN_MEMORY_PER_ALLELE_BASE + CENTROLIGN_MEMORY_PER_RARE_PER_BP * rare_per_bp)
+            memory = int(max(CENTROLIGN_MIN_MEMORY + len(ids) * per_allele,
+                             calibrate_bp * CENTROLIGN_CALIBRATE_BYTES_PER_BP))
             group_memory = cactus_clamp_memory(min(memory, max_mem))
             if group_memory < memory:
                 RealtimeLogger.warning('centrolign {}: region {} group {} ({} alleles, {} bp) may need {:.1f} GiB, '
