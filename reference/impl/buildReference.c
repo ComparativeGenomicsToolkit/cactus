@@ -868,15 +868,24 @@ static void assignGroups(stList *newEnds, Flower *flower, Event *referenceEvent)
             if (group == NULL) {
                 /*
                  * Two new ends link to one another, hence we need to find an existing tangle group.
+                 *
+                 * If one of them is a free stub, made by breaking an adjacency, it must be a leaf group:
+                 * a free stub is not copied into a nested flower (see getExtraAttachedStubsFromParent), which
+                 * would be left with an attached stub whose reference adjacency it does not have.
+                 * referenceSplitFn only breaks an adjacency that has an end in a leaf group, so there is one.
                  */
+                bool needLeaf = end_isFree(end) || end_isFree(adjacentEnd);
                 Flower_GroupIterator *groupIt = flower_getGroupIterator(flower);
                 while ((group = flower_getNextGroup(groupIt)) != NULL) {
-                    if (group_isTangle(group)) {
+                    if (group_isTangle(group) && (!needLeaf || group_isLeaf(group))) {
                         break;
                     }
                 }
-                assert(group_isTangle(group));
                 flower_destructGroupIterator(groupIt);
+                if (group == NULL) {
+                    st_errAbort("Couldn't find a%s tangle group for a pair of new ends in flower %" PRIi64 "\n",
+                                needLeaf ? " leaf" : "", flower_getName(flower));
+                }
                 end_setGroup(adjacentEnd, group);
             }
             end_setGroup(end, group);
@@ -927,21 +936,26 @@ bool referenceSplitFn(int64_t pNode, refOrdering *ref, void *extraArgs) {
         return false;
     }
 
-    // An adjacency is only broken if it is between ends in a leaf group.
+    // An adjacency is only broken if it is between ends in leaf groups. Breaking it makes two free
+    // stub ends, each put in the group of the end it is left adjacent to (see assignGroups). A free stub
+    // is not copied into a nested flower, so in a group that has one it would leave the nested flower
+    // with an attached stub whose reference adjacency it does not have, and so an odd number of them.
+    // Hence both ends are checked. An end new from the parent has no group yet: then the other end decides.
     stIntTuple *i = stIntTuple_construct1(-pNode);
     End *end = stHash_search(nodesToEnds, i);
     stIntTuple_destruct(i);
     assert(end != NULL);
+    i = stIntTuple_construct1(reference_getNext(ref, pNode));
+    End *adjacentEnd = stHash_search(nodesToEnds, i);
+    stIntTuple_destruct(i);
+    assert(adjacentEnd != NULL);
     Group *group = end_getGroup(end);
-    if (group == NULL) {
-        i = stIntTuple_construct1(reference_getNext(ref, pNode));
-        End *adjacentEnd = stHash_search(nodesToEnds, i);
-        stIntTuple_destruct(i);
-        assert(adjacentEnd != NULL);
-        group = end_getGroup(adjacentEnd);
+    Group *adjacentGroup = end_getGroup(adjacentEnd);
+    if (group == NULL && adjacentGroup == NULL) {
+        // Both ends are new, from scaffolding. Don't split.
+        return false;
     }
-    if (group == NULL || !group_isLeaf(group)) {
-        // This can happen for new ends from scaffolding, or if it's not a tangle. Don't split.
+    if ((group != NULL && !group_isLeaf(group)) || (adjacentGroup != NULL && !group_isLeaf(adjacentGroup))) {
         return false;
     }
     return true;
