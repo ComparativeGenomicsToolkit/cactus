@@ -468,6 +468,22 @@
 	<!-- maximumChainBasesToBreakAdjacency The maximum length, in terms of bases, of a parent chain for an
 	     adjacency in a nested flower (snarl) to be considered for breaking. -->
 	<!-- phi is the coefficient used to control how much weight to place on an adjacency given its phylogenetic distance from the reference node -->
+	<!-- ordering how the chains of each flower are put in order between the stub ends: "median" or "pairs" (the algorithm sketched
+	     above, and what a config without the attribute gets).  "pairs" scores every pair of chain ends that an order leaves facing
+	     each other, however far apart, by the sequences that pass both (theta sets how the score falls with the distance between
+	     them, and at its value here it barely falls); the best order under it can follow one genome in one place and another in the
+	     next, matching none of them.  "median" makes the order a weighted breakpoint median: each genome (weighted by phi, as for
+	     "pairs") reads the order with the chains it lacks left out, and scores for each pair of chains then next to each other that
+	     one of its sequences also joins directly, by the same ends.  Flowers of up to seven chains get the best order there is,
+	     larger ones a good one (reference/inc/medianReference.h).  theta, maxWalkForCalculatingZ, permutations,
+	     useSimulatedAnnealing, ignoreUnalignedGaps and wiggle are not used by "median".  On the evolver mammals simulation, against
+	     the true ancestors: rearrangements of 5kb or more between a leaf and an ancestor found with precision 1.00 and recall 0.92
+	     (0.78 and 0.72 with "pairs"), no false joins of 5kb or more in any ancestor (13 with "pairs"), and the cow-dog ancestor in
+	     1 contig, not 20.  No difference on evolver primates, which have no rearrangements that size. -->
+	<!-- medianSizeScale for ordering="median": if greater than 0, a pair of chains counts in full when both have at least this many
+	     bases, and in proportion to the smaller when not.  0 (all pairs count alike) did as well or better on the simulations. -->
+	<!-- pangenomeOrdering the ordering pangenome mode (cactus-pangenome, and cactus-align in pangenome mode) uses in place of ordering:
+	     "median" has only been tested on progressive alignments. -->
 	<reference
 		matchingAlgorithm="edmonds"
 		reference="reference"
@@ -483,6 +499,9 @@
 		minimumNestedBasesToBreakAdjacency="3000000"
 		maximumChainBasesToBreakAdjacency="5000"
 		makeScaffolds="1"
+		ordering="median"
+		medianSizeScale="0"
+		pangenomeOrdering="pairs"
 	>
 	</reference>
 	<!-- The check tag for debugging -->
