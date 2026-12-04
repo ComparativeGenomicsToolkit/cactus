@@ -33,7 +33,7 @@ import json
 import tarfile
 
 from operator import itemgetter
-from collections import defaultdict
+from collections import defaultdict, Counter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
@@ -2103,13 +2103,118 @@ def pgrealign_reference_contigs(job, vg_path, ref, label, fasta_path=None):
             label, ', '.join(sorted(set(ref_paths) - set(contigs))), os.path.basename(vg_path), ref))
     return contigs
 
+def read_target_bed(path):
+    """ the intervals of a BED of targets (gzipped if named .gz), in file order, as [(chrom, start, end,
+    id)], with the ids pgrealign gives them (its catalog.read_catalog): a line's name, when no other line
+    has it; otherwise <name>_<chrom>_<start>, or R_<chrom>_<start> for a line with no name, with _2, _3,
+    ... appended where that would repeat an id already given """
+    rows = []
+    with (gzip.open(path, 'rt') if path.endswith('.gz') else open(path)) as bed_file:
+        for line in bed_file:
+            if not line.strip() or line.startswith(('#', 'track', 'browser')):
+                continue
+            toks = line.rstrip('\r\n').split('\t')
+            name = toks[3] if len(toks) > 3 and toks[3] not in ('', '.') else None
+            rows.append((toks[0], int(toks[1]), int(toks[2]), name))
+    names = Counter(name for _, _, _, name in rows if name is not None)
+    given = set(name for name, count in names.items() if count == 1)
+    targets = []
+    for chrom, start, end, name in rows:
+        if name is not None and names[name] == 1:
+            targets.append((chrom, start, end, name))
+            continue
+        base = '{}_{}_{}'.format(name or 'R', chrom, start)
+        target_id, k = base, 1
+        while target_id in given:
+            k += 1
+            target_id = '{}_{}'.format(base, k)
+        given.add(target_id)
+        targets.append((chrom, start, end, target_id))
+    return targets
+
+def write_target_bed(targets, path):
+    """ write [(chrom, start, end, id)] to the BED path, in order, each line named by its id """
+    with open(path, 'w') as bed_file:
+        for chrom, start, end, target_id in targets:
+            bed_file.write('{}\t{}\t{}\t{}\n'.format(chrom, start, end, target_id))
+
+def read_region_rows(path):
+    """ the rows of a pgrealign regions.tsv(.gz), as {column: value} """
+    with (gzip.open(path, 'rt') if path.endswith('.gz') else open(path)) as regions_file:
+        header = None
+        for line in regions_file:
+            toks = line.rstrip('\n').split('\t')
+            if line.startswith('#'):
+                header = [toks[0][1:]] + toks[1:]
+            elif line.strip():
+                yield dict(zip(header, toks))
+
+# regions_one_target_each: pgrealign regions merges the regions of targets whose anchors overlap, or that a
+# walk goes straight between, and anchors them again as one.  for centrolign that is never what is wanted:
+# extract then cuts each haplotype down to the span from its first target to its last, so centrolign aligns
+# everything between them, and a merged region that cannot be anchored again within --max-span is too_long,
+# which loses every target in it.  on oct9's chr21, pgrealign targets finds a beta-satellite and an HSat1A
+# array on the p-arm as well as the active array; regions merged the three into one region from 0.47 to
+# 11.31 Mb, over --max-span (10 Mb), so nothing was realigned, where the active array alone anchors in
+# 499 kb.  chr22's six arrays other than its active one merged the same way, into one region of 10.48 Mb
+def regions_one_target_each(regions_call, targets_path, contig, work_dir, out_path):
+    """ pgrealign regions for the targets of the BED targets_path on contig, as regions_call(bed_path,
+    out_path) makes them, but with no region holding more than one target.  while some region holds
+    several, the target of each such region whose own region (anchored alone) holds the most reference
+    beyond it, or that cannot be anchored alone, is left out, and the rest are anchored again.  returns
+    the last call's summary, with every target of the contig in its count, and the ones left out under
+    left_out ([id, why]) and in its status counts (as left_out) """
+    targets = [t for t in read_target_bed(targets_path) if t[0] == contig]
+    order = {t[3]: i for i, t in enumerate(targets)}
+    beyond = {}     # id -> bp of reference its own region holds beyond it, or None when it is too_long alone
+    def own_region(target_id):
+        if target_id not in beyond:
+            i = order[target_id]
+            solo_bed_path = os.path.join(work_dir, '{}.target{}.bed'.format(contig, i))
+            solo_out_path = os.path.join(work_dir, '{}.target{}.regions.tsv.gz'.format(contig, i))
+            write_target_bed([targets[i]], solo_bed_path)
+            regions_call(solo_bed_path, solo_out_path)
+            rows = [row for row in read_region_rows(solo_out_path) if row['status'] == 'ok']
+            beyond[target_id] = int(rows[0]['span']) - (targets[i][2] - targets[i][1]) if rows else None
+        return beyond[target_id]
+
+    kept = list(targets)
+    left_out = []
+    # each attempt but the last leaves a target out, so one target is left by the last at most
+    for attempt in range(max(1, len(targets))):
+        bed_path = os.path.join(work_dir, '{}.targets{}.bed'.format(contig, attempt))
+        write_target_bed(kept, bed_path)
+        result = regions_call(bed_path, out_path)
+        shared = [row['targets'].split(',') for row in read_region_rows(out_path) if ',' in row['targets']]
+        if not shared:
+            break
+        drop = []
+        for ids in shared:
+            # the worst anchored: too_long alone first, then the most reference beyond it, and the latest
+            # in the BED between equals
+            worst = max(ids, key=lambda target_id: (own_region(target_id) is None, own_region(target_id) or 0,
+                                                    order[target_id]))
+            drop.append(worst)
+            left_out.append([worst, 'shared a region with {}; {}'.format(
+                ','.join(i for i in ids if i != worst),
+                'too long on its own' if own_region(worst) is None else
+                'its own region holds {} bp beyond it'.format(own_region(worst)))])
+        kept = [t for t in kept if t[3] not in drop]
+    result['targets'] = len(targets)
+    if left_out:
+        result['left_out'] = left_out
+        result['status']['left_out'] = len(left_out)
+        RealtimeLogger.info('centrolign {}: left out {} so that no region holds two targets: {}'.format(
+            contig, len(left_out), '; '.join('{} ({})'.format(*l) for l in left_out)))
+    return result
+
 def pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path, work_dir, report_dir, summary,
-                              regions_opts, extract_opts):
+                              regions_opts, extract_opts, one_target_per_region=False):
     """ anchor the targets of targets_path on each of contigs (pgrealign prepare and regions, on one
     snarl decomposition of the graph vg_path), into report_dir/regions.tsv.gz, then extract the
     haplotypes of the regions that anchored (pgrealign extract) from gfa_path, the same graph as GFA,
     into report_dir/extract, which is returned.  summary gets each contig's regions summary and the
-    extract summary """
+    extract summary.  with one_target_per_region, no region holds two targets (regions_one_target_each) """
     threads = str(job.cores)
     # one snarl decomposition of the whole graph serves every contig: prepare skips the snarls it
     # finds already made, and writes the reference path's positions beside them
@@ -2129,11 +2234,17 @@ def pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path
                            '-o', prep_dir, '-t', threads)
             contig_regions_path = os.path.join(prep_dir, contig + '.regions.tsv.gz')
             # (the graph is read only to anchor on the nodes few haplotypes go around, --max-bypass)
-            summary['regions'][contig] = pgrealign_call(job, 'regions', '--targets', targets_path, '--contig', contig,
-                                                        '--snarls', contig_snarls_path,
-                                                        '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
-                                                        '--graph', gfa_path, '--ref-sample', ref, '-t', threads,
-                                                        '-o', contig_regions_path, *regions_opts)
+            def regions_call(bed_path, out_path, contig=contig, contig_snarls_path=contig_snarls_path):
+                return pgrealign_call(job, 'regions', '--targets', bed_path, '--contig', contig,
+                                      '--snarls', contig_snarls_path,
+                                      '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
+                                      '--graph', gfa_path, '--ref-sample', ref, '-t', threads,
+                                      '-o', out_path, *regions_opts)
+            if one_target_per_region:
+                summary['regions'][contig] = regions_one_target_each(regions_call, targets_path, contig, prep_dir,
+                                                                     contig_regions_path)
+            else:
+                summary['regions'][contig] = regions_call(targets_path, contig_regions_path)
             # one table for the graph: the first contig's header, then every contig's rows
             with gzip.open(contig_regions_path, 'rt') as contig_regions_file:
                 for line in contig_regions_file:
@@ -2720,10 +2831,16 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
         if not summary['arrays']:
             contigs = []
     if contigs:
-        trim_opts = ['--trim-targets', targets_path, '--trim-margin', str(trim_margin)] if trim_margin >= 0 else []
-        extract_dir = pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path, work_dir,
+        # the targets, each named by the id pgrealign gives it, so that regions_one_target_each can leave one
+        # out by its id, and extract finds the rest by the same ids
+        named_targets_path = os.path.join(work_dir, 'targets.named.bed')
+        write_target_bed(read_target_bed(targets_path), named_targets_path)
+        trim_opts = ['--trim-targets', named_targets_path, '--trim-margin', str(trim_margin)] \
+            if trim_margin >= 0 else []
+        extract_dir = pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, named_targets_path, work_dir,
                                                 report_dir, summary, config_opts('centrolignRegionsOptions'),
-                                                config_opts('centrolignExtractOptions') + trim_opts)
+                                                config_opts('centrolignExtractOptions') + trim_opts,
+                                                one_target_per_region=True)
         packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
         if os.path.isfile(packages_path):
             # the archive leaves out packages.jsonl.gz, as it holds every allele's sequence, so
