@@ -39,7 +39,7 @@ from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
     gaf_from_pansn, gaf_to_pansn, pansn_to_event_map, split_gaf_file_by_event, trim_unstable_gaf,
     gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides,
-    one_to_one_filter_options, divergent_stretch_filter_options, paf_unalign_options,
+    one_to_one_filter_options, divergent_stretch_filter_options, divergent_stretch_rehome, paf_unalign_options,
     add_genome_to_seqfile)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
@@ -471,6 +471,24 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         root = self.config(PAFDivergentStretchFilter='1')
         apply_mgsplit_filter_overrides(root)
         self.assertIsNone(paf_unalign_options(root, 'S288C'))
+
+    def test_divergent_stretch_rehome(self):
+        # on by default, with the divergent step, whose command line it leaves alone (its own options are added by
+        # the job, which has the files)
+        root = self.config()
+        self.assertTrue(divergent_stretch_rehome(root))
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         paf_unalign_options(self.config(PAFDivergentStretchRehome='0'), 'S288C'))
+        # off at 0, and for a config from before the attribute existed
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchRehome']
+        self.assertFalse(divergent_stretch_rehome(root))
+        # and off without the divergent step
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='1', PAFDivergentStretchFilter='0')))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config()
+        apply_mgsplit_filter_overrides(root)
+        self.assertFalse(divergent_stretch_rehome(root))
 
     def test_exact_options(self):
         root = self.config(GAFOverlapFilterExactRatio='2', GAFOverlapFilterExactGuard='1', GAFOverlapFilterExactGap='21000',

@@ -732,8 +732,9 @@ class TestCase(unittest.TestCase):
         fa_path = os.path.join(self.tempDir, 'yeast.sv.gfa.fa')
         # with the exact GAF overlap filter turned off (<graphmap GAFOverlapFilterExact="0">), for the
         # stock gaffilter rule, whole-record deletion.  the tests run through cactus-pangenome keep
-        # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>) and the
-        # divergent-stretch filter (<graphmap PAFDivergentStretchFilter>) stay on, as they are by default
+        # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>), the
+        # divergent-stretch filter (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts
+        # (<graphmap PAFDivergentStretchRehome>) stay on, as they are by default
         stock_filter_config_path = self._write_pangenome_config('stockfilter', graphmap_attribs={'GAFOverlapFilterExact': '0'})
         subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), seq_file_path, mg_path, paf_path,
                                '--outputFasta', fa_path, '--delFilter', '2000000', '--configFile', stock_filter_config_path,
@@ -2209,8 +2210,9 @@ class TestCase(unittest.TestCase):
     def testYeastPangenomeStepByStepLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset step by step, mapping
         with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">), with the
-        target-space one-to-one filter (<graphmap PAFOneToOneFilter>) and the divergent-stretch filter
-        (<graphmap PAFDivergentStretchFilter>), both on by default """
+        target-space one-to-one filter (<graphmap PAFOneToOneFilter>), the divergent-stretch filter
+        (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts (<graphmap
+        PAFDivergentStretchRehome>), all on by default """
         name = "local"
         self._run_yeast_pangenome_step_by_step(name)
 
@@ -2220,6 +2222,12 @@ class TestCase(unittest.TestCase):
         for step in ('one-to-one', 'divergent'):
             summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line]
             self.assertEqual(len(summaries), 1, 'expected one paf-unalign {} summary in the cactus-graphmap log'.format(step))
+        # and the rehome step, after them in the same run, says how many stretches it was given and what it re-homed
+        with open(self._yeast_log_path()) as log_file:
+            rehome_lines = [line for line in log_file if '[paf-unalign rehome]: ' in line]
+        for what in (' stretches cut on ', 're-homed '):
+            self.assertEqual(len([line for line in rehome_lines if what in line]), 1,
+                             'expected one paf-unalign rehome "{}" line in the cactus-graphmap log'.format(what.strip()))
 
         # the step-by-step join runs standalone without --inputContigSizes, so it writes no
         # clipping report -- only the baseline-free stats

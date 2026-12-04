@@ -531,6 +531,7 @@
 	<!-- PAFDivergentStretchFilterMinRate: the mismatch rate (mismatches / aligned bases) a stretch needs over its bins to be un-aligned -->
 	<!-- PAFDivergentStretchFilterMaxDistance: how far along the contig, in bases, a stretch on the majority strand may be from a minority-strand mapping and still be un-aligned -->
 	<!-- PAFDivergentStretchFilterOptions: further options of paf-unalign's divergent step, passed as they are (see its usage) -->
+	<!-- PAFDivergentStretchRehome: with PAFDivergentStretchFilter on, give each stretch it cut the alignment it should have had (paf-unalign's rehome step). The stretch is mapped with minimap2 to the reference contig, and a hit on the other strand is kept where it continues the mapping of that strand beside it (the inversion), is clearly better than what was cut, and is not aligned already; it is written as new mappings to the graph's reference segments. A stretch with no such hit stays un-aligned. The step reads the graph and the sequences of every input genome, so its job holds them all on disk. Its own options (the rehome options in paf-unalign's usage) go in PAFDivergentStretchFilterOptions. mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
 	<!-- maskFilter: any softmasked sequence intervals > than this many bp will be hardmasked before being read by the minigraph mapper [negative value = disable]-->
 	<!-- delFilter: any deletions implied by split-read mappings greater than this are removed from the paf (by removing all lines of the smallest block bordering deletion)-->
 	<!-- delFilterThreshold: only remove deletion if it costs < delFilterThreshold * deletion-size matches. must be in range (0, 1] -->
@@ -585,6 +586,7 @@
 		 PAFDivergentStretchFilterMinRate="0.03"
 		 PAFDivergentStretchFilterMaxDistance="100000"
 		 PAFDivergentStretchFilterOptions=""
+		 PAFDivergentStretchRehome="1"
 		 maskFilter="-1"
 		 delFilter="10000000"
 		 delFilterThreshold="0.01"

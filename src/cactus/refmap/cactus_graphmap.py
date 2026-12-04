@@ -577,7 +577,11 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
     # others kept, and before the self-alignments are merged in, which are none of its business
     unalign_opts = paf_unalign_options(config.xmlRoot, options.reference, graph_event)
     if unalign_opts is not None:
+        # with <graphmap PAFDivergentStretchRehome>, the run also re-homes what the divergent step cut,
+        # which needs the graph the PAF's targets are segments of, and the genomes' sequences
+        rehome_inputs = (gfa_id, seq_id_map) if divergent_stretch_rehome(config.xmlRoot) else None
         unalign_job = prev_job.addFollowOnJobFn(filter_paf_unalign_sized, out_paf_id, unalign_opts,
+                                                rehome_inputs=rehome_inputs, rehome_cores=mg_cores,
                                                 walltime=cactus_walltime())
         out_paf_id = unalign_job.rv()
         prev_job = unalign_job
@@ -747,6 +751,15 @@ def divergent_stretch_filter_options(config_node):
     return (['--divergent', '--min-rate', rate, '--max-distance', distance] +
             getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterOptions", typeFn=str, default="").split())
 
+def divergent_stretch_rehome(config_node):
+    """ whether <graphmap PAFDivergentStretchRehome> asks paf-unalign to re-home what its divergent step
+    cuts: only with that step on, as it re-homes nothing else.  Its options are in
+    PAFDivergentStretchFilterOptions, with the divergent step's.  Off for a config from before the
+    attribute existed """
+    graphmap_node = findRequiredNode(config_node, "graphmap")
+    return divergent_stretch_filter_options(config_node) is not None and \
+        getOptionalAttrib(graphmap_node, "PAFDivergentStretchRehome", typeFn=bool, default=False)
+
 def paf_unalign_options(config_node, reference=None, graph_event="_MINIGRAPH_"):
     """ the paf-unalign command line that <graphmap PAFOneToOneFilter> and <graphmap
     PAFDivergentStretchFilter> ask for between them, or None when both are off.  With both on, the one
@@ -774,38 +787,74 @@ def check_paf_unalign_tool(config_node):
                            'paf-unalign, which the installed cactus-gfa-tools does not have: the commit pinned in '
                            'build-tools/downloadPangenomeTools must be at or after the one adding it (setting both '
                            'to "0" turns the filters off)')
+    if divergent_stretch_rehome(config_node) and '--rehome' not in usage:
+        raise RuntimeError('<graphmap PAFDivergentStretchRehome="1"> needs the rehome step of paf-unalign, which the '
+                           'installed cactus-gfa-tools does not have: the commit pinned in '
+                           'build-tools/downloadPangenomeTools must be at or after the one adding it '
+                           '(PAFDivergentStretchRehome="0" turns it off)')
 
 # Seconds per GB of PAF for paf-unalign.  Each step reads its input two or three times: 27 s for
 # both steps (12 s for the one-to-one step alone, and 0.5 GB of memory) on the 1.2 GB per-chromosome
 # PAFs of a 464-haplotype human run, so about 22 s/GB, allowed for five times over
 PAF_UNALIGN_SECS_PER_GB = 120
+# The flat part of paf-unalign's time with the rehome step (<graphmap PAFDivergentStretchRehome>), in
+# place of the 60 s without it: the step took 3 to 5 minutes on 8 threads on each chromosome of a
+# 464-haplotype human run, chr1 the longest, so this allows for it about four times over
+PAF_UNALIGN_REHOME_SECS = 1200
 
-def filter_paf_unalign(job, paf_id, opts):
+def filter_paf_unalign(job, paf_id, opts, rehome_inputs=None):
     """ run paf-unalign on the merged PAF: cut out of each haplotype's mappings the stretches that
     another, better mapping of the same haplotype also places on the same stretch of a graph node
     (<graphmap PAFOneToOneFilter>), then each contig's divergent stretches beside a strand switch
-    (<graphmap PAFDivergentStretchFilter>), whichever of the two opts asks for """
+    (<graphmap PAFDivergentStretchFilter>), whichever of the two opts asks for.  With rehome_inputs,
+    the graph's file id and a map of each genome to its FASTA's, the run then re-homes what the
+    divergent step cut (<graphmap PAFDivergentStretchRehome>) """
     work_dir = job.fileStore.getLocalTempDir()
     paf_path = os.path.join(work_dir, 'mg.paf')
     out_paf_path = os.path.join(work_dir, 'mg.unalign.paf')
     job.fileStore.readGlobalFile(paf_id, paf_path)
-    # each step's summary, on stderr, says what it read and how much it cut.  With both steps, the PAF
-    # between them is written beside the input, and removed
-    summary = cactus_call(parameters=['paf-unalign', paf_path] + opts, outfile=out_paf_path, returnStdErr=True,
-                          job_memory=job.memory)
+    rehome_opts = []
+    if rehome_inputs:
+        gfa_id, seq_id_map = rehome_inputs
+        # the graph and the FASTA files may be gzipped or not: paf-unalign tells by their first bytes.  The
+        # seqfile names them relative to work_dir, which is where the command runs, in a container or not
+        gfa_path = os.path.join(work_dir, 'mg.gfa')
+        job.fileStore.readGlobalFile(gfa_id, gfa_path)
+        seqfile_path = os.path.join(work_dir, 'rehome.seqfile')
+        with open(seqfile_path, 'w') as seqfile:
+            for i, (event, fa_id) in enumerate(sorted((e, f) for e, f in seq_id_map.items() if f)):
+                fa_name = 'rehome.{}.fa'.format(i)
+                job.fileStore.readGlobalFile(fa_id, os.path.join(work_dir, fa_name))
+                seqfile.write('{}\t{}\n'.format(event, fa_name))
+        rehome_opts = ['--rehome', '--graph', gfa_path, '--seqfile', seqfile_path, '--minimap2', 'minimap2',
+                       '--threads', str(max(1, int(job.cores)))]
+    # each step's summary, on stderr, says what it read and how much it cut (or re-homed).  With two
+    # steps or more, the PAF between them is written beside the input, and removed
+    summary = cactus_call(parameters=['paf-unalign', paf_path] + opts + rehome_opts, outfile=out_paf_path,
+                          returnStdErr=True, work_dir=work_dir, job_memory=job.memory)
     for line in (summary or '').split('\n'):
         if line.strip():
             RealtimeLogger.info(line.rstrip())
     return job.fileStore.writeGlobalFile(out_paf_path)
 
-def filter_paf_unalign_sized(job, paf_id, opts):
+def filter_paf_unalign_sized(job, paf_id, opts, rehome_inputs=None, rehome_cores=1):
     """ filter_paf_unalign, sized off the PAF it is given: whoever schedules it holds a promise.
     It holds the PAF, the PAF between its two steps and its filtered copy on disk, and in memory about
-    50 bytes a line plus the one-to-one step's record table, which came to 0.4 of the PAF's size """
-    return job.addChildJobFn(filter_paf_unalign, paf_id, opts,
-                             disk=max(4 * paf_id.size, 2**31), memory=cactus_clamp_memory(max(paf_id.size, 2**32)),
-                             walltime=cactus_walltime(60 + PAF_UNALIGN_SECS_PER_GB * paf_id.size / 1e9,
-                                                      io_bytes=4 * paf_id.size)).rv()
+    50 bytes a line plus the one-to-one step's record table, which came to 0.4 of the PAF's size.
+    With rehome_inputs, it also holds the graph and every genome's FASTA on disk, and runs minimap2 on
+    rehome_cores threads.  On the chr1 of a 464-haplotype human run (a 2.7 GB PAF, a 0.8 GB gzipped graph and
+    28 GB of gzipped FASTA), the rehome step took 3 to 5 minutes and 4.9 GB of memory on 8 threads """
+    rehome_bytes = 0
+    if rehome_inputs:
+        gfa_id, seq_id_map = rehome_inputs
+        rehome_bytes = gfa_id.size + sum(fa_id.size for fa_id in seq_id_map.values() if fa_id)
+    return job.addChildJobFn(filter_paf_unalign, paf_id, opts, rehome_inputs,
+                             cores=rehome_cores if rehome_inputs else 1,
+                             disk=max(4 * paf_id.size + rehome_bytes, 2**31),
+                             memory=cactus_clamp_memory(max(paf_id.size, 2**34 if rehome_inputs else 2**32)),
+                             walltime=cactus_walltime((PAF_UNALIGN_REHOME_SECS if rehome_inputs else 60) +
+                                                      PAF_UNALIGN_SECS_PER_GB * paf_id.size / 1e9,
+                                                      io_bytes=4 * paf_id.size + rehome_bytes)).rv()
 
 # the columns gaffilter -x writes to its --junctions log, one row per junction between two pieces
 # placed apart on the reference (a jump, an inversion or a cross-chromosome join)
@@ -1621,6 +1670,7 @@ def apply_mgsplit_filter_overrides(config_node):
     # where its contigs go is the question this pass is asking)
     graphmap_node.attrib["PAFOneToOneFilter"] = "0"
     graphmap_node.attrib["PAFDivergentStretchFilter"] = "0"
+    graphmap_node.attrib["PAFDivergentStretchRehome"] = "0"
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
