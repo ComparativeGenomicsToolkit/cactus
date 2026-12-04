@@ -39,7 +39,7 @@ from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
     gaf_from_pansn, gaf_to_pansn, pansn_to_event_map, split_gaf_file_by_event, trim_unstable_gaf,
     gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides,
-    one_to_one_filter_options,
+    one_to_one_filter_options, divergent_stretch_filter_options, paf_unalign_options,
     add_genome_to_seqfile)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
@@ -421,26 +421,56 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         self.assertEqual(self.commands(root)[1:], (None, None))
 
     def test_one_to_one_filter(self):
+        # (the divergent step, also on by default, is off here: test_divergent_stretch_filter has the two together)
         # off at 0, and for a config from before the attribute existed
-        root = self.config(PAFOneToOneFilter='0')
-        self.assertIsNone(one_to_one_filter_options(root, 'S288C'))
+        root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='0')
+        self.assertIsNone(one_to_one_filter_options(root))
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
         del root.find('graphmap').attrib['PAFOneToOneFilter']
-        self.assertIsNone(one_to_one_filter_options(root, 'S288C'))
-        # on by default: the margin, the graph's nodes as the only targets that take part, the reference left alone
-        root = self.config()
-        self.assertEqual(one_to_one_filter_options(root, 'S288C'),
-                         ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
-        self.assertEqual(one_to_one_filter_options(root), ['--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
-        root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -q 5')
-        self.assertEqual(one_to_one_filter_options(root, 'S288C', 'mg'),
-                         ['--margin', '0.02', '--target-prefix', 'id=mg|', '--ref', 'S288C', '--pad', '10000', '-q', '5'])
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+        # on by default: the step and its margin, the graph's nodes as the only targets that take part, the reference left alone
+        root = self.config(PAFDivergentStretchFilter='0')
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        self.assertEqual(paf_unalign_options(root), ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
+        root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -a 2000',
+                           PAFDivergentStretchFilter='0')
+        self.assertEqual(paf_unalign_options(root, 'S288C', 'mg'),
+                         ['--one-to-one', '--margin', '0.02', '--pad', '10000', '-a', '2000', '--target-prefix', 'id=mg|', '--ref', 'S288C'])
         for value in ('-0.01', 'x', ''):
             with self.assertRaises(RuntimeError):
-                one_to_one_filter_options(self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin=value))
+                paf_unalign_options(self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin=value))
         # mgSplit's reference-only pass turns it off with the other mapping filters
         root = self.config(PAFOneToOneFilter='1')
         apply_mgsplit_filter_overrides(root)
-        self.assertIsNone(one_to_one_filter_options(root, 'S288C'))
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+
+    def test_divergent_stretch_filter(self):
+        # on by default, with the one-to-one filter: one paf-unalign run of both steps
+        root = self.config()
+        self.assertEqual(divergent_stretch_filter_options(root), ['--divergent', '--min-rate', '0.03', '--max-distance', '100000'])
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--one-to-one', '--margin', '0.005', '--divergent', '--min-rate', '0.03', '--max-distance', '100000',
+                          '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        # off at 0, and for a config from before the attribute existed
+        self.assertIsNone(divergent_stretch_filter_options(self.config(PAFDivergentStretchFilter='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchFilter']
+        self.assertIsNone(divergent_stretch_filter_options(root))
+        # on its own
+        root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='1', PAFDivergentStretchFilterMinRate='0.05',
+                           PAFDivergentStretchFilterMaxDistance='10000', PAFDivergentStretchFilterOptions='--min-bins 4 -k 100')
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--divergent', '--min-rate', '0.05', '--max-distance', '10000', '--min-bins', '4', '-k', '100',
+                          '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        for attrib, values in (('PAFDivergentStretchFilterMinRate', ('-0.01', '1.5', 'x', '')),
+                               ('PAFDivergentStretchFilterMaxDistance', ('-1', '1.5', 'x', ''))):
+            for value in values:
+                with self.assertRaises(RuntimeError):
+                    paf_unalign_options(self.config(PAFDivergentStretchFilter='1', **{attrib: value}))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config(PAFDivergentStretchFilter='1')
+        apply_mgsplit_filter_overrides(root)
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
 
     def test_exact_options(self):
         root = self.config(GAFOverlapFilterExactRatio='2', GAFOverlapFilterExactGuard='1', GAFOverlapFilterExactGap='21000',
