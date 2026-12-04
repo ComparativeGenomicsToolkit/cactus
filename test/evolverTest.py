@@ -2218,13 +2218,12 @@ class TestCase(unittest.TestCase):
 
         # paf-unalign ran, once, on the merged PAF, with both of its steps: each logs what it read and what it cut
         with open(self._yeast_log_path()) as log_file:
-            log_lines = [line for line in log_file if ' lines in ' in line]
+            log_lines = log_file.readlines()
         for step in ('one-to-one', 'divergent'):
-            summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line]
+            summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line and ' lines in ' in line]
             self.assertEqual(len(summaries), 1, 'expected one paf-unalign {} summary in the cactus-graphmap log'.format(step))
         # and the rehome step, after them in the same run, says how many stretches it was given and what it re-homed
-        with open(self._yeast_log_path()) as log_file:
-            rehome_lines = [line for line in log_file if '[paf-unalign rehome]: ' in line]
+        rehome_lines = [line for line in log_lines if '[paf-unalign rehome]: ' in line]
         for what in (' stretches cut on ', 're-homed '):
             self.assertEqual(len([line for line in rehome_lines if what in line]), 1,
                              'expected one paf-unalign rehome "{}" line in the cactus-graphmap log'.format(what.strip()))
