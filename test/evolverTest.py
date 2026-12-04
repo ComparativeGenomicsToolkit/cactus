@@ -2803,7 +2803,7 @@ class TestCase(unittest.TestCase):
                               [os.path.join(join_path, 'chrom-alignments', c + '.raw.vg') for c in chroms] +
                               ['--outDir', out_path, '--outName', 'yeast', '--reference'] + references +
                               ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path, '--configFile', config_path,
-                               '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
+                               '--centrolignMaxGroup', '0', '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
                                '--maxCores', '4', '--indexCores', '4'])
         self.assertTrue(os.path.isfile(os.path.join(out_path, 'yeast.full.gbz')))
 

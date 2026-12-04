@@ -507,6 +507,7 @@ Things to know:
 
 * The realigned haplotypes, other than the reference, are in the full graph only: clipping removes them from the clip and filter graphs.
 * With `--pgrealign` too, pgrealign runs first and leaves the `--centrolign` intervals to centrolign.
+* `--centrolignMaxGroup N` sets the most haplotypes of an array that are aligned together, in one centrolign job (default 64; 0 for no limit). Haplotypes in different groups are not aligned to each other, so larger groups align more of the array, but a job's time and memory grow with its group.
 * `<outName>.stats/` gets a `centrolign-stats.tsv`, with one row per chromosome, and a `centrolign.<chrom>.tar.gz` of each chromosome's reports.
 * Its parameters are the `centrolign` attributes of `<graphmap_join>` in the [config](../src/cactus/cactus_progressive_config.xml), which describes each.
 * It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options.

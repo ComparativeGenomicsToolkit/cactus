@@ -676,7 +676,7 @@
 	<!-- centrolignExtractOptions: options to pgrealign extract, which collects the haplotypes of each array of the centrolign option -->
 	<!-- centrolignTrimMargin: bp kept on either side of each haplotype's copy of an array, which is what the centrolign option aligns.  A negative value aligns each haplotype's whole sequence between the array's anchors -->
 	<!-- centrolignGroupSimilarity: the centrolign option aligns an array's haplotypes in groups, clustered by the share of rare 31-mers they have in common: two clusters that share less than this are not merged -->
-	<!-- centrolignMaxGroup: the most haplotypes in a group, which is one centrolign job.  0 for no limit -->
+	<!-- centrolignMaxGroup: the most haplotypes in a group, which is one centrolign job.  0 for no limit.  The centrolignMaxGroup command line option overrides it -->
 	<!-- centrolignMaxGroupBp: the most bases of haplotype sequence in a group.  0 for no limit -->
 	<!-- centrolignOptions: extra options to centrolign -->
 	<!-- centrolignVerify: check that every path of a graph the centrolign option realigned spells what it did before, failing the job if not -->

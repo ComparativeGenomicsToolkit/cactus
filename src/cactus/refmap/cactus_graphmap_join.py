@@ -185,13 +185,19 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # those groups, a third to a half of what the fork-built binary did there, and at 0.6-1.0 GiB per
 # allele on most of chr21's groups of 100 kb alleles.  one monomeric array's groups of 36, 46 and 64
 # peaked at 1.7, 1.3 and 1.8 GiB per allele though, and at 1.5 the first ran out of memory after 39
-# minutes and the last after 6 hours, so it is 2 GiB.  at 32 threads the jobs
+# minutes and the last after 6 hours, so it was 2 GiB.  with 57d4e69, the per-allele rate stays with the
+# array whatever the size of the group (centrolignMaxGroup): chr17's HSat3 array (alleles of about 400 kb)
+# peaked at 1.3-2.0 GiB per allele in groups of 54-60 (111.8 GiB of the 112 asked for a group of 56) and
+# at 1.9 in one group of all 462 (871 GiB), where chr19's and chr21's arrays took 0.1-0.7 in groups of
+# 24-468.  so it is 2.5 GiB, a quarter over chr17's highest, which asks 4-20 times what chr19's and
+# chr21's large groups used.  a group asking for more than --maxMemory gets --maxMemory, with a warning,
+# as it may run out of memory hours in.  at 32 threads the jobs
 # kept only 2-5 cores busy on average (4-8 at 48-64 alleles), so they ask for at most
 # CENTROLIGN_MAX_CORES of --indexCores
 CENTROLIGN_BYTES_PER_BP = 800
 CENTROLIGN_BYTES_PER_BP_PER_ALLELE = 6
 CENTROLIGN_CALIBRATE_BYTES_PER_BP = 2500
-CENTROLIGN_MEMORY_PER_ALLELE = 2 * 2**30
+CENTROLIGN_MEMORY_PER_ALLELE = int(2.5 * 2**30)
 CENTROLIGN_MIN_MEMORY = 16 * 2**30
 CENTROLIGN_MAX_CORES = 16
 CENTROLIGN_SECS_PER_ALLELE = 400
@@ -558,6 +564,10 @@ def graphmap_join_options(parser):
                         "reference's active arrays, on the first --reference's contigs (named as the contig "
                         "field of its path names, such as chr1). With --pgrealign too, pgrealign leaves "
                         "these intervals to centrolign. Per-chromosome reports go in <outDir>/<outName>.stats/")
+    parser.add_argument("--centrolignMaxGroup", type=int, default=None,
+                        help="[EXPERIMENTAL] The most haplotypes of an array that --centrolign aligns together, in "
+                        "one job: larger groups align more haplotypes to each other but need more time and memory. "
+                        "0 for no limit [default from config: centrolignMaxGroup in <graphmap_join>, 64]")
 
 def graphmap_join_defaults(options):
     """ fill in the graphmap-join option defaults for tools (ie cactus-panpatch) that run the join
@@ -578,6 +588,8 @@ def graphmap_join_config_overrides(options, config_node):
         findRequiredNode(config_node, "graphmap_join").attrib["clipFlank"] = str(options.clipFlank)
     if getattr(options, 'delEdgeFilter', None) is not None:
         findRequiredNode(config_node, "graphmap_join").attrib["delEdgeFilter"] = str(options.delEdgeFilter)
+    if getattr(options, 'centrolignMaxGroup', None) is not None:
+        findRequiredNode(config_node, "graphmap_join").attrib["centrolignMaxGroup"] = str(options.centrolignMaxGroup)
     if getattr(options, 'hdf5Codec', None):
         findRequiredNode(config_node, "hal").attrib["hdf5Codec"] = options.hdf5Codec
 
@@ -908,6 +920,9 @@ def graphmap_join_validate_options(options):
         if not os.path.isfile(centrolign_targets):
             raise RuntimeError('--centrolign targets file {} not found'.format(centrolign_targets))
         options.centrolign = os.path.abspath(centrolign_targets)
+
+    if getattr(options, 'centrolignMaxGroup', None) is not None and options.centrolignMaxGroup < 0:
+        raise RuntimeError('--centrolignMaxGroup must be at least 0, got {}'.format(options.centrolignMaxGroup))
 
     # validate --vcfL
     if options.vcfL is not None:
@@ -2769,11 +2784,16 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
             memory = max(CENTROLIGN_MIN_MEMORY, calibrate_bp * CENTROLIGN_CALIBRATE_BYTES_PER_BP,
                          allele_bp * (CENTROLIGN_BYTES_PER_BP + CENTROLIGN_BYTES_PER_BP_PER_ALLELE * len(ids)),
                          len(ids) * CENTROLIGN_MEMORY_PER_ALLELE)
+            group_memory = cactus_clamp_memory(min(memory, max_mem))
+            if group_memory < memory:
+                RealtimeLogger.warning('centrolign {}: region {} group {} ({} alleles, {} bp) may need {:.1f} GiB, '
+                                       'but asks for at most {:.1f} GiB (--maxMemory or --indexMemory)'.format(
+                    chrom, pkg['id'], j, len(ids), allele_bp, memory / 2**30, group_memory / 2**30))
             group_job = region_root_job.addChildJobFn(
                 centrolign_region, config, job.fileStore.writeGlobalFile(package_path),
                 '{}.group{}'.format(pkg['id'], j), tree,
                 cores=cores, disk=max(2**30, allele_bp * 20),
-                memory=cactus_clamp_memory(min(memory, max_mem)),
+                memory=group_memory,
                 walltime=cactus_walltime(CENTROLIGN_SECS_PER_ALLELE * len(ids) +
                                          CENTROLIGN_SECS_PER_MB * allele_bp / 1e6))
             group_results.append(group_job.rv())
