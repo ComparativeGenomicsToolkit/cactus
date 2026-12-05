@@ -33,6 +33,7 @@ from cactus.shared.version import cactus_commit
 from cactus.preprocessor.fileMasking import get_mask_bed_from_fasta
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.refmap.cactus_graphmap import filter_paf, apply_mgsplit_filter_overrides
+from cactus.refmap.cactus_graphmap import filter_paf_end_pins, filter_paf_needs_sequences
 from cactus.refmap.cactus_graphmap import FILTER_PAF_SECS_PER_GB
 from cactus.refmap.cactus_minigraph import check_sample_names, minigraph_gfa_from_pansn, minigraph_gfa_to_pansn
 from cactus.refmap.cactus_minigraph import bgzip_gfa_rename
@@ -68,7 +69,11 @@ def main():
                         help="Use this when the input PAF was produced against a reference-only minigraph (cactus-pangenome --mgSplit / cactus-minigraph --refOnly): relaxes the block-length and overlap filters so palindromic mappings don't get axed before rgfa-split.")
 
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
-    
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="For input that was cut at shared anchors, to be aligned with cactus-align --pinEnds: the contigs "
+                        "with an end that is an exact copy of a reference contig end, which cactus-align pins to it, keep their "
+                        "mapping blocks under minGAFBlockLength (sets endPins in <graphmap> in config)")
+
     #Progressive Cactus Options
     parser.add_argument("--configFile", dest="configFile",
                         help="Specify cactus configuration file",
@@ -118,6 +123,8 @@ def cactus_graphmap_split(options):
 
         if options.collapse:
             findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
+        if getattr(options, 'pinEnds', False):
+            findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
 
         if options.mgSplit:
             apply_mgsplit_filter_overrides(config_node)
@@ -268,11 +275,18 @@ def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_
         paf_size *= 10
 
     # do some basic paf filtering
-    paf_filter_mem = max(paf_id.size * 10, 2**32)
-    paf_filter_job = root_job.addFollowOnJobFn(filter_paf, paf_id, config, reference=options.reference,
-                                               disk = paf_id.size * 10, memory=cactus_clamp_memory(paf_filter_mem),
-                                               walltime=cactus_walltime(60 + FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
-                                                                        io_bytes=2*paf_size))
+    if filter_paf_needs_sequences(config, options.reference):
+        # with end pins, the contigs that get one have a minimum block length of their own, and the filter reads
+        # the sanitized sequences to find them (as it does in cactus-align).  They are sanitized by now: by a child
+        # of the first root_job here, or by whoever passed sanitize=False
+        paf_filter_job = root_job.addFollowOnJobFn(filter_paf_end_pins, paf_id, paf_size, config, options.reference,
+                                                   seq_id_map, walltime=cactus_walltime())
+    else:
+        paf_filter_mem = max(paf_id.size * 10, 2**32)
+        paf_filter_job = root_job.addFollowOnJobFn(filter_paf, paf_id, config, reference=options.reference,
+                                                   disk = paf_id.size * 10, memory=cactus_clamp_memory(paf_filter_mem),
+                                                   walltime=cactus_walltime(60 + FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
+                                                                            io_bytes=2*paf_size))
     paf_id = paf_filter_job.rv()
     root_job = paf_filter_job
 
