@@ -14,11 +14,9 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 import timeit
-from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
-from importlib.metadata import PackageNotFoundError, version
-from configargparse import ArgParser
 from base64 import b64encode
 
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import cactus_cpu_count, cactus_walltime
 from toil.statsAndLogging import logger
 from toil.statsAndLogging import set_logging_from_options
@@ -392,20 +390,8 @@ def progressive_workflow(job, options, config_node, mc_tree, og_map, input_seq_i
 
     return hal_export_job.rv()
 
-def _make_argument_parser():
-    parser = ArgParser(formatter_class=ArgumentDefaultsHelpFormatter,
-                       conflict_handler="resolve")
-    Job.Runner.addToilOptions(parser)
-    try:
-        cactus_version = version("Cactus")
-    except PackageNotFoundError:
-        cactus_version = cactus_commit
-    parser.add_argument("--version", action="version", version=cactus_version)
-    return parser
-
-
 def main():
-    parser = _make_argument_parser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file")

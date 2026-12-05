@@ -18,6 +18,7 @@ from operator import itemgetter
 import gzip
 
 from cactus.progressive.seqFile import SeqFile
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
 from cactus.shared.common import cactusRootPath
@@ -47,7 +48,7 @@ from cactus.progressive.multiCactusTree import MultiCactusTree
 from sonLib.bioio import getTempDirectory, getTempFile
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file (or chromfile with --batch)")
