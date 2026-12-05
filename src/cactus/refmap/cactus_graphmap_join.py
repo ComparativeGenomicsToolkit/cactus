@@ -191,7 +191,7 @@ CENTROLIGN_REPLACE_MAX_CORES = 8
 # per allele asked 1.15 TiB.  the slope rests on one array of high r, and the cap per allele keeps an
 # array of r over 0.15 at the old rate: CHM13's copies of chr21's monomeric arrays have r 0.36-0.90.  a
 # group asking for more than --maxMemory gets --maxMemory, with a warning, as it may run out of memory
-# hours in.  cores: before 57d4e69, jobs of 32 threads kept 2-5 cores busy on average (4-8 at 48-64
+# hours in, which is fatal; the warning names the --centrolignMaxGroup whose groups would fit.  cores: before 57d4e69, jobs of 32 threads kept 2-5 cores busy on average (4-8 at 48-64
 # alleles).  with it, groups of 36 alleles and up kept 11-14 of 16 busy, and one group of 461-467 kept
 # 26-28 of 32: chr19:38.82's took 22,516 s at 32 threads against 46,404 at 16, for about the same
 # memory (47.0 and 46.6 GB).  so a group asks for --indexCores, but for no more cores than it has alleles
@@ -2926,9 +2926,14 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
                              calibrate_bp * CENTROLIGN_CALIBRATE_BYTES_PER_BP))
             group_memory = cactus_clamp_memory(min(memory, max_mem))
             if group_memory < memory:
+                # running out of memory is fatal, and only smaller groups avoid it: so the warning gives the
+                # most alleles that a group like this one could have and fit, by the same estimate
+                fits = min(len(ids) - 1, max(2, int((group_memory - CENTROLIGN_MIN_MEMORY) // per_allele)))
                 RealtimeLogger.warning('centrolign {}: region {} group {} ({} alleles, {} bp) may need {:.1f} GiB, '
-                                       'but asks for at most {:.1f} GiB (--maxMemory or --indexMemory)'.format(
-                    chrom, pkg['id'], j, len(ids), allele_bp, memory / 2**30, group_memory / 2**30))
+                                       'but asks for at most {:.1f} GiB (--maxMemory or --indexMemory).  If it '
+                                       'runs out of memory, rerun with --centrolignMaxGroup {} or less, so that '
+                                       'its groups fit'.format(chrom, pkg['id'], j, len(ids), allele_bp,
+                                                               memory / 2**30, group_memory / 2**30, fits))
             group_job = region_root_job.addChildJobFn(
                 centrolign_region, config, job.fileStore.writeGlobalFile(package_path),
                 '{}.group{}'.format(pkg['id'], j), tree,
