@@ -39,8 +39,8 @@ from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
     gaf_from_pansn, gaf_to_pansn, pansn_to_event_map, split_gaf_file_by_event, trim_unstable_gaf,
     gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides,
-    one_to_one_filter_options, divergent_stretch_filter_options, paf_unalign_options,
-    add_genome_to_seqfile)
+    one_to_one_filter_options, divergent_stretch_filter_options, divergent_stretch_rehome, paf_unalign_options,
+    add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
     prune_other_contigs_report, prune_own_contigs, scan_rgfa, gfa_ref_contig, PRUNE_MIN_MEMORY)
@@ -471,6 +471,72 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         root = self.config(PAFDivergentStretchFilter='1')
         apply_mgsplit_filter_overrides(root)
         self.assertIsNone(paf_unalign_options(root, 'S288C'))
+
+    def test_divergent_stretch_rehome(self):
+        # on by default, with the divergent step, whose command line it leaves alone (its own options are added by
+        # the job, which has the files)
+        root = self.config()
+        self.assertTrue(divergent_stretch_rehome(root))
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         paf_unalign_options(self.config(PAFDivergentStretchRehome='0'), 'S288C'))
+        # off at 0, and for a config from before the attribute existed
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchRehome']
+        self.assertFalse(divergent_stretch_rehome(root))
+        # and off without the divergent step
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='1', PAFDivergentStretchFilter='0')))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config()
+        apply_mgsplit_filter_overrides(root)
+        self.assertFalse(divergent_stretch_rehome(root))
+
+    def test_rehome_options_without_rehome(self):
+        # the rehome step's options, long, short, with a value attached or not, and none of the divergent step's
+        options = '--bin-rate 0.05 --rehome-min-gain 0.02 -G g.gfa --seqfile=s.txt -j4 --threads 2 -M mm2'
+        self.assertEqual(rehome_options_given(self.config(PAFDivergentStretchFilterOptions=options)),
+                         ['--rehome-min-gain', '-G', '--seqfile=s.txt', '-j4', '--threads', '-M'])
+        self.assertEqual(rehome_options_given(self.config(PAFDivergentStretchFilterOptions='--bin-rate 0.05 --divergent-bin 500')), [])
+        # with the rehome step off, they are refused before anything is mapped
+        with self.assertRaisesRegex(RuntimeError, r'options of the rehome step \(--rehome-min-gain\)'):
+            check_paf_unalign_tool(self.config(PAFDivergentStretchRehome='0',
+                                               PAFDivergentStretchFilterOptions='--rehome-min-gain 0.02'))
+        # without the divergent step, its options are not passed at all, so they do not matter
+        check_paf_unalign_tool(self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='0', PAFDivergentStretchRehome='0',
+                                           PAFDivergentStretchFilterOptions='--rehome-min-gain 0.02'))
+
+    def test_rehome_batches(self):
+        class FileID(str):
+            def __new__(cls, name, size):
+                file_id = str.__new__(cls, name)
+                file_id.size = size
+                return file_id
+        seq_id_map = {'c': FileID('c', 40), 'a': FileID('a', 30), 'b': FileID('b', 30), 'd': FileID('d', 150),
+                      'e': FileID('e', 10), 'ref': None}
+        # sorted by event, cut where the next genome would take a batch over the limit; a genome over it alone
+        self.assertEqual([sorted(batch) for batch in rehome_batches(seq_id_map, 100)], [['a', 'b', 'c'], ['d'], ['e']])
+        self.assertEqual(rehome_batches(seq_id_map, 100)[0]['a'].size, 30)
+        # all in one when they fit, as they do in any small run
+        self.assertEqual([sorted(batch) for batch in rehome_batches(seq_id_map, 260)], [['a', 'b', 'c', 'd', 'e']])
+        self.assertEqual(rehome_batches({'ref': None}, 100), [{}])
+
+    def test_split_paf_lines_by_event(self):
+        lines = ['id=b|c1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n', 'id=a|c1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n',
+                 'id=ref|chr1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n', 'c|c2\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n',
+                 'id=b|c2\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n', 'a\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n']
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        paf_path = os.path.join(temp_dir, 'in.paf')
+        with open(paf_path, 'w') as paf_file:
+            paf_file.write(''.join(lines))
+        out_paths = [os.path.join(temp_dir, 'out.{}.paf'.format(i)) for i in range(2)]
+        split_paf_lines_by_event(paf_path, out_paths, {b'a': 0, b'b': 1, b'c': 1})
+        outs = []
+        for out_path in out_paths:
+            with open(out_path) as out_file:
+                outs.append(out_file.read())
+        # by the query's genome, with or without id=, in their order; one of no batch's genome to the first
+        self.assertEqual(outs[0], lines[1] + lines[2] + lines[5])
+        self.assertEqual(outs[1], lines[0] + lines[3] + lines[4])
 
     def test_exact_options(self):
         root = self.config(GAFOverlapFilterExactRatio='2', GAFOverlapFilterExactGuard='1', GAFOverlapFilterExactGap='21000',
