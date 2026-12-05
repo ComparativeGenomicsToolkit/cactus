@@ -678,6 +678,18 @@
 	<!-- pgrealignRealignOptions: options to pgrealign realign (select, centre, max-excess, max-cells, max-work, min-share, scores).  Its limits are sizes of the alignment, never of the machine, so the realigned graph depends only on the input and the config: max-cells is the largest alignment run unbanded, and max-work bounds the cells of a region's alignments in all.  A region too big for them is left as it is.  realign's jobs and max-memory come from the cores and memory of its job, which asks for what realign's plan says it needs; a run that cannot have the memory of its largest region stops rather than realign less -->
 	<!-- pgrealignVerify: check that every path of each realigned graph spells what it did before (pgrealign verify), failing the job if not -->
 	<!-- pgrealignQC: measure each realigned region's alignment, and the graph's before it, against optimal pairwise alignments (pgrealign qc), into the archive of reports.  Off by default: it can take longer than the realignment -->
+	<!-- centrolignMinArray: the shortest array, in bp, that the centrolign option realigns when it is given no BED -->
+	<!-- centrolignArrayGap: stretches of an array at most this many bp apart are one array, when the centrolign option is given no BED -->
+	<!-- centrolignMinScore: given no BED, the centrolign option realigns the tandem arrays that the graph's haplotypes go around on sequence of their own: over an array's 10 kb windows, the share of the haplotypes spanning a window that go around it, each weighted by the share of its detour on nodes no other haplotype visits, must be at least this on average -->
+	<!-- centrolignMinSingleCopy: given no BED, an array is realigned only when at least this share of its 31-mers occur once in it, as copies with almost nothing to tell them apart are not ones centrolign can place -->
+	<!-- centrolignRegionsOptions: options to pgrealign regions, which anchors each array of the centrolign option on the reference -->
+	<!-- centrolignExtractOptions: options to pgrealign extract, which collects the haplotypes of each array of the centrolign option -->
+	<!-- centrolignTrimMargin: bp kept on either side of each haplotype's copy of an array, which is what the centrolign option aligns.  A negative value aligns each haplotype's whole sequence between the array's anchors -->
+	<!-- centrolignGroupSimilarity: the centrolign option aligns an array's haplotypes in groups, clustered by the share of rare 31-mers they have in common: two clusters that share less than this are not merged -->
+	<!-- centrolignMaxGroup: the most haplotypes in a group, which is one centrolign job.  0 for no limit.  The centrolignMaxGroup command line option overrides it -->
+	<!-- centrolignMaxGroupBp: the most bases of haplotype sequence in a group.  0 for no limit -->
+	<!-- centrolignOptions: extra options to centrolign -->
+	<!-- centrolignVerify: check that every path of a graph the centrolign option realigned spells what it did before, failing the job if not -->
 	<graphmap_join
 		 maxNodeLength="1024"
 		 gfaffix="1"
@@ -713,6 +725,18 @@
 		 pgrealignRealignOptions=""
 		 pgrealignVerify="1"
 		 pgrealignQC="0"
+		 centrolignMinArray="100000"
+		 centrolignArrayGap="20000"
+		 centrolignMinScore="0.25"
+		 centrolignMinSingleCopy="0.003"
+		 centrolignRegionsOptions="--max-span 10000000 --max-bypass 0.1"
+		 centrolignExtractOptions="--max-internal-bp 10000000 --allow-inversions --exit-edges --keep-fragments --trim-shared 0.5"
+		 centrolignTrimMargin="20000"
+		 centrolignGroupSimilarity="0.2"
+		 centrolignMaxGroup="64"
+		 centrolignMaxGroupBp="0"
+		 centrolignOptions=""
+		 centrolignVerify="1"
 		 />
 	<!-- hal2vg options -->
 	<!-- includeMinigraph: include minigraph node sequences as paths in output (note that cactus-graphmap-join will still remove them by default) -->

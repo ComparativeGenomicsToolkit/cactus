@@ -33,7 +33,7 @@ import json
 import tarfile
 
 from operator import itemgetter
-from collections import defaultdict
+from collections import defaultdict, Counter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
@@ -130,6 +130,78 @@ PGREALIGN_REPLACE_MAX_CORES = 2
 # and what pgrealign verify adds to clip_vg's 'full' phase, where it runs by default: vg stats, vg
 # paths -M and vg paths -F on each of two vgs, hashing every base of every path.  also a guess
 PGREALIGN_VERIFY_SECS_PER_GB = 300
+
+# centrolign_vg runs what pgrealign_vg does up to extract, then centrolign_groups, but none of the
+# alignment, which the centrolign_region jobs do, so it needs a fraction of pgrealign_vg's time and
+# memory.  on oct9's 464-haplotype chr12 (a 17.1 GB vg, 32 threads) its commands took 1667 s, 97 s/GB,
+# and peaked at 1.5x the vg's size, in vg snarls.  it reads the vg once and writes little else.  the
+# threads only speed up vg convert, vg snarls and pgrealign, so it asks for at most
+# CENTROLIGN_EXTRACT_MAX_CORES of --indexCores
+CENTROLIGN_EXTRACT_SECS_PER_GB = 300
+# centrolign_arrays loads the vg once, for vg paths -F, then runs pgrealign targets, which reads it once
+# more through vg convert -f and scans its walks in one thread.  on oct9's graphs (463 haplotypes) pgrealign
+# targets took 1.6 to 21 minutes a chromosome, 33 to 48 s per GB of vg (chrY 83), kept 1.1 of 4 cores
+# busy, and peaked at vg convert's memory, about 1.15x the vg's size (38.6 GB for chr1)
+CENTROLIGN_ARRAYS_SECS_PER_GB = 150
+CENTROLIGN_ARRAYS_CORES = 2
+CENTROLIGN_EXTRACT_MEMORY_PER_VG = 3
+CENTROLIGN_EXTRACT_MAX_CORES = 16
+# centrolign_replace runs vg convert -f and pgrealign replace, which streams the GFA but keeps a map of
+# every node's id.  on run4's 4-haplotype graphs (0.1-0.4 GB) it took 113-152 s/GB and 2.9-4.4x the
+# vg's size, mostly fixed costs at that size; vg convert -f alone took 20 s/GB and 1.2x the vg on oct9's
+# chr12.  it writes the realigned GFA, several times the vg's size.  only vg convert and pgrealign
+# replace use the threads, so it asks for at most CENTROLIGN_REPLACE_MAX_CORES of --indexCores
+CENTROLIGN_REPLACE_SECS_PER_GB = 300
+CENTROLIGN_REPLACE_MEMORY_PER_VG = 3
+CENTROLIGN_REPLACE_MAX_CORES = 8
+# centrolign_region: one centrolign run on a group of n alleles, B Mb in all, with upstream's main (in
+# the submodule since dbe8dc2) at 16 threads.  its time follows the number of alleles more than their
+# length: 146 groups of 2-64 alleles and 0.15-262 Mb, from oct9's chr3 and chr4 active arrays and
+# chr21's alpha-satellite arrays (alleles of 50 kb to 6 Mb), took 22 s to 8.6 h.  59-64 alleles took
+# 2.7-3 h whether they were 45 Mb or 158 in all, and 26-28 alleles of 2-2.5 Mb as long as 26-29 of
+# 21-128; 8.4n + 2.2n^2 + 10.6B s fits 136 of the groups, all but the largest of chr21's monomeric
+# arrays, to within 0.66-2.2 times.  those took longer for their size, 2.2-4.7 h for 36-64 alleles of
+# about 100 kb each and 8.6 h for one group of 64, and the same group took up to 1.9 times as long in
+# one join as in another (1.15 at the median).  the estimate was 20n + 6n^2 + 25B s, which was at least
+# the time of all but two of the groups' 251 runs (0.78 and 0.84 of those).  an earlier estimate of
+# 120 s + 25 s per Mb*sqrt(allele), fit to a fork's build on active arrays alone, gave those monomeric
+# groups 30-75 minutes, and none of the eight finished in twice that.  the quadratic term was fit to
+# groups of at most 64, and larger groups do not follow it: with 57d4e69, seven groups of 69-462 alleles
+# took 35-126 s per allele at 16 threads, 12.9 h for 462 alleles of 94 Mb where it asked for 15 days.  so
+# the estimate is now 400n + 25B s, which is at least the time of every one of that build's 95 timed
+# groups (2-467 alleles) and of all but one of the 683 timed before it (the monomeric group of 64 above)
+# memory: centrolign starts by aligning each allele to itself to calibrate its scoring, as many
+# at once as it has threads.  before 57d4e69, groups of 8-14 alleles, all calibrating at once, ran out
+# of memory there at 840-880 bytes per bp of the group, and peaked at up to 2060 (chr14).  with 57d4e69,
+# the 226 groups of up to 16 alleles, each calibrating all of its alleles at once at 16 threads, peaked
+# at no more than 16 GiB plus 230 bytes per bp of the group, and 790 bytes per bp all told (chr21, 9
+# alleles of 22.5 Mb), so the job gets CENTROLIGN_CALIBRATE_BYTES_PER_BP for each bp of its longest
+# alleles, one per thread.  past that, memory follows the number of alleles
+# more than their bp.  with the input trimmed to the array (centrolignTrimMargin), chr12-21's groups of
+# 20-62 peaked at 1.0-1.4 GiB per allele whatever their length, and one monomeric array's groups of 36-64
+# at 1.3-1.8 (upstream's main, before 57d4e69).  with 57d4e69 the rate per allele belongs to the array
+# whatever the size of the group (centrolignMaxGroup), and goes with the share of an allele's 31-mers
+# that occur at most twice in it, as centrolign_groups counts them (r, distinct ones per bp, over the
+# group): chr17's HSat3 array, r 0.13, peaked at 1.3-2.0 GiB per allele in groups of 54-60 and at 1.9
+# in one group of 462 (872 GiB), where chr19's and chr21's arrays, r 0.01-0.03, took 0.1-0.5 in groups
+# of 40-467 and up to 1.1 in smaller ones (bp per allele explains neither).  so a group gets 16 GiB, plus
+# for each allele 0.25 GiB and 15 GiB times r, at most CENTROLIGN_MEMORY_PER_ALLELE (2.5): over all 248
+# groups of that build (2-467 alleles) the peak was at most 0.92 of that and 0.22 at the median, and one
+# group of a chr19 locus asks 216-323 GiB for peaks of 45-140, where 800 + 6n bytes per bp and 2.5 GiB
+# per allele asked 1.15 TiB.  the slope rests on one array of high r, and the cap per allele keeps an
+# array of r over 0.15 at the old rate: CHM13's copies of chr21's monomeric arrays have r 0.36-0.90.  a
+# group asking for more than --maxMemory gets --maxMemory, with a warning, as it may run out of memory
+# hours in, which is fatal; the warning names the --centrolignMaxGroup whose groups would fit.  cores: before 57d4e69, jobs of 32 threads kept 2-5 cores busy on average (4-8 at 48-64
+# alleles).  with it, groups of 36 alleles and up kept 11-14 of 16 busy, and one group of 461-467 kept
+# 26-28 of 32: chr19:38.82's took 22,516 s at 32 threads against 46,404 at 16, for about the same
+# memory (47.0 and 46.6 GB).  so a group asks for --indexCores, but for no more cores than it has alleles
+CENTROLIGN_CALIBRATE_BYTES_PER_BP = 1000
+CENTROLIGN_MEMORY_PER_ALLELE = int(2.5 * 2**30)
+CENTROLIGN_MEMORY_PER_ALLELE_BASE = 2**28
+CENTROLIGN_MEMORY_PER_RARE_PER_BP = 15 * 2**30
+CENTROLIGN_MIN_MEMORY = 16 * 2**30
+CENTROLIGN_SECS_PER_ALLELE = 400
+CENTROLIGN_SECS_PER_MB = 25
 
 # vg_to_og: vg convert -f | grep, then odgi build.  n=75, 307-310 s/GB at p50, 357-370 at the max
 VG_TO_OG_SECS_PER_GB = 400
@@ -485,6 +557,18 @@ def graphmap_join_options(parser):
                         "normalized. TARGETS, if given, is a BED of the intervals to realign instead, "
                         "on the first --reference's contigs (named as the contig field of its path "
                         "names, such as chr1). Per-chromosome reports go in <outDir>/<outName>.stats/")
+    parser.add_argument("--centrolign", nargs='?', const=True, default=None, metavar='TARGETS',
+                        help="[EXPERIMENTAL] Realign the tandem arrays of each chromosome that its graph leaves "
+                        "unaligned, such as the active alpha-satellite arrays of centromeres, with centrolign "
+                        "(https://github.com/jeizenga/centrolign) before the full graph is normalized. "
+                        "TARGETS, if given, is a BED of the intervals to realign instead, such as the "
+                        "reference's active arrays, on the first --reference's contigs (named as the contig "
+                        "field of its path names, such as chr1). With --pgrealign too, pgrealign leaves "
+                        "these intervals to centrolign. Per-chromosome reports go in <outDir>/<outName>.stats/")
+    parser.add_argument("--centrolignMaxGroup", type=int, default=None,
+                        help="[EXPERIMENTAL] The most haplotypes of an array that --centrolign aligns together, in "
+                        "one job: larger groups align more haplotypes to each other but need more time and memory. "
+                        "0 for no limit [default from config: centrolignMaxGroup in <graphmap_join>, 64]")
 
 def graphmap_join_defaults(options):
     """ fill in the graphmap-join option defaults for tools (ie cactus-panpatch) that run the join
@@ -505,6 +589,8 @@ def graphmap_join_config_overrides(options, config_node):
         findRequiredNode(config_node, "graphmap_join").attrib["clipFlank"] = str(options.clipFlank)
     if getattr(options, 'delEdgeFilter', None) is not None:
         findRequiredNode(config_node, "graphmap_join").attrib["delEdgeFilter"] = str(options.delEdgeFilter)
+    if getattr(options, 'centrolignMaxGroup', None) is not None:
+        findRequiredNode(config_node, "graphmap_join").attrib["centrolignMaxGroup"] = str(options.centrolignMaxGroup)
     if getattr(options, 'hdf5Codec', None):
         findRequiredNode(config_node, "hal").attrib["hdf5Codec"] = options.hdf5Codec
 
@@ -579,9 +665,10 @@ def graphmap_join_validate_options(options):
         # Disallow options that don't apply in bypass mode
         if getattr(options, 'collapse', False):
             raise RuntimeError('--collapse cannot be used with bypass options (--vgFull/--vgClip/--vgFilter)')
-        if getattr(options, 'pgrealign', None):
-            raise RuntimeError('--pgrealign cannot be used with bypass options: it realigns the graphs '
-                               'before the full phase, which bypass mode skips')
+        for realign_option in ('pgrealign', 'centrolign'):
+            if getattr(options, realign_option, None):
+                raise RuntimeError('--{} cannot be used with bypass options: it realigns the graphs '
+                                   'before the full phase, which bypass mode skips'.format(realign_option))
         if getattr(options, 'delEdgeFilter', None):
             raise RuntimeError('--delEdgeFilter cannot be used with bypass options')
     else:
@@ -829,6 +916,14 @@ def graphmap_join_validate_options(options):
         if not os.path.isfile(pgrealign_targets):
             raise RuntimeError('--pgrealign targets file {} not found'.format(pgrealign_targets))
         options.pgrealign = os.path.abspath(pgrealign_targets)
+    centrolign_targets = getattr(options, 'centrolign', None)
+    if isinstance(centrolign_targets, str) and '://' not in centrolign_targets:
+        if not os.path.isfile(centrolign_targets):
+            raise RuntimeError('--centrolign targets file {} not found'.format(centrolign_targets))
+        options.centrolign = os.path.abspath(centrolign_targets)
+
+    if getattr(options, 'centrolignMaxGroup', None) is not None and options.centrolignMaxGroup < 0:
+        raise RuntimeError('--centrolignMaxGroup must be at least 0, got {}'.format(options.centrolignMaxGroup))
 
     # validate --vcfL
     if options.vcfL is not None:
@@ -1045,35 +1140,84 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         pgrealign_targets_id = None
         if isinstance(options.pgrealign, str):
             pgrealign_targets_id = job.fileStore.importFile(makeURL(options.pgrealign))
+        # and the --centrolign targets, likewise (otherwise a centrolign_arrays job finds each chromosome's)
+        centrolign_targets_id = None
+        if isinstance(options.centrolign, str):
+            centrolign_targets_id = job.fileStore.importFile(makeURL(options.centrolign))
 
         # run the "full" phase to do pre-clipping stuff
         full_vg_ids = []
-        pgrealign_stats = []
+        realign_stats = []
         assert len(options.vg) == len(vg_ids)
-        # with --pgrealign, the full phase also checks the realigned graph's paths (see pgrealign_verify)
+        # with --pgrealign or --centrolign, the full phase also checks the realigned graph's paths, unless
+        # the config's pgrealignVerify or centrolignVerify turns it off (see pgrealign_verify).  with both,
+        # the one check is of the graph that both realigned, so it runs unless both turn it off
+        realign_options = [o for o in ('--pgrealign', '--centrolign') if getattr(options, o[2:])]
+        verify_option = None
         full_secs_per_gb = CLIP_VG_SECS_PER_GB['full']
-        if options.pgrealign and getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"),
-                                                   "pgrealignVerify", typeFn=bool, default=True):
+        if any(getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), o[2:] + "Verify",
+                                 typeFn=bool, default=True) for o in realign_options):
+            verify_option = ' and '.join(realign_options)
             full_secs_per_gb += PGREALIGN_VERIFY_SECS_PER_GB
-        # the most memory a pgrealign_realign job may ask for
+        # the most memory a pgrealign_realign job may ask for, and the largest a centrolign_region job
+        # may have
         pgrealign_max_mem = cactus_clamp_memory(max_mem)
         for vg_path, vg_id in zip(options.vg, vg_ids):
             full_resources = dict(disk=vg_id.size * 20, memory=max(2**31, min(vg_id.size * 20, max_mem)),
                                   walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
-            if options.pgrealign:
-                # pgrealign runs on the graph cactus-align wrote and hands the full phase the realigned
-                # graph as the GFA its gfaffix step would otherwise make from the vg.  pgrealign_vg is
-                # the first of its jobs, and starts the others (pgrealign_realign, pgrealign_replace)
-                pgrealign_job = root_job.addChildJobFn(
-                    pgrealign_vg, options, config, vg_path, vg_id, pgrealign_targets_id, pgrealign_max_mem,
-                    cores=min(options.indexCores, PGREALIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
-                    memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_EXTRACT_MEMORY_PER_VG),
-                                                   max_mem)),
-                    walltime=scaled_walltime(PGREALIGN_EXTRACT_SECS_PER_GB, vg_id.size, io_multiple=6))
-                full_job = pgrealign_job.addFollowOnJobFn(clip_vg, options, config, vg_path, vg_id, 'full',
-                                                          gfa_id=pgrealign_job.rv(0),
-                                                          gfa_realigned=pgrealign_job.rv(2), **full_resources)
-                pgrealign_stats.append(pgrealign_job.rv(1))
+            if realign_options:
+                # pgrealign_vg or centrolign_vg runs on the graph cactus-align wrote and hands the full phase
+                # the realigned graph as the GFA its gfaffix step would otherwise make from the vg.  pgrealign_vg
+                # is the first of pgrealign's jobs, and starts the others (pgrealign_realign, pgrealign_replace).
+                # with both, pgrealign_vg runs first, leaving the --centrolign intervals alone, and centrolign_vg
+                # runs on the GFA it made: what pgrealign realigned around an array stays on its nodes
+                # when centrolign_vg cuts each haplotype down to its copy of the array.  each job follows
+                # the one before it
+                realign_job = None
+                chrom_targets_id = centrolign_targets_id
+                if options.centrolign and not centrolign_targets_id:
+                    # --centrolign with no targets: this chromosome's arrays, found from its graph and reference
+                    realign_job = root_job.addChildJobFn(
+                        centrolign_arrays, options, config, vg_path, vg_id, cores=CENTROLIGN_ARRAYS_CORES,
+                        disk=vg_id.size * 3,
+                        memory=cactus_clamp_memory(min(max(2**33, vg_id.size * CENTROLIGN_EXTRACT_MEMORY_PER_VG),
+                                                       max_mem)),
+                        walltime=scaled_walltime(CENTROLIGN_ARRAYS_SECS_PER_GB, vg_id.size))
+                    chrom_targets_id = realign_job.rv()
+                if options.pgrealign:
+                    pgrealign_args = [pgrealign_vg, options, config, vg_path, vg_id, pgrealign_targets_id,
+                                      pgrealign_max_mem]
+                    pgrealign_resources = dict(
+                        exclude_id=chrom_targets_id,
+                        cores=min(options.indexCores, PGREALIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
+                        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_EXTRACT_MEMORY_PER_VG),
+                                                       max_mem)),
+                        walltime=scaled_walltime(PGREALIGN_EXTRACT_SECS_PER_GB, vg_id.size, io_multiple=6))
+                    realign_job = realign_job.addFollowOnJobFn(*pgrealign_args, **pgrealign_resources) \
+                        if realign_job else root_job.addChildJobFn(*pgrealign_args, **pgrealign_resources)
+                    realign_stats.append(realign_job.rv(1))
+                if options.centrolign:
+                    centrolign_resources = dict(
+                        cores=min(options.indexCores, CENTROLIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
+                        memory=cactus_clamp_memory(min(max(2**33, vg_id.size * CENTROLIGN_EXTRACT_MEMORY_PER_VG),
+                                                       max_mem)),
+                        walltime=scaled_walltime(CENTROLIGN_EXTRACT_SECS_PER_GB, vg_id.size))
+                    if options.pgrealign:
+                        realign_job = realign_job.addFollowOnJobFn(
+                            centrolign_vg, options, config, vg_path, vg_id, chrom_targets_id, pgrealign_max_mem,
+                            gfa_id=realign_job.rv(0), gfa_realigned=realign_job.rv(2), **centrolign_resources)
+                    elif realign_job:
+                        realign_job = realign_job.addFollowOnJobFn(
+                            centrolign_vg, options, config, vg_path, vg_id, chrom_targets_id, pgrealign_max_mem,
+                            **centrolign_resources)
+                    else:
+                        realign_job = root_job.addChildJobFn(
+                            centrolign_vg, options, config, vg_path, vg_id, chrom_targets_id, pgrealign_max_mem,
+                            **centrolign_resources)
+                    realign_stats.append(realign_job.rv(1))
+                full_job = realign_job.addFollowOnJobFn(clip_vg, options, config, vg_path, vg_id, 'full',
+                                                        gfa_id=realign_job.rv(0), gfa_realigned=realign_job.rv(2),
+                                                        gfa_verify=verify_option, **full_resources)
             else:
                 full_job = Job.wrapJobFn(clip_vg, options, config, vg_path, vg_id, 'full', **full_resources)
                 root_job.addChild(full_job)
@@ -1134,12 +1278,13 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                                                                      input_vg_id.size, io_multiple=3))
                     og_chrom_ids['clip']['og'].append(clip_og_job.rv())
 
-            # join the stats (pgrealign's are gathered with them, as they go in the same directory)
-            clipped_stats = clip_root_job.addFollowOnJobFn(cat_stats, clip_vg_stats + pgrealign_stats,
+            # join the stats (pgrealign's or centrolign's are gathered with them, as they go in the same
+            # directory)
+            clipped_stats = clip_root_job.addFollowOnJobFn(cat_stats, clip_vg_stats + realign_stats,
                                                            walltime=cactus_walltime(CAT_STATS_SECS)).rv()
             prev_job = clip_root_job
-        elif pgrealign_stats:
-            clipped_stats = join_job.addFollowOnJobFn(cat_stats, pgrealign_stats,
+        elif realign_stats:
+            clipped_stats = join_job.addFollowOnJobFn(cat_stats, realign_stats,
                                                       walltime=cactus_walltime(CAT_STATS_SECS)).rv()
 
         # run the "filter" phase to do the vg clip clipping
@@ -1615,9 +1760,11 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
     return (output_full_vg_ids, clip_vg_ids, clipped_stats, filter_vg_ids, out_dicts, og_chrom_ids,
             exclusion_ids, full_vg_empty)
 
-def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False):
-    """ run clip-vg.  in the full phase, gfa_id is the graph --pgrealign made of vg_id by realigning
-    it (gfa_realigned), which is used in its place; it is None for a graph that pgrealign left as it is
+def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False, gfa_verify=None):
+    """ run clip-vg.  in the full phase, gfa_id is the graph --pgrealign or --centrolign made of vg_id,
+    which is used in its place (None for a graph that was left as it is), gfa_realigned says whether
+    it was changed, and gfa_verify names the option that made it (--pgrealign or --centrolign) when its
+    paths are to be checked (pgrealign_verify)
     """
     assert phase in ['full', 'clip']
     
@@ -1644,8 +1791,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
 
-    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_replace, is the graph realigned
-    # and already in GFA, which takes the place of the vg here whether or not gfaffix runs
+    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_replace or centrolign_replace, is
+    # the graph realigned and already in GFA, which takes the place of the vg here whether or not gfaffix runs
     do_gfaffix = phase == 'full' and getOptionalAttrib(join_xml_node, "gfaffix", typeFn=bool, default=True)
     assert not gfa_id or phase == 'full'
     if do_gfaffix or gfa_id:
@@ -1668,8 +1815,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         # GFAFfix doesn't unchop, so we do that in vg after
         conv_cmd.append(['vg', 'mod', '-u', '-'])
         cactus_call(parameters=conv_cmd, outfile=normalized_path)
-        if gfa_realigned and getOptionalAttrib(join_xml_node, 'pgrealignVerify', typeFn=bool, default=True):
-            pgrealign_verify(job, vg_path, normalized_path)
+        if gfa_realigned and gfa_verify:
+            pgrealign_verify(job, vg_path, normalized_path, gfa_verify)
         vg_path = normalized_path
 
     # run clip-vg no matter what, but we don't actually remove anything in full
@@ -1869,11 +2016,12 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         out_stats = None
     return job.fileStore.writeGlobalFile(clipped_path), out_stats
 
-def pgrealign_verify(job, before_path, after_path):
-    """ check that every path of after_path, the vg clip_vg made from the GFA pgrealign_replace wrote
-    (then gfaffixed), spells what it did in before_path, the vg that cactus-align wrote, and has the
-    same name and metadata, failing the job if not.  Checking the two vgs, rather than the GFAs that
-    pgrealign read and wrote, spares vg parsing GFA, and covers gfaffix and the conversion too """
+def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
+    """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_replace or
+    centrolign_replace (as option says) wrote, then gfaffixed, spells what it did in before_path, the vg
+    that cactus-align wrote, and has the same name and metadata, failing the job if not.  Checking the
+    two vgs, rather than the GFAs the realigning jobs read and wrote, spares vg parsing GFA, and covers
+    gfaffix and the conversion too """
     report_path = after_path + '.pgrealign-verify.json'
     try:
         cactus_call(parameters=['pgrealign', 'verify', '--before', before_path, '--after', after_path,
@@ -1884,9 +2032,9 @@ def pgrealign_verify(job, before_path, after_path):
             raise
         with open(report_path) as report_file:
             report = json.load(report_file)
-        raise RuntimeError('--pgrealign changed paths of {}: {} missing {}, {} extra {}, {} differing {}, '
+        raise RuntimeError('{} changed paths of {}: {} missing {}, {} extra {}, {} differing {}, '
                            'metadata identical: {}'.format(
-                               os.path.basename(before_path), report['paths_missing'],
+                               option, os.path.basename(before_path), report['paths_missing'],
                                report['paths_missing_names'], report['paths_extra'], report['paths_extra_names'],
                                report['paths_differ'], report['paths_differ_names'], report['metadata_identical']))
     with open(report_path) as report_file:
@@ -1927,10 +2075,225 @@ def pgrealign_realign_budget(memory, reserve):
     practice, not a guarantee """
     return max(0.0, memory - reserve) * 0.9 / 2**30
 
-def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None):
+def pgrealign_reference_contigs(job, vg_path, ref, label, fasta_path=None):
+    """ the contigs that the reference sample ref has as one whole path each in the graph vg_path,
+    which are those pgrealign can anchor targets on.  pgrealign names targets by contig alone: the last
+    field of <ref>#<haplotype>#<contig>.  a contig the reference has in pieces, or as a subrange, is
+    left out, with a warning naming label.  with fasta_path, the reference's sequence is written there
+    too (for pgrealign catalog), as one load of the graph does for both """
+    ref_paths = defaultdict(list)
+    if fasta_path is None:
+        for line in cactus_call(parameters=['vg', 'paths', '-M', '-S', ref, '-x', vg_path],
+                                check_output=True).split('\n'):
+            toks = line.split('\t')
+            if len(toks) >= 7 and not line.startswith('#'):
+                ref_paths[toks[4]].append(toks[6])
+    else:
+        cactus_call(parameters=[['vg', 'paths', '-F', '-S', ref, '-x', vg_path],
+                                ['sed', '-e', 's/^>[^#]*#[^#]*#/>/']], outfile=fasta_path)
+        with open(fasta_path) as ref_fa_file:
+            for line in ref_fa_file:
+                if line.startswith('>'):
+                    # vg spells a subrange in the name, as <contig>[<start>-<end>]
+                    name = line[1:].split()[0]
+                    ref_paths[name.split('[')[0]].append(name[name.find('['):] if '[' in name else 'NO_SUBRANGE')
+    contigs = sorted(c for c, subranges in ref_paths.items() if subranges == ['NO_SUBRANGE'])
+    if len(contigs) < len(ref_paths):
+        RealtimeLogger.warning('{}: leaving {} of {} as it is, as {} is not one whole path there'.format(
+            label, ', '.join(sorted(set(ref_paths) - set(contigs))), os.path.basename(vg_path), ref))
+    return contigs
+
+def read_target_bed(path):
+    """ the intervals of a BED of targets (gzipped if named .gz), in file order, as [(chrom, start, end,
+    id)], with the ids pgrealign gives them (its catalog.read_catalog): a line's name, when no other line
+    has it; otherwise <name>_<chrom>_<start>, or R_<chrom>_<start> for a line with no name, with _2, _3,
+    ... appended where that would repeat an id already given """
+    rows = []
+    with (gzip.open(path, 'rt') if path.endswith('.gz') else open(path)) as bed_file:
+        for line in bed_file:
+            if not line.strip() or line.startswith(('#', 'track', 'browser')):
+                continue
+            toks = line.rstrip('\r\n').split('\t')
+            name = toks[3] if len(toks) > 3 and toks[3] not in ('', '.') else None
+            rows.append((toks[0], int(toks[1]), int(toks[2]), name))
+    names = Counter(name for _, _, _, name in rows if name is not None)
+    given = set(name for name, count in names.items() if count == 1)
+    targets = []
+    for chrom, start, end, name in rows:
+        if name is not None and names[name] == 1:
+            targets.append((chrom, start, end, name))
+            continue
+        base = '{}_{}_{}'.format(name or 'R', chrom, start)
+        target_id, k = base, 1
+        while target_id in given:
+            k += 1
+            target_id = '{}_{}'.format(base, k)
+        given.add(target_id)
+        targets.append((chrom, start, end, target_id))
+    return targets
+
+def write_target_bed(targets, path):
+    """ write [(chrom, start, end, id)] to the BED path, in order, each line named by its id """
+    with open(path, 'w') as bed_file:
+        for chrom, start, end, target_id in targets:
+            bed_file.write('{}\t{}\t{}\t{}\n'.format(chrom, start, end, target_id))
+
+def read_region_rows(path):
+    """ the rows of a pgrealign regions.tsv(.gz), as {column: value} """
+    with (gzip.open(path, 'rt') if path.endswith('.gz') else open(path)) as regions_file:
+        header = None
+        for line in regions_file:
+            toks = line.rstrip('\n').split('\t')
+            if line.startswith('#'):
+                header = [toks[0][1:]] + toks[1:]
+            elif line.strip():
+                yield dict(zip(header, toks))
+
+# regions_one_target_each: pgrealign regions merges the regions of targets whose anchors overlap, or that a
+# walk goes straight between, and anchors them again as one.  for centrolign that is never what is wanted:
+# extract then cuts each haplotype down to the span from its first target to its last, so centrolign aligns
+# everything between them, and a merged region that cannot be anchored again within --max-span is too_long,
+# which loses every target in it.  on oct9's chr21, pgrealign targets finds a beta-satellite and an HSat1A
+# array on the p-arm as well as the active array; regions merged the three into one region from 0.47 to
+# 11.31 Mb, over --max-span (10 Mb), so nothing was realigned, where the active array alone anchors in
+# 499 kb.  chr22's six arrays other than its active one merged the same way, into one region of 10.48 Mb
+def regions_one_target_each(regions_call, targets_path, contig, work_dir, out_path):
+    """ pgrealign regions for the targets of the BED targets_path on contig, as regions_call(bed_path,
+    out_path) makes them, but with no region holding more than one target.  while some region holds
+    several, the target of each such region whose own region (anchored alone) holds the most reference
+    beyond it, or that cannot be anchored alone, is left out, and the rest are anchored again.  returns
+    the last call's summary, with every target of the contig in its count, and the ones left out under
+    left_out ([id, why]) and in its status counts (as left_out) """
+    targets = [t for t in read_target_bed(targets_path) if t[0] == contig]
+    order = {t[3]: i for i, t in enumerate(targets)}
+    beyond = {}     # id -> bp of reference its own region holds beyond it, or None when it is too_long alone
+    def own_region(target_id):
+        if target_id not in beyond:
+            i = order[target_id]
+            solo_bed_path = os.path.join(work_dir, '{}.target{}.bed'.format(contig, i))
+            solo_out_path = os.path.join(work_dir, '{}.target{}.regions.tsv.gz'.format(contig, i))
+            write_target_bed([targets[i]], solo_bed_path)
+            regions_call(solo_bed_path, solo_out_path)
+            rows = [row for row in read_region_rows(solo_out_path) if row['status'] == 'ok']
+            beyond[target_id] = int(rows[0]['span']) - (targets[i][2] - targets[i][1]) if rows else None
+        return beyond[target_id]
+
+    kept = list(targets)
+    left_out = []
+    # each attempt but the last leaves a target out, so one target is left by the last at most
+    for attempt in range(max(1, len(targets))):
+        bed_path = os.path.join(work_dir, '{}.targets{}.bed'.format(contig, attempt))
+        write_target_bed(kept, bed_path)
+        result = regions_call(bed_path, out_path)
+        shared = [row['targets'].split(',') for row in read_region_rows(out_path) if ',' in row['targets']]
+        if not shared:
+            break
+        drop = []
+        for ids in shared:
+            # the worst anchored: too_long alone first, then the most reference beyond it, and the latest
+            # in the BED between equals
+            worst = max(ids, key=lambda target_id: (own_region(target_id) is None, own_region(target_id) or 0,
+                                                    order[target_id]))
+            drop.append(worst)
+            left_out.append([worst, 'shared a region with {}; {}'.format(
+                ','.join(i for i in ids if i != worst),
+                'too long on its own' if own_region(worst) is None else
+                'its own region holds {} bp beyond it'.format(own_region(worst)))])
+        kept = [t for t in kept if t[3] not in drop]
+    result['targets'] = len(targets)
+    if left_out:
+        result['left_out'] = left_out
+        result['status']['left_out'] = len(left_out)
+        RealtimeLogger.info('centrolign {}: left out {} so that no region holds two targets: {}'.format(
+            contig, len(left_out), '; '.join('{} ({})'.format(*l) for l in left_out)))
+    return result
+
+def pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path, work_dir, report_dir, summary,
+                              regions_opts, extract_opts, one_target_per_region=False):
+    """ anchor the targets of targets_path on each of contigs (pgrealign prepare and regions, on one
+    snarl decomposition of the graph vg_path), into report_dir/regions.tsv.gz, then extract the
+    haplotypes of the regions that anchored (pgrealign extract) from gfa_path, the same graph as GFA,
+    into report_dir/extract, which is returned.  summary gets each contig's regions summary and the
+    extract summary.  with one_target_per_region, no region holds two targets (regions_one_target_each) """
+    threads = str(job.cores)
+    # one snarl decomposition of the whole graph serves every contig: prepare skips the snarls it
+    # finds already made, and writes the reference path's positions beside them
+    snarls_path = os.path.join(work_dir, os.path.splitext(os.path.basename(vg_path))[0] + '.snarls.pb')
+    cactus_call(parameters=['vg', 'snarls', '-T', '-P', ref + '#', '-t', threads, vg_path],
+                outfile=snarls_path, job_memory=job.memory)
+    prep_dir = os.path.join(work_dir, 'prepare')
+    os.makedirs(prep_dir)
+    summary['regions'] = {}
+    regions_path = os.path.join(report_dir, 'regions.tsv.gz')
+    with gzip.open(regions_path, 'wt') as regions_file:
+        for i, contig in enumerate(contigs):
+            # (prepare prints the paths it writes, but as a container sees them in docker mode)
+            contig_snarls_path = os.path.join(prep_dir, contig + '.snarls.pb')
+            os.link(snarls_path, contig_snarls_path)
+            pgrealign_call(job, 'prepare', '--graph', gfa_path, '--contig', contig, '--ref-sample', ref,
+                           '-o', prep_dir, '-t', threads)
+            contig_regions_path = os.path.join(prep_dir, contig + '.regions.tsv.gz')
+            # (the graph is read only to anchor on the nodes few haplotypes go around, --max-bypass)
+            def regions_call(bed_path, out_path, contig=contig, contig_snarls_path=contig_snarls_path):
+                return pgrealign_call(job, 'regions', '--targets', bed_path, '--contig', contig,
+                                      '--snarls', contig_snarls_path,
+                                      '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
+                                      '--graph', gfa_path, '--ref-sample', ref, '-t', threads,
+                                      '-o', out_path, *regions_opts)
+            if one_target_per_region:
+                summary['regions'][contig] = regions_one_target_each(regions_call, targets_path, contig, prep_dir,
+                                                                     contig_regions_path)
+            else:
+                summary['regions'][contig] = regions_call(targets_path, contig_regions_path)
+            # one table for the graph: the first contig's header, then every contig's rows
+            with gzip.open(contig_regions_path, 'rt') as contig_regions_file:
+                for line in contig_regions_file:
+                    if i == 0 or not line.startswith('#'):
+                        regions_file.write(line)
+
+    extract_dir = os.path.join(report_dir, 'extract')
+    if any(r['status'].get('ok') for r in summary['regions'].values()):
+        # (the reference indexes in prep_dir are read only with --exit-edges)
+        summary['extract'] = pgrealign_call(job, 'extract', '--graph', gfa_path, '--regions', regions_path,
+                                            '-o', extract_dir, '--ref-sample', ref, '-t', threads,
+                                            '--ref-dir', prep_dir, *extract_opts)
+    return extract_dir
+
+def bed_without_overlaps(bed_path, exclude_path, out_path, pad=0):
+    """ copy the intervals of bed_path (a BED or a pgrealign catalogue, gzipped if named .gz) that
+    overlap no interval of the BED exclude_path, each of those taken pad bp wider on either side, to
+    out_path, with the lines that are not intervals, as a catalogue's header is.  returns the number of
+    intervals left out """
+    def open_bed(path, mode='rt'):
+        return gzip.open(path, mode) if path.endswith('.gz') else open(path, mode[0])
+    def interval(line):
+        toks = line.split('\t')
+        if line.startswith(('#', 'track', 'browser')) or len(toks) < 3:
+            return None
+        return toks[0], int(toks[1]), int(toks[2])
+    exclude = defaultdict(list)
+    with open_bed(exclude_path) as exclude_file:
+        for line in exclude_file:
+            if interval(line):
+                contig, start, end = interval(line)
+                exclude[contig].append((start - pad, end + pad))
+    left_out = 0
+    with open_bed(bed_path) as bed_file, open_bed(out_path, 'wt') as out_file:
+        for line in bed_file:
+            if interval(line):
+                contig, start, end = interval(line)
+                if any(start < e and s < end for s, e in exclude[contig]):
+                    left_out += 1
+                    continue
+            out_file.write(line)
+    return left_out
+
+def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=None, exclude_id=None):
     """ realign one chromosome graph with pgrealign, ahead of the full phase: the tandem repeats that
     pgrealign catalog finds on each of its reference paths, or the intervals of targets_id (the
-    --pgrealign TARGETS BED).  returns the graph as GFA, realigned, for clip_vg to use in place of the
+    --pgrealign TARGETS BED), but none that overlaps an interval of exclude_id (the --centrolign TARGETS
+    BED, which centrolign_vg realigns after these jobs), or lies within centrolignTrimMargin of one.
+    returns the graph as GFA, realigned, for clip_vg or centrolign_vg to use in place of the
     vg, or None if no region was replaced; the stats: this chromosome's row of pgrealign-stats.tsv and
     an archive of pgrealign's reports; and whether any region was replaced, for clip_vg to check the
     paths only then.  a graph pgrealign cannot work on, such as an unplaced bin with no reference path,
@@ -1957,32 +2320,10 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
     cactus_call(parameters=['vg', 'convert', '-f', '-t', threads, vg_path], outfile=gfa_path,
                 job_memory=job.memory)
 
-    # pgrealign anchors its targets on one whole reference path per contig, so a contig the
-    # reference has in pieces, or as a subrange, is left as it is.  Without a targets BED, pgrealign
-    # catalog needs the reference's sequence, whose FASTA names its paths too, so one load of the
-    # graph does for both
-    ref_paths = defaultdict(list)
-    if targets_id:
-        for line in cactus_call(parameters=['vg', 'paths', '-M', '-S', ref, '-x', vg_path],
-                                check_output=True).split('\n'):
-            toks = line.split('\t')
-            if len(toks) >= 7 and not line.startswith('#'):
-                ref_paths[toks[4]].append(toks[6])
-    else:
-        # pgrealign names targets by contig alone: the last field of <ref>#<haplotype>#<contig>
-        ref_fa_path = os.path.join(work_dir, chrom + '.ref.fa')
-        cactus_call(parameters=[['vg', 'paths', '-F', '-S', ref, '-x', vg_path],
-                                ['sed', '-e', 's/^>[^#]*#[^#]*#/>/']], outfile=ref_fa_path)
-        with open(ref_fa_path) as ref_fa_file:
-            for line in ref_fa_file:
-                if line.startswith('>'):
-                    # vg spells a subrange in the name, as <contig>[<start>-<end>]
-                    name = line[1:].split()[0]
-                    ref_paths[name.split('[')[0]].append(name[name.find('['):] if '[' in name else 'NO_SUBRANGE')
-    contigs = sorted(c for c, subranges in ref_paths.items() if subranges == ['NO_SUBRANGE'])
-    if len(contigs) < len(ref_paths):
-        RealtimeLogger.warning('pgrealign: leaving {} of {} as it is, as {} is not one whole path there'.format(
-            ', '.join(sorted(set(ref_paths) - set(contigs))), chrom, ref))
+    # pgrealign anchors its targets on one whole reference path per contig.  Without a targets BED,
+    # pgrealign catalog also needs the reference's sequence
+    ref_fa_path = None if targets_id else os.path.join(work_dir, chrom + '.ref.fa')
+    contigs = pgrealign_reference_contigs(job, vg_path, ref, 'pgrealign', fasta_path=ref_fa_path)
     summary['contigs'] = contigs
 
     if contigs:
@@ -1995,39 +2336,22 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
                                                 '--contigs', ','.join(contigs), '--trfind', 'trfind',
                                                 '-j', threads, '-o', targets_path,
                                                 *pgrealign_options(config, 'pgrealignCatalogOptions'))
+        if exclude_id:
+            # centrolign_vg replaces each haplotype's copy of its interval, with a margin on either side
+            # (centrolignTrimMargin), so what pgrealign made there would be thrown away
+            all_targets_path = targets_path
+            targets_path = os.path.join(work_dir, 'targets.kept.bed' + ('.gz' if targets_path.endswith('.gz') else ''))
+            exclude_path = os.path.join(work_dir, 'centrolign-targets.bed' + centrolign_targets_suffix(options))
+            job.fileStore.readGlobalFile(exclude_id, exclude_path)
+            margin = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), 'centrolignTrimMargin',
+                                       typeFn=int, default=20000)
+            summary['targets_left_to_centrolign'] = bed_without_overlaps(all_targets_path, exclude_path, targets_path,
+                                                                         pad=max(0, margin))
 
-        # one snarl decomposition of the whole graph serves every contig: prepare skips the snarls it
-        # finds already made, and writes the reference path's positions beside them
-        snarls_path = os.path.join(work_dir, chrom + '.snarls.pb')
-        cactus_call(parameters=['vg', 'snarls', '-T', '-P', ref + '#', '-t', threads, vg_path],
-                    outfile=snarls_path, job_memory=job.memory)
-        prep_dir = os.path.join(work_dir, 'prepare')
-        os.makedirs(prep_dir)
-        summary['regions'] = {}
-        regions_path = os.path.join(report_dir, 'regions.tsv.gz')
-        with gzip.open(regions_path, 'wt') as regions_file:
-            for i, contig in enumerate(contigs):
-                # (prepare prints the paths it writes, but as a container sees them in docker mode)
-                contig_snarls_path = os.path.join(prep_dir, contig + '.snarls.pb')
-                os.link(snarls_path, contig_snarls_path)
-                pgrealign_call(job, 'prepare', '--graph', gfa_path, '--contig', contig, '--ref-sample', ref,
-                               '-o', prep_dir, '-t', threads)
-                contig_regions_path = os.path.join(prep_dir, contig + '.regions.tsv.gz')
-                summary['regions'][contig] = pgrealign_call(
-                    job, 'regions', '--targets', targets_path, '--contig', contig,
-                    '--snarls', contig_snarls_path, '--ref', os.path.join(prep_dir, contig + '.ref.tsv.gz'),
-                    '-o', contig_regions_path, *pgrealign_options(config, 'pgrealignRegionsOptions'))
-                # one table for the graph: the first contig's header, then every contig's rows
-                with gzip.open(contig_regions_path, 'rt') as contig_regions_file:
-                    for line in contig_regions_file:
-                        if i == 0 or not line.startswith('#'):
-                            regions_file.write(line)
-
-        extract_dir = os.path.join(report_dir, 'extract')
-        if any(r['status'].get('ok') for r in summary['regions'].values()):
-            summary['extract'] = pgrealign_call(job, 'extract', '--graph', gfa_path, '--regions', regions_path,
-                                                '-o', extract_dir, '--ref-sample', ref, '-t', threads,
-                                                *pgrealign_options(config, 'pgrealignExtractOptions'))
+        extract_dir = pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, targets_path, work_dir,
+                                                report_dir, summary,
+                                                pgrealign_options(config, 'pgrealignRegionsOptions'),
+                                                pgrealign_options(config, 'pgrealignExtractOptions'))
 
     if not summary.get('extract', {}).get('status', {}).get('ok'):
         # nothing to realign
@@ -2196,6 +2520,590 @@ def pgrealign_finish(job, summary, report_dir, gfa_path, realigned_gfa_path):
             {'pgrealign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
              os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)},
             realigned_gfa_path is not None)
+
+def neighbor_joining(names, dist):
+    """ a Newick tree of names by neighbor-joining on dist, {a: {b: distance}} for every pair """
+    nodes = {n: n for n in names}
+    d = {a: {b: (0.0 if a == b else dist[a][b]) for b in names} for a in names}
+    next_id = 0
+    while len(nodes) > 2:
+        active = list(nodes)
+        n = len(active)
+        r = {a: sum(d[a][b] for b in active) for a in active}
+        best = None
+        for i, a in enumerate(active):
+            for b in active[i + 1:]:
+                q = (n - 2) * d[a][b] - r[a] - r[b]
+                if best is None or q < best[0]:
+                    best = (q, a, b)
+        _, a, b = best
+        la = max(0.0, 0.5 * d[a][b] + (r[a] - r[b]) / (2 * (n - 2)))
+        lb = max(0.0, d[a][b] - la)
+        new = '_nj{}'.format(next_id)
+        next_id += 1
+        d[new] = {new: 0.0}
+        for c in active:
+            if c not in (a, b):
+                d[new][c] = d[c][new] = 0.5 * (d[a][c] + d[b][c] - d[a][b])
+        nodes[new] = '({}:{:.6f},{}:{:.6f})'.format(nodes[a], la, nodes[b], lb)
+        del nodes[a], nodes[b]
+    a, b = list(nodes)
+    return '({}:{:.6f},{}:{:.6f});'.format(nodes[a], d[a][b] / 2, nodes[b], d[a][b] / 2)
+
+# centrolign_groups: an array's haplotypes are compared by the 31-mers that occur at most twice in each,
+# as centrolign anchors on matches that are rare in both sequences.  measured on centrolign's own
+# alignments of seven chromosomes' arrays (125-412 HPRC haplotypes each): pairs sharing over 25% of
+# their rare 31-mers were almost always aligned to each other, and cutting an average-linkage tree where
+# it falls below 20% split the haplotypes into groups whose separate alignments, read off the whole one,
+# made the graph 0-2% bigger and left each haplotype's aligned share as it was.  splitting groups down to
+# 64 haplotypes made it 1-10% bigger; aligning 64 haplotypes of chr12 as five groups of up to 16 made it
+# 2% bigger, in an eighth of the wall time (the groups run in parallel) and a quarter of the memory.
+# the groups are the clusters of that tree at the cut, built from the leaves up so that a cap on their
+# size fills them: cutting the tree from the root down until every cluster fit under 64 left chr21's
+# active array (420 haplotypes) in 29 groups, 7% of its pairs of haplotypes sharing one, where merging up
+# to 64 leaves 9 groups and 13%.  on the same 240 pairs, agreement with centrolign's own pairwise
+# alignments (F1) went from 0.15 to 0.20 over all pairs, and from 0.58 to 0.55 for the pairs that share a
+# group either way, for 1.4 times the centrolign time
+CENTROLIGN_RARE_K = 31
+CENTROLIGN_RARE_MAX_COUNT = 2
+
+def centrolign_rare_kmers(seq):
+    """ the sorted distinct k-mers (CENTROLIGN_RARE_K, 2 bits a base, forward strand) of seq that occur in
+    it at most CENTROLIGN_RARE_MAX_COUNT times, skipping any with a base other than ACGT """
+    import numpy as np
+    k = CENTROLIGN_RARE_K
+    codes = np.full(256, 255, dtype=np.uint8)
+    for i, base in enumerate(b'ACGT'):
+        codes[base] = codes[base + 32] = i
+    bases = codes[np.frombuffer(seq.encode(), dtype=np.uint8)]
+    n = len(bases) - k + 1
+    if n <= 0:
+        return np.zeros(0, dtype=np.uint64)
+    kmers = np.zeros(n, dtype=np.uint64)
+    bad = np.zeros(n, dtype=bool)
+    for j in range(k):
+        window = bases[j:j + n]
+        bad |= window == 255
+        kmers = (kmers << np.uint64(2)) | (window & 3).astype(np.uint64)
+    distinct, counts = np.unique(kmers[~bad], return_counts=True)
+    return distinct[counts <= CENTROLIGN_RARE_MAX_COUNT]
+
+def centrolign_shared_kmers(kmer_sets):
+    """ the matrix of how many k-mers each pair of kmer_sets (sorted distinct arrays, as
+    centrolign_rare_kmers returns) has in common, with each set's own size on the diagonal.  it is the
+    product of the 0/1 matrix of sets by k-mers with its transpose, over only the k-mers that two or more
+    sets hold, taken a block of k-mers at a time so that every pair is counted at BLAS speed, not one
+    pair at a time """
+    import numpy as np
+    n = len(kmer_sets)
+    shared = np.zeros((n, n))
+    sizes = [len(s) for s in kmer_sets]
+    if sum(sizes) > 0:
+        kmers = np.concatenate(kmer_sets)
+        owner = np.repeat(np.arange(n, dtype=np.int32), sizes)
+        order = np.argsort(kmers, kind='stable')
+        kmers = kmers[order]
+        owner = owner[order]
+        del order
+        # number the distinct k-mers in sorted order, and keep those of two or more sets
+        first = np.empty(len(kmers), dtype=bool)
+        first[0] = True
+        np.not_equal(kmers[1:], kmers[:-1], out=first[1:])
+        del kmers
+        column = np.cumsum(first) - 1
+        del first
+        keep = np.bincount(column)[column] > 1
+        owner = owner[keep]
+        column = column[keep]
+        del keep
+        if len(column) > 0:
+            column = np.cumsum(np.r_[True, column[1:] != column[:-1]]) - 1
+        # blocks of up to 2^26 cells, with no more columns than float32 counts exactly
+        width = min(max(1, 2**26 // n), 2**24)
+        block = np.zeros((n, width), dtype=np.float32)
+        start = 0
+        while start < len(column):
+            left = column[start]
+            end = np.searchsorted(column, left + width)
+            block[:] = 0
+            block[owner[start:end], column[start:end] - left] = 1
+            shared += block @ block.T
+            start = end
+    np.fill_diagonal(shared, sizes)
+    return shared
+
+def centrolign_groups(alleles, min_similarity, max_group, max_group_bp=0, rare_kmers=None):
+    """ split alleles ([{'id', 'seq'}], with sequence) into the groups that centrolign aligns apart:
+    the similarity of two alleles is the share of their rare k-mers (centrolign_rare_kmers, or rare_kmers,
+    one set per allele in the same order, when the caller has them) that they
+    have in common, of the smaller set, and groups are clusters by average linkage on it: the two most
+    similar clusters are merged, as long as their mean similarity is at least min_similarity and
+    together they have at most max_group alleles and max_group_bp bases (0: no limit, for either).
+    a pair too big to merge is passed over, and each of the two can still take a smaller cluster, so
+    the limits leave groups that are nearly full and not the halves of a tree cut top-down.  an allele
+    left alone joins the group of two or more it has the highest mean similarity to, if that is above 0
+    and the group has room, as alone it would go in unaligned.  returns [(ids, guide tree)], largest
+    first: the tree is neighbor-joining on 1 - similarity, and None for a group of one """
+    import numpy as np
+    n = len(alleles)
+    if n == 0:
+        return []
+    if rare_kmers is None:
+        rare_kmers = [centrolign_rare_kmers(a['seq']) for a in alleles]
+    shared = centrolign_shared_kmers(rare_kmers)
+    sizes = np.diag(shared)
+    smaller = np.minimum.outer(sizes, sizes)
+    sim = np.divide(shared, smaller, out=np.zeros((n, n)), where=smaller > 0)
+    np.fill_diagonal(sim, 1.0)
+    max_group = max_group if max_group > 0 else n
+    lengths = np.array([len(a['seq']) for a in alleles], dtype=np.int64)
+    max_group_bp = max_group_bp if max_group_bp > 0 else int(lengths.sum())
+
+    # average linkage: a merged cluster's similarity to the rest is the size-weighted mean of its two
+    # parts'.  link has every pair of clusters, and candidate only the pairs that fit within the limits
+    link = sim.copy()
+    np.fill_diagonal(link, -np.inf)
+    candidate = np.where(lengths[:, None] + lengths[None, :] <= max_group_bp, link, -np.inf) if max_group > 1 \
+                else np.full((n, n), -np.inf)
+    members = [[i] for i in range(n)]
+    size = np.ones(n)
+    bp = lengths.copy()
+    while True:
+        x, y = np.unravel_index(np.argmax(candidate), candidate.shape)
+        if not candidate[x, y] >= min_similarity:
+            break
+        merged = (size[x] * link[x] + size[y] * link[y]) / (size[x] + size[y])
+        members[x] += members[y]
+        members[y] = None
+        size[x] += size[y]
+        bp[x] += bp[y]
+        size[y] = bp[y] = 0
+        link[x, :] = link[:, x] = merged
+        link[y, :] = link[:, y] = -np.inf
+        link[x, x] = -np.inf
+        fits = np.where((size[x] + size <= max_group) & (bp[x] + bp <= max_group_bp), link[x], -np.inf)
+        candidate[x, :] = candidate[:, x] = fits
+        candidate[y, :] = candidate[:, y] = -np.inf
+    groups = [m for m in members if m is not None]
+    joined = [g for g in groups if len(g) > 1]
+    for g in [g for g in groups if len(g) == 1]:
+        best = max(((sim[g[0], h].mean(), k) for k, h in enumerate(joined)
+                    if len(h) < max_group and lengths[h].sum() + lengths[g[0]] <= max_group_bp), default=None)
+        if best is not None and best[0] > 0:
+            joined[best[1]].append(g[0])
+        else:
+            joined.append(g)
+    groups = joined
+    result = []
+    for members in sorted(groups, key=len, reverse=True):
+        ids = [alleles[i]['id'] for i in members]
+        if len(ids) == 1:
+            tree = None
+        elif len(ids) == 2:
+            tree = '({},{});'.format(*ids)
+        else:
+            tree = neighbor_joining(ids, {alleles[i]['id']: {alleles[j]['id']: 1.0 - sim[i, j] for j in members}
+                                          for i in members})
+        result.append((ids, tree))
+    return result
+
+# centrolign_arrays: the arrays --centrolign realigns when it is given no targets, which pgrealign targets
+# finds from the graph and the reference's sequence: the tandem arrays that the graph's haplotypes go
+# around on sequence no other haplotype has.  a target's windows must score centrolignMinScore on average
+# (the share of the haplotypes spanning a window that go around it so), and the 31-mers of its tandem
+# stretches must be single-copy in it in centrolignMinSingleCopy of cases at least.  on oct9's graphs that
+# gives 62 arrays, 154 Mb of CHM13: all 26 active alpha-satellite arrays, and HSat1-3, beta satellite,
+# inactive higher-order arrays and 7 arrays on chromosome arms.  centrolign in one group, F1 over all pairs
+# against its own pairwise alignments, MC -> centrolign: chr17's HSat3 (score 0.47) 0.175 -> 0.629,
+# chr19:39.94 (0.33) 0.071 -> 0.157, chr19:53.10 (0.21) 0.232 -> 0.177, hence a score of 0.25; DXZ4
+# (single-copy 0.0023) 0.064 -> 0.064, and 0.080 -> 0.024 against edlib, while chr6's active array is at
+# 0.0037, hence 0.003
+CENTROLIGN_MIN_SCORE = 0.25
+CENTROLIGN_MIN_SINGLE_COPY = 0.003
+
+def centrolign_targets_suffix(options):
+    """ how the --centrolign targets file's name ends when it is gzipped (the arrays centrolign_arrays
+    finds are not) """
+    return '.gz' if isinstance(options.centrolign, str) and options.centrolign.endswith('.gz') else ''
+
+def centrolign_arrays(job, options, config, vg_path, vg_id):
+    """ find the arrays that --centrolign realigns in one chromosome graph when it is given no targets:
+    the tandem arrays, at least centrolignMinArray bp long, that the graph leaves unaligned, where its
+    haplotypes go around the reference on sequence no other haplotype has, on each contig the reference
+    has as one whole path (pgrealign targets).  returns the file ID of a BED of them, on the reference's
+    contigs, which is empty for a graph with none """
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    job.fileStore.readGlobalFile(vg_id, vg_path)
+    chrom = os.path.splitext(os.path.basename(vg_path))[0]
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+    min_length = getOptionalAttrib(join_xml_node, 'centrolignMinArray', typeFn=int, default=100000)
+    gap = getOptionalAttrib(join_xml_node, 'centrolignArrayGap', typeFn=int, default=20000)
+    min_score = getOptionalAttrib(join_xml_node, 'centrolignMinScore', typeFn=float, default=CENTROLIGN_MIN_SCORE)
+    min_single_copy = getOptionalAttrib(join_xml_node, 'centrolignMinSingleCopy', typeFn=float,
+                                        default=CENTROLIGN_MIN_SINGLE_COPY)
+
+    ref_fa_path = os.path.join(work_dir, chrom + '.ref.fa')
+    contigs = pgrealign_reference_contigs(job, vg_path, options.reference[0], 'centrolign', fasta_path=ref_fa_path)
+    bed_path = os.path.join(work_dir, chrom + '.centrolign-arrays.bed')
+    found = []
+    if contigs:
+        found = pgrealign_call(job, 'targets', '--graph', vg_path, '--reference', ref_fa_path,
+                               '--contigs', ','.join(contigs), '--ref-sample', options.reference[0],
+                               '--min-length', str(min_length), '--gap', str(gap), '--min-score', str(min_score),
+                               '--min-single-copy', str(min_single_copy), '-t', str(job.cores),
+                               '-o', bed_path)['by_target']
+    else:
+        open(bed_path, 'w').close()
+    arrays = [t for t in found if t['status'] == 'kept']
+    RealtimeLogger.info('centrolign {}: found {} arrays, {} bp, on {}: {}{}'.format(
+        chrom, len(arrays), sum(a['length'] for a in arrays), ', '.join(contigs) or 'no contig',
+        ', '.join('{chrom}:{start}-{end} (score {score:.2f}, single-copy {single_copy:.4f})'.format(**a)
+                  for a in arrays),
+        ''.join('; left out {chrom}:{start}-{end} ({status}: score {score:.2f}, single-copy {single_copy:.4f})'.format(**t)
+                for t in found if t['status'] != 'kept')))
+    return job.fileStore.writeGlobalFile(bed_path)
+
+def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa_id=None, gfa_realigned=False):
+    """ realign the centromeres of one chromosome graph with centrolign, ahead of the full phase: each
+    interval of targets_id (the --centrolign TARGETS BED) that pgrealign regions anchors between two
+    nodes of the reference path, with the haplotypes that pgrealign extract finds passing through both.
+    this job finds and extracts the regions, splits each region's alleles into groups (centrolign_groups),
+    then runs a centrolign_region job for each group of two or more, sized by its alleles up to max_mem,
+    and centrolign_replace after them, whose (GFA, stats, replaced) it returns, as pgrealign_vg does.  a
+    graph with no region to realign comes back as it went in.  with --pgrealign too, gfa_id is the graph
+    as pgrealign_vg returned it, which this job works on in place of vg_id, and gfa_realigned whether
+    pgrealign_vg changed it, in which case what this job returns counts as realigned too """
+    in_vg_path = vg_path
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    if gfa_id and gfa_realigned:
+        # every step below, and centrolign_replace, starts from a vg.  (pgrealign_vg returns no GFA for a
+        # graph it left as it was)
+        in_gfa_path = os.path.join(work_dir, 'pgrealign.gfa')
+        job.fileStore.readGlobalFile(gfa_id, in_gfa_path)
+        cactus_call(parameters=['vg', 'convert', '-g', '-p', '-t', str(job.cores), in_gfa_path], outfile=vg_path,
+                    job_memory=job.memory)
+        os.remove(in_gfa_path)
+        vg_id = None
+    else:
+        job.fileStore.readGlobalFile(vg_id, vg_path)
+    chrom = os.path.splitext(os.path.basename(vg_path))[0]
+    ref = options.reference[0]
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+
+    def config_opts(name):
+        opts = getOptionalAttrib(join_xml_node, name, typeFn=str, default='')
+        return opts.split() if opts else []
+
+    report_dir = os.path.join(work_dir, chrom + '.centrolign')
+    os.makedirs(report_dir)
+    summary = {'chrom': chrom}
+    # extract cuts each haplotype's sequence of a region down to its copy of the target, found by the
+    # target's k-mers on the reference, with this much on either side: the rest stays on its nodes.  it
+    # cuts between nodes, and an unaligned stretch of a contig can be one node of megabases, so the graph
+    # is chopped first, as the full phase would chop it anyway, and replace works on the chopped graph
+    trim_margin = getOptionalAttrib(join_xml_node, 'centrolignTrimMargin', typeFn=int, default=20000)
+    max_node_len = getOptionalAttrib(join_xml_node, 'maxNodeLength', typeFn=int, default=-1)
+    if trim_margin >= 0 and max_node_len > 0:
+        chopped_path = os.path.join(work_dir, 'chopped', os.path.basename(vg_path))
+        os.makedirs(os.path.dirname(chopped_path))
+        cactus_call(parameters=['vg', 'mod', '-X', str(max_node_len), vg_path], outfile=chopped_path,
+                    job_memory=job.memory)
+        vg_path = chopped_path
+        vg_id = None
+    if vg_id is None:
+        vg_id = job.fileStore.writeGlobalFile(vg_path)
+    gfa_path = os.path.join(work_dir, chrom + '.gfa')
+    cactus_call(parameters=['vg', 'convert', '-f', '-t', str(job.cores), vg_path], outfile=gfa_path,
+                job_memory=job.memory)
+
+    packages = []
+    contigs = pgrealign_reference_contigs(job, vg_path, ref, 'centrolign')
+    summary['contigs'] = contigs
+    targets_path = os.path.join(work_dir, 'targets.bed' + centrolign_targets_suffix(options))
+    job.fileStore.readGlobalFile(targets_id, targets_path)
+    if not isinstance(options.centrolign, str):
+        # the arrays centrolign_arrays found go in the archive, and a graph with none is left as it is
+        shutil.copy(targets_path, os.path.join(report_dir, 'arrays.bed'))
+        with open(targets_path) as targets_file:
+            summary['arrays'] = sum(1 for line in targets_file if line.strip())
+        if not summary['arrays']:
+            contigs = []
+    if contigs:
+        # the targets, each named by the id pgrealign gives it, so that regions_one_target_each can leave one
+        # out by its id, and extract finds the rest by the same ids
+        named_targets_path = os.path.join(work_dir, 'targets.named.bed')
+        write_target_bed(read_target_bed(targets_path), named_targets_path)
+        trim_opts = ['--trim-targets', named_targets_path, '--trim-margin', str(trim_margin)] \
+            if trim_margin >= 0 else []
+        extract_dir = pgrealign_regions_extract(job, vg_path, gfa_path, ref, contigs, named_targets_path, work_dir,
+                                                report_dir, summary, config_opts('centrolignRegionsOptions'),
+                                                config_opts('centrolignExtractOptions') + trim_opts,
+                                                one_target_per_region=True)
+        packages_path = os.path.join(extract_dir, 'packages.jsonl.gz')
+        if os.path.isfile(packages_path):
+            # the archive leaves out packages.jsonl.gz, as it holds every allele's sequence, so
+            # packages.tsv keeps the rest: why a region is complex, and the sizes that size its job
+            with gzip.open(packages_path, 'rt') as packages_file, \
+                 open(os.path.join(extract_dir, 'packages.tsv'), 'w') as packages_tsv:
+                packages_tsv.write('#id\tstatus\talleles\tallele_bp\tfragments\tfragment_bp\tkept_fragments\t'
+                                   'kept_fragment_bp\texit_runs\tkept_nodes\ttrim\tcomplex\n')
+                for pkg in map(json.loads, packages_file):
+                    packages_tsv.write('{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n'.format(
+                        pkg['id'], pkg['status'], len(pkg['alleles']), sum(len(a['seq']) for a in pkg['alleles']),
+                        len(pkg['fragments']), sum(len(f['seq']) for f in pkg['fragments']),
+                        pkg.get('kept_fragments', '.'), pkg.get('kept_fragment_bp', '.'),
+                        pkg.get('exit_runs', '.'), pkg.get('kept_nodes', '.'),
+                        json.dumps(pkg['trim'], separators=(',', ':')) if 'trim' in pkg else '.',
+                        '; '.join(pkg['complex']) or '.'))
+                    if pkg['status'] == 'ok':
+                        packages.append(pkg)
+    if not packages:
+        return centrolign_report(job, work_dir, chrom, report_dir, summary, gfa_path, gfa_path, gfa_realigned)
+
+    # each region's alleles are split into groups (centrolign_groups), each group of two or more is aligned
+    # in a job of its own, sized by it, and replace splices the alignments in after them all.  (the group
+    # jobs' follow-on, and not this job's, so that clip_vg, which follows this job, waits for it)
+    min_similarity = getOptionalAttrib(join_xml_node, 'centrolignGroupSimilarity', typeFn=float, default=0.2)
+    max_group = getOptionalAttrib(join_xml_node, 'centrolignMaxGroup', typeFn=int, default=64)
+    max_group_bp = getOptionalAttrib(join_xml_node, 'centrolignMaxGroupBp', typeFn=int, default=0)
+    region_root_job = Job()
+    job.addChild(region_root_job)
+    region_results = []
+    for i, pkg in enumerate(packages):
+        alleles = [a for a in pkg['alleles'] if a['seq']]
+        record = {'id': pkg['id'], 'method': 'centrolign', 'alleles': len(alleles),
+                  'allele_bp': sum(len(a['seq']) for a in alleles), 'fragments': len(pkg['fragments']),
+                  'fragment_bp': sum(len(f['seq']) for f in pkg['fragments']),
+                  'kept_fragments': pkg.get('kept_fragments', 0), 'kept_fragment_bp': pkg.get('kept_fragment_bp', 0)}
+        # centrolign reads any base but ACGTN as a gap, which would change the haplotypes' sequence
+        unsupported = [a['id'] for a in alleles if re.search('[^ACGTNacgtn]', a['seq'])]
+        rare_kmers = [] if unsupported else [centrolign_rare_kmers(a['seq']) for a in alleles]
+        rare_count = {a['id']: len(k) for a, k in zip(alleles, rare_kmers)}
+        groups = [] if unsupported else centrolign_groups(alleles, min_similarity, max_group, max_group_bp,
+                                                          rare_kmers=rare_kmers)
+        del rare_kmers
+        if unsupported:
+            record = dict(record, status='unsupported_bases', message='bases other than ACGTN in ' + ','.join(unsupported))
+        elif not groups or len(groups[0][0]) < 2:
+            record = dict(record, status='too_few_alleles',
+                          message='no two of {} allele(s) share enough rare k-mers'.format(len(alleles)))
+        RealtimeLogger.info('centrolign {}: region {} has {} alleles ({} bp) in groups of {}, {} fragments '
+                            'to put back unaligned and {} kept on their nodes'.format(
+            chrom, pkg['id'], len(alleles), record['allele_bp'], ','.join(str(len(g)) for g, t in groups),
+            len(pkg['fragments']), record['kept_fragments']))
+        if 'status' in record:
+            region_results.append((record, [], None))
+            continue
+        record['groups'] = [len(g) for g, t in groups]
+        # the alleles of no group go in unaligned, each a node and a path of its own, as do the fragments
+        # unless extract kept them on their nodes (--keep-fragments): pgrealign replace links each to the
+        # anchor(s) it starts or ends at.  the fragments include the minigraph paths through the region.
+        # put back unaligned, their copies are on no other path, so clip_vg's full phase drops them and the
+        # clip phase finds no minigraph alignment in the region, so clips all but the reference there.
+        # kept, they stay on the nodes they share with the other fragments, which the clip phase keeps.
+        # either way, the realigned alleles share no node with minigraph, so are clipped there
+        by_id = {a['id']: a for a in alleles}
+        unaligned_path = os.path.join(work_dir, 'region{}.unaligned.gfa'.format(i))
+        with open(unaligned_path, 'w') as unaligned_file:
+            for seq_id, seq in [(g[0], by_id[g[0]]['seq']) for g, t in groups if len(g) == 1] + \
+                    [(f['id'], f['seq']) for f in pkg['fragments'] if f['seq']]:
+                unaligned_file.write('S\tunaligned_{0}\t{1}\nP\t{0}\tunaligned_{0}+\t*\n'.format(seq_id, seq))
+        group_results = []
+        for j, (ids, tree) in enumerate(g for g in groups if len(g[0]) > 1):
+            package_path = os.path.join(work_dir, 'region{}.group{}.alleles.json.gz'.format(i, j))
+            with gzip.open(package_path, 'wt') as package_file:
+                json.dump([by_id[x] for x in ids], package_file)
+            allele_bp = sum(len(by_id[x]['seq']) for x in ids)
+            cores = min(options.indexCores, len(ids))
+            # calibration aligns up to one allele per thread to itself at once
+            calibrate_bp = sum(sorted((len(by_id[x]['seq']) for x in ids), reverse=True)[:cores])
+            rare_per_bp = sum(rare_count[x] for x in ids) / allele_bp
+            per_allele = min(CENTROLIGN_MEMORY_PER_ALLELE,
+                             CENTROLIGN_MEMORY_PER_ALLELE_BASE + CENTROLIGN_MEMORY_PER_RARE_PER_BP * rare_per_bp)
+            memory = int(max(CENTROLIGN_MIN_MEMORY + len(ids) * per_allele,
+                             calibrate_bp * CENTROLIGN_CALIBRATE_BYTES_PER_BP))
+            group_memory = cactus_clamp_memory(min(memory, max_mem))
+            if group_memory < memory:
+                # running out of memory is fatal, and only smaller groups avoid it: so the warning gives the
+                # most alleles that a group like this one could have and fit, by the same estimate
+                fits = min(len(ids) - 1, max(2, int((group_memory - CENTROLIGN_MIN_MEMORY) // per_allele)))
+                RealtimeLogger.warning('centrolign {}: region {} group {} ({} alleles, {} bp) may need {:.1f} GiB, '
+                                       'but asks for at most {:.1f} GiB (--maxMemory or --indexMemory).  If it '
+                                       'runs out of memory, rerun with --centrolignMaxGroup {} or less, so that '
+                                       'its groups fit'.format(chrom, pkg['id'], j, len(ids), allele_bp,
+                                                               memory / 2**30, group_memory / 2**30, fits))
+            group_job = region_root_job.addChildJobFn(
+                centrolign_region, config, job.fileStore.writeGlobalFile(package_path),
+                '{}.group{}'.format(pkg['id'], j), tree,
+                cores=cores, disk=max(2**30, allele_bp * 20),
+                memory=group_memory,
+                walltime=cactus_walltime(CENTROLIGN_SECS_PER_ALLELE * len(ids) +
+                                         CENTROLIGN_SECS_PER_MB * allele_bp / 1e6))
+            group_results.append(group_job.rv())
+        region_results.append((record, group_results, job.fileStore.writeGlobalFile(unaligned_path)))
+
+    # replace reads the extract tables, and the archive gets the reports so far: {path in report_dir: ID}
+    report_ids = {}
+    for root, _, names in os.walk(report_dir):
+        for name in names:
+            path = os.path.join(root, name)
+            report_ids[os.path.relpath(path, report_dir)] = job.fileStore.writeGlobalFile(path)
+    replace_job = region_root_job.addFollowOnJobFn(
+        centrolign_replace, options, config, in_vg_path, vg_id, report_ids,
+        summary, region_results, gfa_realigned, cores=min(options.indexCores, CENTROLIGN_REPLACE_MAX_CORES),
+        disk=vg_id.size * 40,
+        memory=cactus_clamp_memory(min(max(2**33, vg_id.size * CENTROLIGN_REPLACE_MEMORY_PER_VG), max_mem)),
+        walltime=scaled_walltime(CENTROLIGN_REPLACE_SECS_PER_GB, vg_id.size, io_multiple=6))
+    return replace_job.rv(0), replace_job.rv(1), replace_job.rv(2)
+
+def centrolign_region(job, config, alleles_id, label, tree):
+    """ align one group of a region's alleles (centrolign_groups) with centrolign, on the group's guide
+    tree.  alleles_id is a gzipped JSON list of the alleles ({'id', 'seq'}).  returns the group's record
+    ({'group': label, ...}), the file ID of the alignment's GFA and the file ID of its log """
+    work_dir = job.fileStore.getLocalTempDir()
+    alleles_path = os.path.join(work_dir, 'alleles.json.gz')
+    job.fileStore.readGlobalFile(alleles_id, alleles_path)
+    with gzip.open(alleles_path, 'rt') as alleles_file:
+        alleles = json.load(alleles_file)
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+    start = timeit.default_timer()
+    fasta_path = os.path.join(work_dir, 'alleles.fa')
+    with open(fasta_path, 'w') as fasta_file:
+        for a in alleles:
+            fasta_file.write('>{}\n{}\n'.format(a['id'], a['seq']))
+    tree_path = os.path.join(work_dir, 'tree.nwk')
+    with open(tree_path, 'w') as tree_file:
+        tree_file.write(tree + '\n')
+    centrolign_opts = getOptionalAttrib(join_xml_node, 'centrolignOptions', typeFn=str, default='')
+    gfa_path = os.path.join(work_dir, 'group.gfa')
+    log = cactus_call(parameters=['centrolign', '-t', str(job.cores), '-v', '2', '--force-gfa-output',
+                                  '-T', tree_path] + (centrolign_opts.split() if centrolign_opts else []) +
+                      [fasta_path], outfile=gfa_path, returnStdErr=True, job_memory=job.memory)
+    record = {'group': label, 'alleles': len(alleles), 'allele_bp': sum(len(a['seq']) for a in alleles),
+              'seconds': round(timeit.default_timer() - start, 1)}
+    log_path = os.path.join(work_dir, 'group.log')
+    with open(log_path, 'w') as log_file:
+        log_file.write('# {}\n# guide tree: {}\n{}'.format(json.dumps(record), tree, log or ''))
+    RealtimeLogger.info('centrolign {}: {}'.format(label, json.dumps(record)))
+    return record, job.fileStore.writeGlobalFile(gfa_path), job.fileStore.writeGlobalFile(log_path)
+
+def centrolign_replace(job, options, config, vg_path, vg_id, report_ids, summary, region_results,
+                       gfa_realigned=False):
+    """ splice the alignments of the centrolign_region jobs into the chromosome graph vg_id with
+    pgrealign replace, and return what centrolign_vg returns (see centrolign_report).  report_ids are
+    the files of centrolign_vg's report directory, by their paths in it; region_results are, in the
+    order of the regions' packages, (record, [group job returns], file ID of the unaligned alleles'
+    and fragments' GFA), with a status in the record already for a region it does not align.
+    gfa_realigned says that vg_id is not the graph cactus-align wrote, as pgrealign_vg changed it """
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    job.fileStore.readGlobalFile(vg_id, vg_path)
+    chrom = os.path.splitext(os.path.basename(vg_path))[0]
+    # the same GFA that centrolign_vg extracted from, as vg convert numbers the nodes as the vg does
+    gfa_path = os.path.join(work_dir, chrom + '.gfa')
+    cactus_call(parameters=['vg', 'convert', '-f', '-t', str(job.cores), vg_path], outfile=gfa_path,
+                job_memory=job.memory)
+    report_dir = os.path.join(work_dir, chrom + '.centrolign')
+    for rel_path, file_id in report_ids.items():
+        path = os.path.join(report_dir, rel_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        job.fileStore.readGlobalFile(file_id, path)
+    aln_dir = os.path.join(report_dir, 'centrolign')
+    os.makedirs(aln_dir)
+
+    # msas.jsonl.gz names each aligned region's GFA, relative to itself, in place of an MSA's rows: its
+    # groups' alignments side by side, their node names kept apart by a prefix, then its unaligned
+    # alleles and fragments
+    msas_path = os.path.join(report_dir, 'msas.jsonl.gz')
+    statuses = defaultdict(int)
+    with gzip.open(msas_path, 'wt') as msas_file:
+        for i, (record, group_results, unaligned_id) in enumerate(region_results):
+            if 'status' not in record:
+                gfa_name = 'region{}.gfa'.format(i)
+                with open(os.path.join(aln_dir, gfa_name), 'w') as region_gfa:
+                    for j, (group_record, group_gfa_id, group_log_id) in enumerate(group_results):
+                        job.fileStore.readGlobalFile(group_log_id, os.path.join(
+                            aln_dir, 'region{}.group{}.log'.format(i, j)))
+                        prefix = 'g{}_'.format(j)
+                        with open(job.fileStore.readGlobalFile(group_gfa_id)) as group_gfa:
+                            for line in group_gfa:
+                                toks = line.rstrip('\n').split('\t')
+                                if toks[0] == 'S':
+                                    toks[1] = prefix + toks[1]
+                                elif toks[0] == 'L':
+                                    toks[1] = prefix + toks[1]
+                                    toks[3] = prefix + toks[3]
+                                elif toks[0] == 'P':
+                                    toks[2] = ','.join(prefix + s for s in toks[2].split(','))
+                                else:
+                                    continue
+                                region_gfa.write('\t'.join(toks) + '\n')
+                    with open(job.fileStore.readGlobalFile(unaligned_id)) as unaligned_gfa:
+                        shutil.copyfileobj(unaligned_gfa, region_gfa)
+                record = dict(record, status='ok', gfa=os.path.join('centrolign', gfa_name),
+                              seconds=round(sum(g[0]['seconds'] for g in group_results), 1),
+                              max_group_seconds=max(g[0]['seconds'] for g in group_results))
+            statuses[record['status']] += 1
+            msas_file.write(json.dumps(record) + '\n')
+    summary['centrolign'] = dict(statuses)
+    summary['centrolign_alleles'] = sum(r['alleles'] for r, g, u in region_results if g)
+    summary['centrolign_fragments'] = sum(r['fragments'] for r, g, u in region_results if g)
+    summary['centrolign_kept_fragments'] = sum(r['kept_fragments'] for r, g, u in region_results if g)
+    summary['centrolign_groups'] = [r['groups'] for r, g, u in region_results if g]
+    left = {s: n for s, n in statuses.items() if s != 'ok'}
+    if left:
+        RealtimeLogger.warning('centrolign {}: left {} of {} regions as they were: {}'.format(
+            chrom, sum(left.values()), len(region_results), json.dumps(left)))
+
+    out_gfa_path = gfa_path
+    if statuses.get('ok'):
+        out_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
+        summary['replace'] = pgrealign_call(job, 'replace', '--graph', gfa_path, '--extract',
+                                            os.path.join(report_dir, 'extract'), '--msas', msas_path,
+                                            '-o', out_gfa_path, '-t', str(job.cores))
+    return centrolign_report(job, work_dir, chrom, report_dir, summary, gfa_path, out_gfa_path, gfa_realigned)
+
+def centrolign_report(job, work_dir, chrom, report_dir, summary, gfa_path, out_gfa_path, gfa_realigned=False):
+    """ the return of centrolign_vg: the chromosome graph as GFA, out_gfa_path, for clip_vg to use in
+    place of the vg; its stats, a row of centrolign-stats.tsv and an archive of report_dir (without
+    the interiors, which only replace reads, the packages, which hold every allele's sequence, and the
+    alignments' GFAs; the occurrences stay, as they map the guide trees' allele ids to haplotypes); and
+    whether it was realigned, so differs from gfa_path, or was already (gfa_realigned) """
+    summary['length_before'] = gfa_sequence_length(gfa_path)
+    summary['length_after'] = gfa_sequence_length(out_gfa_path)
+    with open(os.path.join(report_dir, 'summary.json'), 'w') as summary_file:
+        json.dump(summary, summary_file, indent=1)
+    archive_path = os.path.join(work_dir, 'centrolign.{}.tar.gz'.format(chrom))
+    report_skip = {'interiors.tsv.gz', 'packages.jsonl.gz'}
+    with tarfile.open(archive_path, 'w:gz') as archive:
+        archive.add(report_dir, arcname=os.path.basename(report_dir),
+                    filter=lambda info: None if os.path.basename(info.name) in report_skip or
+                    info.name.endswith('.gfa') else info)
+
+    # one row per chromosome; see STATS_HEADERS for the columns
+    regions = summary.get('regions', {}).values()
+    extract_status = summary.get('extract', {}).get('status', {})
+    aligned = summary.get('centrolign', {})
+    replace_stats = summary.get('replace', {})
+    row = [chrom, len(summary.get('contigs', [])), sum(r.get('targets', 0) for r in regions),
+           sum(r['status'].get('ok', 0) for r in regions),
+           sum(n for r in regions for s, n in r['status'].items() if s != 'ok'),
+           extract_status.get('ok', 0), sum(n for s, n in extract_status.items() if s != 'ok'),
+           aligned.get('ok', 0), sum(n for s, n in aligned.items() if s != 'ok'),
+           summary.get('centrolign_alleles', 0), summary.get('centrolign_fragments', 0),
+           summary.get('centrolign_kept_fragments', 0),
+           replace_stats.get('nodes_removed', 0), replace_stats.get('nodes_added', 0),
+           summary['length_before'], summary['length_after']]
+    stats_path = os.path.join(work_dir, 'centrolign-stats.tsv')
+    with open(stats_path, 'w') as stats_file:
+        stats_file.write('\t'.join(str(v) for v in row) + '\n')
+    RealtimeLogger.info('centrolign {}: {}'.format(chrom, json.dumps(summary)))
+    return job.fileStore.writeGlobalFile(out_gfa_path), \
+        {'centrolign-stats.tsv': job.fileStore.writeGlobalFile(stats_path),
+         os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)}, \
+        gfa_realigned or out_gfa_path != gfa_path
 
 def vg_clip_vg(job , options, config, vg_path, vg_id):
     """ run vg clip, chaining multiple invocations if desired.
@@ -3966,6 +4874,15 @@ STATS_HEADERS = {
     'pgrealign-stats.tsv': '#ref_chrom\tcontigs\ttargets\tregions_ok\tregions_too_long\textract_ok\t'
                            'extract_invariant\textract_complex\textract_no_runs\trealigned\tnot_realigned\t'
                            'nodes_removed\tnodes_added\tlength_before\tlength_after',
+    # --centrolign: per chromosome, the reference contigs it worked on, the targets on them, the
+    # regions that regions and extract gave as ok and otherwise, the regions centrolign aligned and
+    # those it left (too_few_alleles, unsupported_bases), the alleles of the aligned regions, their
+    # fragments put back unaligned and those kept on their nodes, the nodes replace took out and put
+    # in, and the graph's length before and after.  the length after still counts the nodes that only
+    # minigraph's paths are on, which the full phase drops
+    'centrolign-stats.tsv': '#ref_chrom\tcontigs\ttargets\tregions_ok\tregions_other\textract_ok\t'
+                            'extract_other\taligned\tnot_aligned\talleles\tfragments\tkept_fragments\t'
+                            'nodes_removed\tnodes_added\tlength_before\tlength_after',
 }
 
 # path-stats has a row per surviving path fragment, which runs to millions on a filtered graph.
