@@ -2105,9 +2105,10 @@ def pgrealign_reference_contigs(job, vg_path, ref, label, fasta_path=None):
 
 def read_target_bed(path):
     """ the intervals of a BED of targets (gzipped if named .gz), in file order, as [(chrom, start, end,
-    id)], with the ids pgrealign gives them (its catalog.read_catalog): a line's name, when no other line
-    has it; otherwise <name>_<chrom>_<start>, or R_<chrom>_<start> for a line with no name, with _2, _3,
-    ... appended where that would repeat an id already given """
+    id, score)], with the ids pgrealign gives them (its catalog.read_catalog): a line's name, when no other
+    line has it; otherwise <name>_<chrom>_<start>, or R_<chrom>_<start> for a line with no name, with _2,
+    _3, ... appended where that would repeat an id already given.  score is the line's fifth column, or
+    None when that is not a number """
     rows = []
     with (gzip.open(path, 'rt') if path.endswith('.gz') else open(path)) as bed_file:
         for line in bed_file:
@@ -2115,13 +2116,19 @@ def read_target_bed(path):
                 continue
             toks = line.rstrip('\r\n').split('\t')
             name = toks[3] if len(toks) > 3 and toks[3] not in ('', '.') else None
-            rows.append((toks[0], int(toks[1]), int(toks[2]), name))
-    names = Counter(name for _, _, _, name in rows if name is not None)
+            try:
+                score = float(toks[4])
+            except (IndexError, ValueError):
+                score = None
+            # nan and the infinities are not scores to order by
+            rows.append((toks[0], int(toks[1]), int(toks[2]), name,
+                         score if score is not None and abs(score) < float('inf') else None))
+    names = Counter(name for _, _, _, name, _ in rows if name is not None)
     given = set(name for name, count in names.items() if count == 1)
     targets = []
-    for chrom, start, end, name in rows:
+    for chrom, start, end, name, score in rows:
         if name is not None and names[name] == 1:
-            targets.append((chrom, start, end, name))
+            targets.append((chrom, start, end, name, score))
             continue
         base = '{}_{}_{}'.format(name or 'R', chrom, start)
         target_id, k = base, 1
@@ -2129,14 +2136,19 @@ def read_target_bed(path):
             k += 1
             target_id = '{}_{}'.format(base, k)
         given.add(target_id)
-        targets.append((chrom, start, end, target_id))
+        targets.append((chrom, start, end, target_id, score))
     return targets
 
 def write_target_bed(targets, path):
-    """ write [(chrom, start, end, id)] to the BED path, in order, each line named by its id """
+    """ write [(chrom, start, end, id, score)] to the BED path, in order, each line named by its id, with
+    its score as a fifth column unless that is None """
     with open(path, 'w') as bed_file:
-        for chrom, start, end, target_id in targets:
-            bed_file.write('{}\t{}\t{}\t{}\n'.format(chrom, start, end, target_id))
+        for chrom, start, end, target_id, score in targets:
+            toks = [chrom, str(start), str(end), target_id]
+            if score is not None:
+                # in full, so that it reads back as the same number
+                toks.append(str(int(score)) if float(score).is_integer() else repr(float(score)))
+            bed_file.write('\t'.join(toks) + '\n')
 
 def read_region_rows(path):
     """ the rows of a pgrealign regions.tsv(.gz), as {column: value} """
@@ -2150,56 +2162,57 @@ def read_region_rows(path):
                 yield dict(zip(header, toks))
 
 # regions_one_target_each: pgrealign regions merges the regions of targets whose anchors overlap, or that a
-# walk goes straight between, and anchors them again as one.  for centrolign that is never what is wanted:
-# extract then cuts each haplotype down to the span from its first target to its last, so centrolign aligns
-# everything between them, and a merged region that cannot be anchored again within --max-span is too_long,
-# which loses every target in it.  on oct9's chr21, pgrealign targets finds a beta-satellite and an HSat1A
-# array on the p-arm as well as the active array; regions merged the three into one region from 0.47 to
-# 11.31 Mb, over --max-span (10 Mb), so nothing was realigned, where the active array alone anchors in
-# 499 kb.  chr22's six arrays other than its active one merged the same way, into one region of 10.48 Mb
+# walk goes straight between (one walk is enough), and anchors them again as one.  for centrolign that is
+# never what is wanted: extract then cuts each haplotype down to the span from its first target to its last,
+# so centrolign aligns everything between them, and a merged region that cannot be anchored again within
+# --max-span is too_long, which loses every target in it.  on oct9's chr21, pgrealign targets finds a
+# beta-satellite and an HSat1A array on the p-arm as well as the active array; regions merged the three into
+# one region from 0.47 to 11.31 Mb, over --max-span (10 Mb), so nothing was realigned, where the active
+# array alone anchors in 499 kb.  chr22's six arrays other than its active one merged the same way, into
+# one region of 10.48 Mb.
+# which of them is realigned goes by score, which for the arrays pgrealign targets finds is the haplotype
+# sequence that goes around the array (centrolign_arrays).  the rule before, to leave out the target whose
+# own region held the most reference beyond it, kept 36 of the 62 arrays found in oct9, but left out the
+# active arrays of chr5, chr15 and chr22 for arrays of 247-312 kb next to them, as an active array's
+# anchors are rarely close to it, and chose between chr3's on 10 bp (454 against 444).  by score, 36 are
+# kept too, with an active array among them on each of the eight chromosomes where arrays would share a
+# region.  neither the length nor the share of haplotypes that go around (pgrealign targets' score) does that:
+# both keep chr21's HSat1A array (836 kb, 0.96) over its active one (488 kb, 0.87), which by haplotype
+# sequence is the larger (582 Mb against 360 Mb)
 def regions_one_target_each(regions_call, targets_path, contig, work_dir, out_path):
     """ pgrealign regions for the targets of the BED targets_path on contig, as regions_call(bed_path,
-    out_path) makes them, but with no region holding more than one target.  while some region holds
-    several, the target of each such region whose own region (anchored alone) holds the most reference
-    beyond it, or that cannot be anchored alone, is left out, and the rest are anchored again.  returns
-    the last call's summary, with every target of the contig in its count, and the ones left out under
-    left_out ([id, why]) and in its status counts (as left_out) """
+    out_path) makes them, but with no region holding more than one target.  when some region would hold
+    several, the targets are taken one at a time, the highest score first (the longest first, if a target
+    of the contig has no score; between equals the longer, then the earlier in the BED), and a target is
+    left out when it would share a region with those taken before it.  returns the summary of the regions
+    made, with every target of the contig in its count, and the ones left out under left_out ([id, why])
+    and in its status counts (as left_out) """
     targets = [t for t in read_target_bed(targets_path) if t[0] == contig]
-    order = {t[3]: i for i, t in enumerate(targets)}
-    beyond = {}     # id -> bp of reference its own region holds beyond it, or None when it is too_long alone
-    def own_region(target_id):
-        if target_id not in beyond:
-            i = order[target_id]
-            solo_bed_path = os.path.join(work_dir, '{}.target{}.bed'.format(contig, i))
-            solo_out_path = os.path.join(work_dir, '{}.target{}.regions.tsv.gz'.format(contig, i))
-            write_target_bed([targets[i]], solo_bed_path)
-            regions_call(solo_bed_path, solo_out_path)
-            rows = [row for row in read_region_rows(solo_out_path) if row['status'] == 'ok']
-            beyond[target_id] = int(rows[0]['span']) - (targets[i][2] - targets[i][1]) if rows else None
-        return beyond[target_id]
+    def shared_targets(regions_path):
+        return [row['targets'].split(',') for row in read_region_rows(regions_path) if ',' in row['targets']]
 
-    kept = list(targets)
+    bed_path = os.path.join(work_dir, '{}.targets.bed'.format(contig))
+    write_target_bed(targets, bed_path)
+    result = regions_call(bed_path, out_path)
     left_out = []
-    # each attempt but the last leaves a target out, so one target is left by the last at most
-    for attempt in range(max(1, len(targets))):
-        bed_path = os.path.join(work_dir, '{}.targets{}.bed'.format(contig, attempt))
-        write_target_bed(kept, bed_path)
-        result = regions_call(bed_path, out_path)
-        shared = [row['targets'].split(',') for row in read_region_rows(out_path) if ',' in row['targets']]
-        if not shared:
-            break
-        drop = []
-        for ids in shared:
-            # the worst anchored: too_long alone first, then the most reference beyond it, and the latest
-            # in the BED between equals
-            worst = max(ids, key=lambda target_id: (own_region(target_id) is None, own_region(target_id) or 0,
-                                                    order[target_id]))
-            drop.append(worst)
-            left_out.append([worst, 'shared a region with {}; {}'.format(
-                ','.join(i for i in ids if i != worst),
-                'too long on its own' if own_region(worst) is None else
-                'its own region holds {} bp beyond it'.format(own_region(worst)))])
-        kept = [t for t in kept if t[3] not in drop]
+    if shared_targets(out_path):
+        scored = all(t[4] is not None for t in targets)
+        kept = []       # indexes into targets, in BED order
+        for i in sorted(range(len(targets)), key=lambda i: (-targets[i][4] if scored else 0,
+                                                            targets[i][1] - targets[i][2], i)):
+            taken = sorted(kept + [i])
+            taken_bed_path = os.path.join(work_dir, '{}.targets{}.bed'.format(contig, i))
+            taken_out_path = os.path.join(work_dir, '{}.targets{}.regions.tsv.gz'.format(contig, i))
+            write_target_bed([targets[k] for k in taken], taken_bed_path)
+            taken_result = regions_call(taken_bed_path, taken_out_path)
+            # those taken before share no region, so a region with several targets has this one
+            shared = set(target_id for ids in shared_targets(taken_out_path) for target_id in ids)
+            if shared:
+                left_out.append([targets[i][3], 'would share a region with {}'.format(
+                    ','.join(targets[k][3] for k in kept if targets[k][3] in shared))])
+            else:
+                kept, result = taken, taken_result
+                shutil.copyfile(taken_out_path, out_path)
     result['targets'] = len(targets)
     if left_out:
         result['left_out'] = left_out
@@ -2753,9 +2766,11 @@ def centrolign_arrays(job, options, config, vg_path, vg_id):
                                '--min-length', str(min_length), '--gap', str(gap), '--min-score', str(min_score),
                                '--min-single-copy', str(min_single_copy), '-t', str(job.cores),
                                '-o', bed_path)['by_target']
-    else:
-        open(bed_path, 'w').close()
     arrays = [t for t in found if t['status'] == 'kept']
+    # pgrealign's BED again, with a score for each array: the bp of the runs of the haplotypes that go
+    # around it, which is the sequence the graph leaves unaligned there.  where two arrays would share a
+    # region, the one with the higher score is realigned (regions_one_target_each)
+    write_target_bed([(a['chrom'], a['start'], a['end'], a['id'], a['run_bp']) for a in arrays], bed_path)
     RealtimeLogger.info('centrolign {}: found {} arrays, {} bp, on {}: {}{}'.format(
         chrom, len(arrays), sum(a['length'] for a in arrays), ', '.join(contigs) or 'no contig',
         ', '.join('{chrom}:{start}-{end} (score {score:.2f}, single-copy {single_copy:.4f})'.format(**a)
