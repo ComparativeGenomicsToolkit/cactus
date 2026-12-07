@@ -13,6 +13,7 @@ Please cite the [Minigraph-Cactus paper](https://doi.org/10.1038/s41587-023-0179
 * [VCF Output](#vcf-output)
 * [Graph Reference Paths (--gref)](#graph-reference-paths---gref)
 * [Realigning Tandem Repeats (--pgrealign)](#realigning-tandem-repeats---pgrealign)
+* [Realigning Centromeres (--centrolign)](#realigning-centromeres---centrolign)
 * [Output](#output)
 * [Patching Assemblies (cactus-panpatch)](#patching-assemblies-cactus-panpatch)
 * [Advanced Configuration](#advanced-configuration)
@@ -498,6 +499,29 @@ Things to know:
 * realign's limits are sizes of the alignment, not of the machine, so the same regions are realigned the same way whatever the machine and its memory. Each chromosome's alignments run in a job of their own, which asks for the memory, cores and time that pgrealign's plan of them gives: memory for twice its largest region (up to about 125 GiB for human graphs), or as much of that as `--maxMemory` allows, and as many of `--indexCores` as its regions keep busy within it. The run stops if `--maxMemory` does not allow for the largest region.
 * Clipping can come out slightly differently, as it judges sequence aligned by the nodes it shares with the minigraph paths, which realignment changes.
 * It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options, and it has not been tried with `--collapse`.
+
+### Realigning Centromeres (`--centrolign`)
+
+**Experimental.** [centrolign](https://github.com/jeizenga/centrolign) aligns megabase-scale tandem arrays, such as the active α-satellite arrays of centromeres, which Minigraph-Cactus leaves largely unaligned. `--centrolign` runs it on each chromosome graph that `cactus-align` wrote, before the join's full phase: [pgrealign](https://github.com/benedictpaten/pgrealign) finds each haplotype's copy of an array, centrolign aligns the copies, in groups of similar haplotypes, and the array's nodes are replaced with the graphs centrolign made. Every path spells the same sequence afterwards.
+
+```
+cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 --centrolign
+```
+
+The arrays are intervals on the first `--reference`:
+
+* `--centrolign` alone finds the tandem arrays of each chromosome that its graph leaves unaligned: those whose haplotypes go around the reference on sequence that no other haplotype has.
+* `--centrolign <BED>` takes the intervals from a BED instead. Its contigs are named as the contig field of the reference's path names (`chr12` for `CHM13#0#chr12`).
+
+Things to know:
+
+* The realigned haplotypes, other than the reference, are in the full graph only: clipping removes them from the clip and filter graphs.
+* With `--pgrealign` too, pgrealign runs first and leaves the `--centrolign` intervals to centrolign.
+* Each array is realigned in a region of its own. Where two arrays' regions would overlap, or a haplotype goes straight from one into the other, only one of them is realigned: the one where the graph leaves the most haplotype sequence unaligned. With a BED, it is the one with the higher score in the BED's fifth column, or the longer one when an interval has no score. The others are listed in the chromosome's `summary.json`.
+* `--centrolignMaxGroup N` sets the most haplotypes of an array that are aligned together, in one centrolign job (default 128; 0 for no limit). Haplotypes in different groups are not aligned to each other, so larger groups align more of the array, but a job's time and memory grow with its group.
+* `<outName>.stats/` gets a `centrolign-stats.tsv`, with one row per chromosome, and a `centrolign.<chrom>.tar.gz` of each chromosome's reports.
+* Its parameters are the `centrolign` attributes of `<graphmap_join>` in the [config](../src/cactus/cactus_progressive_config.xml), which describes each.
+* It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options.
 
 ### Haplotype Sampling Instead of Filtering (NEW)
 
