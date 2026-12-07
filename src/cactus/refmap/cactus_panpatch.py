@@ -446,7 +446,7 @@ def disable_pangenome_outputs(options):
     for opt in ['gfa', 'unchopped_gfa', 'gbz', 'xg', 'odgi', 'viz', 'draw', 'chrom_og',
                 'vcf', 'giraffe', 'lrGiraffe', 'haplo', 'snarlStats', 'panacus']:
         setattr(options, opt, [])
-    options.gref = None
+    options.gref = []
     options.vcfL = None
     # with no whole-genome output left, nothing downstream of the "full" phase is needed
     options.clip = None
@@ -454,7 +454,7 @@ def disable_pangenome_outputs(options):
     # these two are the only reason graphmap-join would still build a whole-genome gbz (it needs a
     # reference fasta to normalize a VCF with, and checks the config rather than --vcf)
     options.vcfbub = 0
-    options.vcfwave = False
+    options.vcfwave = []
     assert options.chrom_vg == ['full']
 
 def read_seqfile(seqfile_path, graph_event, dot_haplotypes):
