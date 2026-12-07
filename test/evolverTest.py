@@ -824,7 +824,7 @@ class TestCase(unittest.TestCase):
         if collapse:
             cactus_pangenome_cmd += ['--collapse']
         if gref:
-            cactus_pangenome_cmd += ['--gref', gref]
+            cactus_pangenome_cmd += ['--gref'] + ([gref] if isinstance(gref, str) else list(gref))
         if vcfL is not None:
             cactus_pangenome_cmd += ['--vcfL', str(vcfL)]
         if extend:
@@ -1452,6 +1452,17 @@ class TestCase(unittest.TestCase):
             num_lines = int(subprocess.check_output(
                 'gzip -dc {} | wc -l'.format(gref_segs_path), shell=True).strip())
             self.assertGreater(num_lines, 1)
+
+            # with --gref full clip the paths are computed on the full graph, and the clip graph gets
+            # them cut down to what clipping left: the same coordinates in both graphs
+            if expect_gref is not True and 'full' in expect_gref:
+                full_gref_gbz_path = os.path.join(join_path, 'yeast.full.gref.gbz')
+                self.assertTrue(os.path.exists(full_gref_gbz_path))
+                self.assertTrue(os.path.exists(os.path.join(join_path, 'yeast.full.gref.gfa.gz')))
+                # no --vcf full, so no gref VCF of the full graph either
+                self.assertFalse(os.path.exists(os.path.join(join_path, 'yeast.full.gref.vcf.gz')))
+                self._check_gref_projection(full_gref_gbz_path, gref_gbz_path,
+                                            [gref_raw_vcf_path, gref_bub_vcf_path], 'gref_S288C')
 
         if vcfL is not None:
             # --vcfL only ever ADDS VCFs: everything checked above must still be there
@@ -2557,6 +2568,206 @@ class TestCase(unittest.TestCase):
                     sample, sum(len(node_seq[node]) for node in path),
                     ''.join('>' + node for node in path)))
 
+    def _write_gref_projection_gfas(self, full_gfa_path, clip_gfa_path, bad_clip_gfa_path=None):
+        """ write a small full graph, and a clip graph that is a subgraph of it, for --gref full clip
+
+        REF  >1>2>4>6>8>10
+        H1   >1>3>4>5>13>14>18>19>21>6>8>10   insertion A, 5 13 14 18 19 21 ...
+        H4   >1>2>4>5>13>14>20>19>21>6>8>10   ... and again with 20 for 18: a site inside it
+        H2   >1>2>4>6>7>15>16>23>8>10         insertion B, 7 15 16 23 ...
+        H5   >1>2>4>6>7>17>16>23>8>10         ... and again with 17 for 15
+        H3   >1>2>4<12<11>6>8>10              insertion C, inverted
+
+        each insertion becomes a gref fragment.  the clip graph loses node 5, so A's fragment keeps
+        its last 90 bp, which hold its site; node 23, so B's keeps its first 60 bp, which hold its
+        site, and its VCF contig is longer than the piece; and the edge between 11 and 12, so C's is
+        cut in two pieces that touch.  bad_clip_gfa_path gets the clip graph with one base of node
+        13 changed, which is no subgraph of the full graph
+        """
+        import random
+        rand = random.Random(29)
+        def seq(length):
+            return ''.join(rand.choice('ACGT') for _ in range(length))
+        node_seq = {1: seq(200), 2: 'A', 3: 'C', 4: seq(100), 5: seq(20), 13: seq(20), 14: seq(20),
+                    18: seq(10), 20: seq(10), 19: seq(20), 21: seq(20), 6: seq(100), 7: seq(20),
+                    15: seq(20), 17: seq(20), 16: seq(20), 23: seq(20), 8: seq(100), 10: seq(200),
+                    11: seq(30), 12: seq(30)}
+        walks = [('REF', '>1>2>4>6>8>10'),
+                 ('H1', '>1>3>4>5>13>14>18>19>21>6>8>10'),
+                 ('H4', '>1>2>4>5>13>14>20>19>21>6>8>10'),
+                 ('H2', '>1>2>4>6>7>15>16>23>8>10'),
+                 ('H5', '>1>2>4>6>7>17>16>23>8>10'),
+                 ('H3', '>1>2>4<12<11>6>8>10')]
+        def steps(walk):
+            return [(o == '>', int(n)) for o, n in re.findall(r'([<>])(\d+)', walk)]
+        def edge(step1, step2):
+            # the sides it joins, as (node, is the end side)
+            return tuple(sorted([(step1[1], step1[0]), (step2[1], not step2[0])]))
+        edges = set(edge(a, b) for _, walk in walks for a, b in zip(steps(walk), steps(walk)[1:]))
+
+        def write(gfa_path, lost_nodes, lost_edges, changed_node=None):
+            with open(gfa_path, 'w') as gfa_file:
+                gfa_file.write('H\tVN:Z:1.1\tRS:Z:REF\n')
+                for node, node_str in sorted(node_seq.items()):
+                    if node not in lost_nodes:
+                        if node == changed_node:
+                            node_str = ('C' if node_str[0] != 'C' else 'G') + node_str[1:]
+                        gfa_file.write('S\t{}\t{}\n'.format(node, node_str))
+                for (n1, end1), (n2, end2) in sorted(edges):
+                    if n1 not in lost_nodes and n2 not in lost_nodes and ((n1, end1), (n2, end2)) not in lost_edges:
+                        # leave n1 by the side named and enter n2 by the other
+                        gfa_file.write('L\t{}\t{}\t{}\t{}\t0M\n'.format(n1, '+' if end1 else '-',
+                                                                       n2, '-' if end2 else '+'))
+                # cut each walk where it loses a node or edge, as clip-vg does
+                for sample, walk in walks:
+                    pieces, pos = [[0, []]], 0
+                    for step in steps(walk):
+                        if step[1] in lost_nodes:
+                            pieces.append([pos + len(node_seq[step[1]]), []])
+                        else:
+                            if pieces[-1][1] and edge(pieces[-1][1][-1], step) in lost_edges:
+                                pieces.append([pos, []])
+                            pieces[-1][1].append(step)
+                        pos += len(node_seq[step[1]])
+                    for start, piece in pieces:
+                        if piece:
+                            gfa_file.write('W\t{}\t{}\tchr1\t{}\t{}\t{}\n'.format(
+                                sample, 0 if sample == 'REF' else 1, start,
+                                start + sum(len(node_seq[n]) for _, n in piece),
+                                ''.join(('>' if fwd else '<') + str(n) for fwd, n in piece)))
+
+        lost_edges = set([edge((True, 11), (True, 12))])
+        write(full_gfa_path, set(), set())
+        write(clip_gfa_path, set([5, 23]), lost_edges)
+        if bad_clip_gfa_path:
+            write(bad_clip_gfa_path, set([5, 23]), lost_edges, changed_node=13)
+
+    def _gref_sequences(self, graph_path, gref_sample):
+        """ {(contig, start): sequence} of the gref paths in a graph, start being the offset of a
+        piece of a path that was cut down to the graph (its subrange), and 0 for a whole one """
+        fasta = subprocess.check_output(['vg', 'paths', '-x', graph_path, '-F', '-S', gref_sample]).decode('utf-8')
+        chunks, name = {}, None
+        for line in fasta.split('\n'):
+            if line.startswith('>'):
+                name = line[1:].split()[0]
+                chunks[name] = []
+            elif line.strip():
+                chunks[name].append(line.strip())
+        name_re = re.compile(r'^{}#\d+#(.+?)(?:\[(\d+)(?:-\d+)?\])?$'.format(re.escape(gref_sample)))
+        sequences = {}
+        for name, name_chunks in chunks.items():
+            match = name_re.match(name)
+            self.assertIsNotNone(match, 'unexpected gref path name {}'.format(name))
+            sequences[(match.group(1), int(match.group(2) or 0))] = ''.join(name_chunks)
+        return sequences
+
+    def _check_gref_projection(self, source_graph, target_graph, target_vcfs, gref_sample):
+        """ check the gref paths of target_graph, cut down from those of source_graph (--gref with
+        several types): every piece is the source path's sequence at its offset, no two pieces of
+        a contig overlap, and the target's gref VCFs are in the source's coordinates -- every REF
+        is the source contig's sequence at its POS, and every ##contig the source contig's length.
+        returns the number of pieces """
+        whole = {}
+        for (contig, start), sequence in self._gref_sequences(source_graph, gref_sample).items():
+            # the paths are whole in the graph they were computed on
+            self.assertEqual(start, 0)
+            whole[contig] = sequence
+        pieces = self._gref_sequences(target_graph, gref_sample)
+        self.assertGreater(len(pieces), 0)
+        piece_end = {}
+        for (contig, start), sequence in sorted(pieces.items()):
+            self.assertIn(contig, whole)
+            self.assertEqual(whole[contig][start:start + len(sequence)], sequence,
+                             'gref piece {}[{}] is not the source contig\'s sequence there'.format(contig, start))
+            self.assertGreaterEqual(start, piece_end.get(contig, 0))
+            piece_end[contig] = start + len(sequence)
+        for vcf_path in target_vcfs:
+            rows = subprocess.check_output(['bcftools', 'query', '-f', '%CHROM\\t%POS\\t%REF\\n', vcf_path]).decode('utf-8')
+            for row in rows.split('\n'):
+                if row:
+                    chrom, pos, ref = row.split('\t')
+                    self.assertEqual(whole[chrom][int(pos) - 1:int(pos) - 1 + len(ref)], ref,
+                                     '{}: REF at {}:{} is not the source gref sequence'.format(vcf_path, chrom, pos))
+            header = subprocess.check_output(['bcftools', 'view', '-h', vcf_path]).decode('utf-8')
+            for match in re.finditer(r'##contig=<ID=([^,>]+),length=(\d+)>', header):
+                self.assertEqual(int(match.group(2)), len(whole[match.group(1)]),
+                                 '{}: ##contig {} does not have the source length'.format(vcf_path, match.group(1)))
+        return len(pieces)
+
+    def testGrefProjectionLocal(self):
+        """ --gref full clip, in bypass mode on a small full graph and a clip graph cut from it: the
+        clip graph gets the full graph's gref paths cut down to it, in the full graph's coordinates,
+        and --vcfwave clip waves the clip VCFs only.  a clip graph that is not a subgraph of the full
+        graph is refused """
+        binariesMode = 'local'
+        work_dir = os.path.join(self.tempDir, 'gref-projection')
+        os.makedirs(work_dir)
+        full_vg_path = os.path.join(work_dir, 'chr1.full.vg')
+        clip_vg_path = os.path.join(work_dir, 'chr1.vg')
+        bad_dir = os.path.join(work_dir, 'bad')
+        os.makedirs(bad_dir)
+        bad_clip_vg_path = os.path.join(bad_dir, 'chr1.vg')
+        gfa_paths = [vg_path[:-len('.vg')] + '.gfa' for vg_path in [full_vg_path, clip_vg_path, bad_clip_vg_path]]
+        self._write_gref_projection_gfas(*gfa_paths)
+        for gfa_path, vg_path in zip(gfa_paths, [full_vg_path, clip_vg_path, bad_clip_vg_path]):
+            with open(vg_path, 'wb') as vg_file:
+                subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
+
+        out_dir = os.path.join(work_dir, 'join')
+        join_opts = ['--outName', 'gp', '--reference', 'REF', '--gref', 'full', 'clip',
+                     '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir, '--maxCores', '4']
+        join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref-proj',
+                    '--vgFull', full_vg_path, '--vgClip', clip_vg_path, '--outDir', out_dir,
+                    '--vcf', 'full', 'clip'] + join_opts
+        # see testGrefNestedVcfLocal
+        do_wave = shutil.which('vcfwave') is not None
+        if do_wave:
+            join_cmd += ['--vcfwave', 'clip']
+        subprocess.check_call(join_cmd)
+
+        # each graph type gets its own gref outputs, the clip graph's without a type in the name
+        for name in ['gp.full.gref.gbz', 'gp.gref.gbz', 'gp.full.gref.raw.vcf.gz', 'gp.gref.raw.vcf.gz',
+                     'gp.full.gref.vcf.gz', 'gp.gref.vcf.gz', 'gp.gref.gref-segs.tsv.gz']:
+            self.assertTrue(os.path.exists(os.path.join(out_dir, name)), name)
+        if do_wave:
+            for name in ['gp.wave.vcf.gz', 'gp.gref.wave.vcf.gz']:
+                self.assertTrue(os.path.exists(os.path.join(out_dir, name)), name)
+            for name in ['gp.full.wave.vcf.gz', 'gp.full.gref.wave.vcf.gz']:
+                self.assertFalse(os.path.exists(os.path.join(out_dir, name)), name)
+
+        clip_vcfs = [os.path.join(out_dir, name) for name in ['gp.gref.raw.vcf.gz', 'gp.gref.vcf.gz'] +
+                     (['gp.gref.wave.vcf.gz'] if do_wave else [])]
+        # the reference copy, A's last 90 bp, B's first 60 bp and C in two pieces
+        num_pieces = self._check_gref_projection(os.path.join(out_dir, 'gp.full.gref.gbz'),
+                                                 os.path.join(out_dir, 'gp.gref.gbz'), clip_vcfs, 'gref_REF')
+        self.assertEqual(num_pieces, 5)
+
+        # the sites inside A and B are where they are in the full graph's VCF, and B's contig keeps
+        # the length it has there, although the clip graph's piece of it is shorter
+        def alt_records(vcf_name):
+            return set(subprocess.check_output(
+                ['bcftools', 'query', '-f', '%CHROM\\t%POS\\t%REF\\t%ALT\\n', '-i', 'CHROM~"_alt"',
+                 os.path.join(out_dir, vcf_name)]).decode('utf-8').strip().split('\n'))
+        full_alt_records = alt_records('gp.full.gref.raw.vcf.gz')
+        self.assertEqual(len(full_alt_records), 2)
+        self.assertEqual(alt_records('gp.gref.raw.vcf.gz'), full_alt_records)
+        def contig_lengths(vcf_name):
+            header = subprocess.check_output(['bcftools', 'view', '-h', os.path.join(out_dir, vcf_name)]).decode('utf-8')
+            return dict(re.findall(r'##contig=<ID=([^,>]+),length=(\d+)>', header))
+        self.assertEqual(contig_lengths('gp.gref.raw.vcf.gz'), contig_lengths('gp.full.gref.raw.vcf.gz'))
+
+        # the gref gbz of the clip graph keeps its pieces reference-sense, so it can be deconstructed
+        subprocess.check_call(['vg', 'deconstruct', os.path.join(out_dir, 'gp.gref.gbz'),
+                               '-P', 'gref_REF', '-C', '-a'], stdout=subprocess.DEVNULL)
+
+        # a clip graph with one base changed is no subgraph of the full graph, and must be refused
+        # rather than given paths that spell the wrong sequence
+        bad_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref-proj-bad',
+                   '--vgFull', full_vg_path, '--vgClip', bad_clip_vg_path,
+                   '--outDir', os.path.join(work_dir, 'bad-join')] + join_opts
+        with self.assertRaises(subprocess.CalledProcessError):
+            subprocess.check_call(bad_cmd)
+
     def _vcf_contigs_with_records(self, vcf_path):
         """ the set of CHROMs that actually carry at least one record """
         query = subprocess.check_output('bcftools query -f "%CHROM\\n" {}'.format(vcf_path), shell=True)
@@ -2588,8 +2799,9 @@ class TestCase(unittest.TestCase):
             join_cmd += ['--vcfwave']
         subprocess.check_call(join_cmd)
 
-        raw_path = os.path.join(out_dir, 'gt.gref.raw.vcf.gz')
-        bub_path = os.path.join(out_dir, 'gt.gref.vcf.gz')
+        # the gref outputs carry their graph type, as the VCFs do: full, here
+        raw_path = os.path.join(out_dir, 'gt.full.gref.raw.vcf.gz')
+        bub_path = os.path.join(out_dir, 'gt.full.gref.vcf.gz')
 
         # guard the fixture itself: if this graph ever stops putting a gref fragment below the top
         # level, the test still passes everything below while covering nothing.  vg counts LV
@@ -2619,7 +2831,7 @@ class TestCase(unittest.TestCase):
         self.assertTrue(any(contig.endswith('_alt') for contig in raw_contigs))
         self.assertEqual(self._vcf_contigs_with_records(bub_path), raw_contigs)
         if do_wave:
-            self.assertEqual(self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.gref.wave.vcf.gz')),
+            self.assertEqual(self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.full.gref.wave.vcf.gz')),
                              raw_contigs)
 
         # every reference contig in the ordinary VCF must survive into the gref VCF: the gref cover
@@ -2629,7 +2841,7 @@ class TestCase(unittest.TestCase):
 
         # the gref gbz has to keep the gref sample reference-sense, or it cannot be deconstructed
         # against the very sample its own VCF is built on
-        subprocess.check_call(['vg', 'deconstruct', os.path.join(out_dir, 'gt.gref.gbz'),
+        subprocess.check_call(['vg', 'deconstruct', os.path.join(out_dir, 'gt.full.gref.gbz'),
                                '-P', 'gref_REF', '-C', '-a'], stdout=subprocess.DEVNULL)
 
     def _test_vg_bypass(self, binariesMode):
@@ -2900,10 +3112,10 @@ class TestCase(unittest.TestCase):
         pruneOtherContigs> took off the other chromosomes) that the separation pass later cuts down,
         so the walks GAF has to match that graph and not the cut-down one. """
         name = "local"
-        self._run_yeast_pangenome(name, mgSplit=True, gref='clip', vcfL=0.95, zipWalks='gaf')
+        self._run_yeast_pangenome(name, mgSplit=True, gref=['full', 'clip'], vcfL=0.95, zipWalks='gaf')
 
         # check the output
-        self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=True, expect_unchopped_gfa=True, expect_gref=True, vcfL=0.95)
+        self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=True, expect_unchopped_gfa=True, expect_gref=['full', 'clip'], vcfL=0.95)
         self._check_pruned_chrom_minigraphs(os.path.join(self.tempDir, 'join'))
         self._check_chrom_zip_output(os.path.join(self.tempDir, 'join'), walks=True)
         mg_dir = os.path.join(self.tempDir, 'join', 'chrom-minigraph')
