@@ -508,7 +508,7 @@ Things to know:
 * The realigned haplotypes, other than the reference, are in the full graph only: clipping removes them from the clip and filter graphs.
 * With `--pgrealign` too, pgrealign runs first and leaves the `--centrolign` intervals to centrolign.
 * Each array is realigned in a region of its own. Where two arrays' regions would overlap, or a haplotype goes straight from one into the other, only one of them is realigned: the one where the graph leaves the most haplotype sequence unaligned. With a BED, it is the one with the higher score in the BED's fifth column, or the longer one when an interval has no score. The others are listed in the chromosome's `summary.json`.
-* `--centrolignMaxGroup N` sets the most haplotypes of an array that are aligned together, in one centrolign job (default 64; 0 for no limit). Haplotypes in different groups are not aligned to each other, so larger groups align more of the array, but a job's time and memory grow with its group.
+* `--centrolignMaxGroup N` sets the most haplotypes of an array that are aligned together, in one centrolign job (default 128; 0 for no limit). Haplotypes in different groups are not aligned to each other, so larger groups align more of the array, but a job's time and memory grow with its group.
 * `<outName>.stats/` gets a `centrolign-stats.tsv`, with one row per chromosome, and a `centrolign.<chrom>.tar.gz` of each chromosome's reports.
 * Its parameters are the `centrolign` attributes of `<graphmap_join>` in the [config](../src/cactus/cactus_progressive_config.xml), which describes each.
 * It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options.

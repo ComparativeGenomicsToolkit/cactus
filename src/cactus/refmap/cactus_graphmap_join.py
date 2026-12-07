@@ -568,7 +568,7 @@ def graphmap_join_options(parser):
     parser.add_argument("--centrolignMaxGroup", type=int, default=None,
                         help="[EXPERIMENTAL] The most haplotypes of an array that --centrolign aligns together, in "
                         "one job: larger groups align more haplotypes to each other but need more time and memory. "
-                        "0 for no limit [default from config: centrolignMaxGroup in <graphmap_join>, 64]")
+                        "0 for no limit [default from config: centrolignMaxGroup in <graphmap_join>, 128]")
 
 def graphmap_join_defaults(options):
     """ fill in the graphmap-join option defaults for tools (ie cactus-panpatch) that run the join
@@ -2576,7 +2576,14 @@ def neighbor_joining(names, dist):
 # active array (420 haplotypes) in 29 groups, 7% of its pairs of haplotypes sharing one, where merging up
 # to 64 leaves 9 groups and 13%.  on the same 240 pairs, agreement with centrolign's own pairwise
 # alignments (F1) went from 0.15 to 0.20 over all pairs, and from 0.58 to 0.55 for the pairs that share a
-# group either way, for 1.4 times the centrolign time
+# group either way, for 1.4 times the centrolign time.
+# the cap (centrolignMaxGroup) is 128 by default.  by that F1 over all pairs of oct9's arrays, the same
+# pairs at each cap: chr21's active array 0.230 at 64, 0.254 at 128 and 0.299 with no cap (one group of
+# 384; 0.091 before centrolign), its longest centrolign job taking 1.4, 8.8 and 31.6 h; chr9's 0.282 at
+# 128 and 0.326 with no cap (0.016 before), in joins of 8.8 and 26.1 h; chr17's HSat3 array 0.261, 0.340
+# and 0.629 (0.175 before).  with no cap a group can need more than twice the memory it asks for, which
+# fails the join: chr19's of 293 alleles (1.1 Gb) ran out at 196 and at 391 GiB, and chr9's of 313 at
+# 189, where chr9's four of 73-125 at a cap of 128 peaked at 38-80 GiB of the 80-142 they asked for
 CENTROLIGN_RARE_K = 31
 CENTROLIGN_RARE_MAX_COUNT = 2
 
@@ -2881,7 +2888,7 @@ def centrolign_vg(job, options, config, vg_path, vg_id, targets_id, max_mem, gfa
     # in a job of its own, sized by it, and replace splices the alignments in after them all.  (the group
     # jobs' follow-on, and not this job's, so that clip_vg, which follows this job, waits for it)
     min_similarity = getOptionalAttrib(join_xml_node, 'centrolignGroupSimilarity', typeFn=float, default=0.2)
-    max_group = getOptionalAttrib(join_xml_node, 'centrolignMaxGroup', typeFn=int, default=64)
+    max_group = getOptionalAttrib(join_xml_node, 'centrolignMaxGroup', typeFn=int, default=128)
     max_group_bp = getOptionalAttrib(join_xml_node, 'centrolignMaxGroupBp', typeFn=int, default=0)
     region_root_job = Job()
     job.addChild(region_root_job)

@@ -723,7 +723,7 @@
 		 centrolignExtractOptions="--max-internal-bp 10000000 --allow-inversions --exit-edges --keep-fragments --trim-shared 0.5"
 		 centrolignTrimMargin="20000"
 		 centrolignGroupSimilarity="0.2"
-		 centrolignMaxGroup="64"
+		 centrolignMaxGroup="128"
 		 centrolignMaxGroupBp="0"
 		 centrolignOptions=""
 		 centrolignVerify="1"
