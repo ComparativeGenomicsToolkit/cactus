@@ -860,6 +860,42 @@ def concat_global_files(job, file_ids, output_path, delete=True):
 # worst case is a 1.7 GB input, i.e. it is the fixed cost showing through rather than a slow rate.
 CHAIN_SECS_PER_GB = 400
 
+# Memory for the same pipeline: bytes per byte of input paf, plus bytes per base of the paf's query sequences.
+#
+# The paf: paffy chain and paffy tile each hold every record, one feeding the other.  Sampling the resident
+# memory of the whole pipeline (which is what a batch system limits; the peak cactus logs is that of its
+# largest process) gave 2.2 - 2.8 bytes per byte of paf on real vertebrate alignments, at about 1 KB a record,
+# and 3.5 - 5.0 on synthetic records of 330 down to 145 bytes.
+#
+# The query sequences: paffy tile keeps a 16-bit count for every base of every query sequence in its input
+# (get_alignment_count_array), however few the alignments.  That is 0.5 Gi for a human chr1 and 8.8 Gi for a
+# paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
+# five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.3 and 4.7 Gb of
+# queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
+# resident only where alignments touch them, 15 - 66% of them on alignments of those genomes and all of them
+# on dense ones, so this term is a ceiling.
+CHAIN_MEM_PER_PAF_BYTE = 4
+CHAIN_MEM_PER_QUERY_BASE = 2
+
+
+def paf_query_bases(paf_path):
+    """ The total length of the query sequences in the paf at paf_path, each sequence counted once.
+
+    A pass over the file, at 1 - 2 s per GB. """
+    query_lengths = {}
+    with open(paf_path, 'rb') as paf_file:
+        for line in paf_file:
+            toks = line.split(b'\t', 2)
+            if len(toks) > 2:
+                query_lengths[toks[0]] = int(toks[1])
+    return sum(query_lengths.values())
+
+
+def chain_memory(paf_path):
+    """ Memory for a chain_tile_trim_filter_one_contig job on the paf at paf_path """
+    return cactus_clamp_memory(CHAIN_MEM_PER_PAF_BYTE * os.path.getsize(paf_path) +
+                               CHAIN_MEM_PER_QUERY_BASE * paf_query_bases(paf_path))
+
 
 def chain_alignments(job, alignment_files, alignment_names, reference_event_name, params,
                      include_inverted_alignments=True, total_sequence_size=0, delete_inputs=True):
@@ -885,11 +921,12 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
 
     if merged_size <= chain_split_min_size:
         # Small input: run the full pipeline in a single job, no split overhead
+        merged_memory = chain_memory(merged_path)
         merged_file_id = job.fileStore.writeGlobalFile(merged_path)
         return job.addChildJobFn(
             chain_tile_trim_filter_one_contig, merged_file_id, reference_event_name, params,
             disk=4 * merged_size,
-            memory=cactus_clamp_memory(4 * merged_size),
+            memory=merged_memory,
             walltime=cactus_walltime(CHAIN_SECS_PER_GB * merged_size / 1e9, io_bytes=2 * merged_size)
         ).rv()
 
@@ -908,11 +945,12 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
     processed_rvs = []
     for split_path in split_paths:
         split_size = os.path.getsize(split_path)
+        split_memory = chain_memory(split_path)
         split_file_id = job.fileStore.writeGlobalFile(split_path)
         processed_rvs.append(
             job.addChildJobFn(chain_tile_trim_filter_one_contig, split_file_id, reference_event_name, params,
                               disk=4 * split_size,
-                              memory=cactus_clamp_memory(4 * split_size),
+                              memory=split_memory,
                               walltime=cactus_walltime(CHAIN_SECS_PER_GB * split_size / 1e9,
                                                        io_bytes=2 * split_size)).rv()
         )
