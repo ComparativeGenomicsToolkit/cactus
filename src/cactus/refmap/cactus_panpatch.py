@@ -446,7 +446,7 @@ def disable_pangenome_outputs(options):
     for opt in ['gfa', 'unchopped_gfa', 'gbz', 'xg', 'odgi', 'viz', 'draw', 'chrom_og',
                 'vcf', 'giraffe', 'lrGiraffe', 'haplo', 'snarlStats', 'panacus']:
         setattr(options, opt, [])
-    options.gref = []
+    options.gref = None
     options.vcfL = None
     # with no whole-genome output left, nothing downstream of the "full" phase is needed
     options.clip = None
