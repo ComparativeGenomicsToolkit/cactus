@@ -181,7 +181,9 @@ class ChainMemoryTest(unittest.TestCase):
                         self.ALN_LEN, self.ALN_LEN, 255, 'AS:i:900', 'cg:Z:{}='.format(self.ALN_LEN)]) + '\n')
         params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
         if split:
+            # split whatever the size: a file for each contig of 10 Mb or more, the shorter ones in files of up to 10 Mb
             params.find('blast').set('chainSplitMinSize', '0')
+            params.find('blast').set('chainContigGroupSize', '10000000')
         job = self.Job(self.work_dir)
         chain_alignments(job, [paf_path], ['Anc0-Q_vs_T'], 'Anc0', params,
                          include_inverted_alignments=include_inverted, delete_inputs=False)

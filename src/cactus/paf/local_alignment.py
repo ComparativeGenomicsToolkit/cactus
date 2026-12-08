@@ -864,16 +864,16 @@ CHAIN_SECS_PER_GB = 400
 #
 # The paf: paffy chain and paffy tile each hold every record, one feeding the other.  Sampling the resident
 # memory of the whole pipeline (which is what a batch system limits; the peak cactus logs is that of its
-# largest process) gave 2.2 - 2.8 bytes per byte of paf on real vertebrate alignments, at about 1 KB a record,
-# and 3.5 - 5.0 on synthetic records of 330 down to 145 bytes.
+# largest process) gave 2.8 - 3.8 bytes per byte of paf on alignments of vertebrate genomes as the aligner
+# writes them, at 240 - 340 bytes a record, and 5.0 on synthetic records of 145 bytes.
 #
 # The query sequences: paffy tile keeps a 16-bit count for every base of every query sequence in its input
 # (get_alignment_count_array), however few the alignments.  That is 0.5 Gi for a human chr1 and 8.8 Gi for a
 # paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
 # five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.3 and 4.7 Gb of
 # queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
-# resident only where alignments touch them, 15 - 66% of them on alignments of those genomes and all of them
-# on dense ones, so this term is a ceiling.
+# resident only where alignments touch them, which was from 40% of them to all of them on such alignments, so
+# this term is a ceiling that is often reached.
 CHAIN_MEM_PER_PAF_BYTE = 4
 CHAIN_MEM_PER_QUERY_BASE = 2
 
