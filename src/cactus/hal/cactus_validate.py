@@ -54,6 +54,7 @@ from cactus.preprocessor.checkPreprocessedSequence import sequence_checksum
 from cactus.progressive.cactus_prepare import human2bytesN
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.progressive.seqFile import SeqFile
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import cactus_call
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
@@ -712,7 +713,7 @@ def validate_one(job, hal_id, seq_source, source, genome, pangenome, options):
 
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
 
     parser.add_argument("seqFile", help="Seq file the alignment was built from")
     parser.add_argument("halFile", help="HAL file to check")

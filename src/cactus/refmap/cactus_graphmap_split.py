@@ -17,6 +17,7 @@ from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
@@ -50,7 +51,7 @@ from sonLib.nxnewick import NXNewick
 from sonLib.bioio import getTempDirectory, getTempFile, catFiles
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file (gzipped fastas supported)")

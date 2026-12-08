@@ -37,6 +37,7 @@ from collections import defaultdict, Counter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
@@ -380,7 +381,7 @@ CAT_STATS_SECS = 600
 
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("--vg", required=False, nargs='+', default=None, help = "Input vg files (PackedGraph or HashGraph format)")

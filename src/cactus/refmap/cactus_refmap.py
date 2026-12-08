@@ -36,6 +36,7 @@ from cactus.refmap import paf_to_lastz
 from cactus.refmap import fasta_preprocessing
 from cactus.refmap import apply_dipcall_bed_filter
 
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import makeURL
 from cactus.shared.common import cactus_call
@@ -254,7 +255,7 @@ def map_a_to_b(job, a, b, dipcall_filter):
 ## main fxn and interface:
 
 def get_options():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
     # addCactusWorkflowOptions(parser)
     

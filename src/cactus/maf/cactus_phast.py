@@ -25,6 +25,7 @@ import timeit
 import xml.etree.ElementTree as ET
 from urllib.parse import urlparse, unquote
 
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
@@ -81,7 +82,7 @@ PHYLOP_SECS_PER_MB = 100
 
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("inMaf", help="Input alignment as produced by cactus-hal2maf. "

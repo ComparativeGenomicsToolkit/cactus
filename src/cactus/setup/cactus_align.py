@@ -15,6 +15,7 @@ import time
 import multiprocessing
 from operator import itemgetter
 
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.pipeline.cactus_workflow import cactus_cons_with_resources
 from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_ancestor_scaled_tree
@@ -78,7 +79,7 @@ FILTER_PAF_SECS_PER_GB = 95
 HAL2VG_SECS_PER_GB = 600
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file (or chromfile with --batch)")
@@ -659,7 +660,7 @@ def main_batch():
           could be ported to Terra
     cons: less efficient use of resources
     """
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("chromFile", help = "chroms file")

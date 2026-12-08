@@ -32,6 +32,10 @@ except:
     has_s3 = False
 
 from urllib.parse import urlparse, quote
+from argparse import ArgumentDefaultsHelpFormatter
+from importlib.metadata import PackageNotFoundError, version
+
+from configargparse import ArgParser
 from datetime import datetime
 
 from toil.statsAndLogging import logger
@@ -357,9 +361,22 @@ def cactus_walltime(seconds=WALLTIME_COORDINATION, io_bytes=0):
         estimate = min(estimate, max_walltime)
     return int(math.ceil(estimate))
 
+def cactus_argument_parser():
+    """Get Toil workflow options while reporting the Cactus distribution version."""
+    parser = ArgParser(formatter_class=ArgumentDefaultsHelpFormatter,
+                       conflict_handler="resolve")
+    Job.Runner.addToilOptions(parser)
+    try:
+        cactus_version = version("Cactus")
+    except PackageNotFoundError:
+        cactus_version = cactus_commit
+    parser.add_argument("--version", action="version", version=cactus_version)
+    return parser
+
+
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser
-    (Job.Runner.getDefaultArgumentParser).  Call this right after creating the parser. """
+    (cactus_argument_parser).  Call this right after creating the parser. """
     parser.add_argument("--walltimeFactor", type=float, default=WALLTIME_FACTOR,
                         help="Multiply every per-job walltime Cactus estimates by this factor. "
                              "Raise it if jobs are being killed for running over their time; 0 "

@@ -23,6 +23,7 @@ from operator import itemgetter
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.progressive.progressive_decomposition import compute_outgroups, get_subtree, check_branch_lengths
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import cactusRootPath
 from cactus.shared.common import enableDumpStack, setupBinaries
 from cactus.shared.common import importSingularityImage
@@ -103,7 +104,7 @@ def main_toil():
 def main(toil_mode=False):
     parser = ArgumentParser()
     if toil_mode:
-        parser = Job.Runner.getDefaultArgumentParser()
+        parser = cactus_argument_parser()
         add_cactus_toil_options(parser)
         parser.add_argument("--latest", dest="latest", action="store_true",
                             help="Use the latest version of the docker container "
@@ -1347,7 +1348,7 @@ def toil_call_hal_append_subtrees(job, options, mc_tree, og_map, root_name, root
 def main_hal2fasta():
     """ cli wrapper for hal2fasta so that cactus-perpare can send it to slurm consistently with other
     cactus commands """
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("halFile", help="input HAL file")
@@ -1420,7 +1421,7 @@ def hal2fasta(job, hal_id, hal_path, genome, fa_path):
 
 def main_hal_append_subtrees():
     """ toil wrapper for halAppendSubtree command(s) """
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("tgtFile", help="input HAL file to append to")

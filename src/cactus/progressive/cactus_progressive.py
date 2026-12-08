@@ -14,9 +14,9 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 import timeit
-from argparse import ArgumentParser
 from base64 import b64encode
 
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import cactus_cpu_count, cactus_walltime
 from toil.statsAndLogging import logger
 from toil.statsAndLogging import set_logging_from_options
@@ -391,7 +391,7 @@ def progressive_workflow(job, options, config_node, mc_tree, og_map, input_seq_i
     return hal_export_job.rv()
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file")

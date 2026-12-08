@@ -18,6 +18,7 @@ import shutil
 from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import GZIP_COMPRESS_BYTES_PER_SEC
 from cactus.shared.common import cactusRootPath
@@ -46,7 +47,7 @@ from sonLib.nxnewick import NXNewick
 from sonLib.bioio import getTempDirectory, getTempFile
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", help = "Seq file (will be modified if necessary to include graph Fasta sequence) (or chromfile with --batch)")

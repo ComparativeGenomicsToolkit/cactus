@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.cactus_prepare import human2bytesN
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import importSingularityImage, cactus_walltime, add_cactus_toil_options
 from cactus.shared.common import makeURL
 from cactus.shared.common import normalize_pangenome_name, pangenome_name_sample
@@ -54,7 +55,7 @@ from toil.statsAndLogging import logger, set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
 
     parser.add_argument("seqFile", nargs='?', default=None,

@@ -19,6 +19,7 @@ from toil.statsAndLogging import logger
 from sonLib.bioio import getTempDirectory
 from toil.common import Toil
 from toil.job import Job
+from cactus.shared.common import cactus_argument_parser
 from cactus.shared.common import cactus_call, cactus_walltime, WALLTIME_COORDINATION
 from cactus.shared.common import RoundedJob
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
@@ -565,7 +566,7 @@ def runCactusPreprocessor(outputSequenceDir, configFile, inputSequences, toilDir
         stageWorkflow(outputSequenceDir, ET.parse(options.configFile).getroot(), inputSequences, toil, options=toilOptions)
 
 def main():
-    parser = Job.Runner.getDefaultArgumentParser()
+    parser = cactus_argument_parser()
     add_cactus_toil_options(parser)
     parser.add_argument("inSeqFile", type=str, nargs='?', default=None, help = "Input Seq file")
     parser.add_argument("outSeqFile", type=str, nargs='?', default=None, help = "Output Seq file (ex generated with cactus-prepare)")
