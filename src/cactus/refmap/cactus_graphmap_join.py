@@ -381,22 +381,23 @@ CAT_STATS_SECS = 600
 
 # Memory of the per-chromosome jobs, as (fixed bytes, multiple of the chromosome's input vg): the
 # graph cactus-align wrote, which sizes every phase's job (see vg_memory).  Measured from the peak
-# each command reports (/usr/bin/time's largest process, times the summed-to-largest ratio of its pipe:
-# 1.17 for the clip phase's clip-vg pipe and 1.37 for the filter phase's vg clip pipe, measured on
-# 30-genome chr1, and 1.0 for the full phase's) in the 18,000 per-chromosome jobs of 88 runs: 71 of
-# the 30-genome HPRC graph (vgs of 0.1-1.1 GiB), the four HPRC v2.0 joins (v2.9.7, 458-464 genomes)
-# and 13 HPRC v2.1 runs (v4.0.0 and the builds before it, 458-464 genomes, vgs to 31 GiB).  The peak is a
-# smaller multiple of a bigger graph -- the full phase peaks in vg mod -u at 8-14x the vg on the
-# 30-genome graph but 4.7x on v2.1's chr1 (146 GiB of 31 GiB) -- so a fixed part covers the small
-# graphs and the multiple the big ones.  Each covers the worst job seen at any scale with at least 1.3x
-# to spare, and the multiple alone covers the worst job on a vg over 15 GiB by 1.39x or more, so that
-# holds as the fixed part fades.  The 20x and 22x these replace gave 3-6x on HPRC, and at 2,000
-# haplotypes would have asked for more than any node has for every large chromosome.  The worst jobs,
-# and what is left:
+# each command reports (/usr/bin/time's largest process, times the summed-to-largest ratio of its
+# pipe, the larger of what 30-genome chr1 and HPRC v2.1 chr21 measured: 1.24 for the clip phase's
+# clip-vg pipe, 1.37 for the filter phase's vg clip pipe, 1.23 for the full phase's clip-vg pipe and
+# 1.0 for its import) in the 18,000 per-chromosome jobs of 88 runs: 71 of the 30-genome HPRC graph
+# (vgs of 0.1-1.1 GiB), the four HPRC v2.0 joins (v2.9.7, 458-464 genomes) and 13 HPRC v2.1 runs
+# (v4.0.0 and the builds before it, 458-464 genomes, vgs to 31 GiB).  The peak is a smaller multiple
+# of a bigger graph -- the full phase peaks in vg mod -u at 8-14x the vg on the 30-genome graph but
+# 4.7x on v2.1's chr1 (146 GiB of 31 GiB) -- so a fixed part covers the small graphs and the
+# multiple the big ones.  Each covers the worst job seen at any scale with at least 1.3x to spare,
+# and the multiple alone covers the worst job on a vg over 15 GiB by 1.39x or more, so that holds as
+# the fixed part fades.  The 20x and 22x these replace gave 3-6x on HPRC, and at 2,000 haplotypes
+# would have asked for more than any node has for every large chromosome.  The worst jobs, and what
+# is left:
 # - clip_vg 'full': chrX of v2.1, 63.6 GiB from 10.3 GiB (6.2x; chr1 4.7x, the 30-genome chr2 10.6x
 #   of 0.8 GiB).  1.30x at worst, 1.65x on v2.1's chr1
 CLIP_VG_MEMORY = {'full' : (6 * 2**30, 7.5),
-# - clip_vg 'clip': chr17 of v2.1, 3.67x with the pipe; 3.0x on the 30-genome graph.  1.64x
+# - clip_vg 'clip': chr17 of v2.1, 3.9x with the pipe; 3.4x on the 30-genome graph.  1.54x
                   'clip' : (0, 6)}
 # - vg_clip_vg: chrX of v2.0, 5.7x with the pipe (no v2.1 run filtered at that scale).  1.41x
 VG_CLIP_VG_MEMORY = (0, 8)
