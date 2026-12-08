@@ -870,7 +870,7 @@ CHAIN_SECS_PER_GB = 400
 # The query sequences: paffy tile keeps a 16-bit count for every base of every query sequence in its input
 # (get_alignment_count_array), however few the alignments.  That is 0.5 Gi for a human chr1 and 8.8 Gi for a
 # paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
-# five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.3 and 4.7 Gb of
+# five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.2 and 4.7 Gb of
 # queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
 # resident only where alignments touch them, which was from 40% of them to all of them on such alignments, so
 # this term is a ceiling that is often reached.
@@ -881,7 +881,7 @@ CHAIN_MEM_PER_QUERY_BASE = 2
 def paf_query_bases(paf_path):
     """ The total length of the query sequences in the paf at paf_path, each sequence counted once.
 
-    A pass over the file, at 1 - 2 s per GB. """
+    A pass over the file, at 1 - 3 s per GB. """
     query_lengths = {}
     with open(paf_path, 'rb') as paf_file:
         for line in paf_file:
