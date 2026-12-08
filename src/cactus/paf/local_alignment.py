@@ -872,7 +872,7 @@ CHAIN_SECS_PER_GB = 400
 # paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
 # five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.2 and 4.7 Gb of
 # queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
-# resident only where alignments touch them, which was from 40% of them to all of them on such alignments, so
+# resident only where alignments touch them, which was from 30% of them to all of them on such alignments, so
 # this term is a ceiling that is often reached.
 CHAIN_MEM_PER_PAF_BYTE = 4
 CHAIN_MEM_PER_QUERY_BASE = 2
