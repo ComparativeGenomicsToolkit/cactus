@@ -16,6 +16,7 @@ panacus: https://github.com/codialab/panacus  --  please cite panacus if you use
 import os
 from toil.realtimeLogger import RealtimeLogger
 from cactus.shared.common import cactus_call, getOptionalAttrib, findRequiredNode
+from cactus.refmap.pangenome_exclusions import GREF_SAMPLE_PREFIX
 
 def run_panacus(job, options, config, phase_out_dicts):
     """ Build one panacus report (plus per-graph/per-count-type source TSVs) covering every requested
@@ -60,12 +61,16 @@ def run_panacus(job, options, config, phase_out_dicts):
 
     # process each requested graph type: decompress its merged GFA (bgzipped) once, then for each
     # count type make a distinctly-named hardlink (panacus keys sections by graph path) and a TSV.
+    # graph reference (--gref) paths are taken out: they are a copy of the reference and pieces of the
+    # other haplotypes, not a genome of the panel, and panacus would count them as one.  vg knows
+    # them by their sample prefix, and so does this
     for phase in sorted(phase_out_dicts):
         label = phase_label(phase)
         gfa_gz = os.path.join(work_dir, '{}.{}.gfa.gz'.format(out_label, phase))
         job.fileStore.readGlobalFile(phase_out_dicts[phase]['{}.gfa.gz'.format(phase)], gfa_gz)
         base_gfa = os.path.join(work_dir, '{}.{}.gfa'.format(out_label, phase))
-        cactus_call(parameters=['bgzip', '-d', '-c', gfa_gz], outfile=base_gfa)
+        cactus_call(parameters=[['bgzip', '-d', '-c', gfa_gz], ['grep', '-v', '^[WP]\t' + GREF_SAMPLE_PREFIX]],
+                    outfile=base_gfa)
         RealtimeLogger.info('panacus: prepared {} graph {}'.format(phase, os.path.basename(base_gfa)))
 
         for count_type in count_types:

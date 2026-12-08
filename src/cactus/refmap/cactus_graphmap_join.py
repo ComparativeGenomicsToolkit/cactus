@@ -61,7 +61,7 @@ from toil.realtimeLogger import RealtimeLogger
 from cactus.shared.common import cactus_cpu_count
 from cactus.refmap.panacus import run_panacus
 from cactus.refmap.pangenome_exclusions import path_coverage_job, ref_gaps_job, compute_exclusions_job
-from cactus.refmap.pangenome_exclusions import check_baseline_header
+from cactus.refmap.pangenome_exclusions import check_baseline_header, GREF_SAMPLE_PREFIX
 from cactus.progressive.cactus_prepare import human2bytesN
 
 from sonLib.nxnewick import NXNewick
@@ -228,8 +228,8 @@ SNARL_STATS_SECS_PER_GB = 60
 ODGI_VIZ_SECS_PER_GB = 150
 ODGI_DRAW_SECS_PER_GB = 600
 
-# compute_gref_paths: vg paths -L and -u, then, on a full graph, vg paths -d for the copy without
-# the minigraph paths, each a rewritten graph.  --gref was in no logged run; this is below the
+# compute_gref_paths: vg paths -L, vg paths -u, which rewrites the graph, and vg paths -E for the
+# lengths of what it added.  --gref was in no logged run; this is below the
 # measured band for the per-chromosome jobs that load, modify and re-serialise a graph (292-590
 # s/GB), because it gets --indexCores and can short-circuit
 COMPUTE_GREF_PATHS_SECS_PER_GB = 200
@@ -287,8 +287,8 @@ MAKE_XG_SECS_PER_GB = 30
 # which none of the runs built
 MAKE_GIRAFFE_INDEXES_SECS_PER_GB = 12
 
-# make_haplo_index: vg index -j, vg gbwt -r and vg haplotypes -H, by the phase of the graph it indexes
-# (for a gref graph, the phase it was made from, whose snarls it has).  'clip': n=3, 8.5-12.1 ks over
+# make_haplo_index: vg index -j, vg gbwt -r and vg haplotypes -H, by the phase of the graph it
+# indexes.  'clip': n=3, 8.5-12.1 ks over
 # 408 GB (21-30 s/GB) at 64 cores, and in the v4.0.0 release run, hprc-nov9-mc-chm13, 12.8 ks on the
 # clip graph and 10.2 ks on the gref graph made from it, over 406 GB.  'full': n=1, that run's full
 # graph, 75.1 ks (185 s/GB), 67.9 ks of it in vg haplotypes.  vg haplotypes builds each chromosome on
@@ -543,18 +543,17 @@ def graphmap_join_options(parser):
 
     parser.add_argument("--delEdgeFilter", type=int, default=None, help = "Remove edges that span more than Nbp on the reference genome (vg clip -D). Applied during clipping. 0 disables. [default from config: delEdgeFilter in <graphmap_join>, 10000000]")
 
-    parser.add_argument("--gref", nargs='*', default=None,
-                        help="[EXPERIMENTAL] Generate graph reference outputs for the given graph type(s). "
-                        "Adds synthetic reference paths covering non-reference graph regions via vg paths -u, "
-                        "then produces additional .gref.* outputs for each type (gbz, gfa, vcf if the type is "
-                        "among the --vcf types, and hapl if it is among the --haplo types). The base graph's "
-                        "snarls and dist apply to its gref.gbz, but its hapl does not. The paths are computed "
-                        "once, on the first of 'full', 'clip' and 'filter' given, and each other type gets "
-                        "what clipping and filtering left of them, so a gref coordinate means the same thing "
-                        "in every graph. If no type specified 'clip' will be used ('full' used if clipping "
-                        "disabled). Multiple types can be provided separated by a space, except with "
-                        "--vgFull, --vgClip or --vgFilter, which skip the clipping that carries the paths "
-                        "from one type to the next. [default: disabled]")
+    parser.add_argument("--gref", nargs='?', const='full', default=None, choices=['full', 'clip', 'filter'],
+                        help="[EXPERIMENTAL] Add graph reference (gref) paths, which vg paths -u makes to cover the "
+                        "sequence off the reference: a gref_<reference> copy of each reference contig, and "
+                        "fragments hanging off them. They are computed on the graphs of the given type ('full' "
+                        "if no type is given) and are part of those graphs and of every type clipped from them, "
+                        "and so of their gfa, gbz, hapl, giraffe indexes and chromosome graphs, where a gref "
+                        "coordinate means the same thing in all of them. Each --vcf type that has them also "
+                        "gets a .gref VCF of the sites on the fragments, which its VCF lacks: bcftools concat "
+                        "the two for a VCF of the whole graph. With --vgFull, --vgClip or --vgFilter nothing is "
+                        "computed: the graphs keep any gref paths they were made with, and --gref names the "
+                        "first type given that has them, for the .gref VCFs. [default: disabled]")
     parser.add_argument("--minGrefLen", type=int, default=None,
                         help="Minimum graph reference fragment length [default from config: 50]")
     parser.add_argument("--pgrealign", nargs='?', const=True, default=None, metavar='TARGETS',
@@ -908,20 +907,14 @@ def graphmap_join_validate_options(options):
             logger.warning("Activating --gbz {} since --haplo {} was specified".format(haplo, haplo))
             options.gbz.append(haplo)
         
-    # validate --gref.  the paths are computed on the first of its types in this order, the largest
-    # graph, and the clipping that makes each later one carries them through, cutting them down to
-    # what it keeps (see compute_gref_paths), so leave the list in that order
+    # validate --gref, the graph type the graph reference paths are computed on, after which they are
+    # part of it and of every graph clipped from it (see gref_graph_types)
     if options.gref is not None:
-        if options.gref == []:
-            options.gref = ['clip'] if options.clip else ['full']
-        for gref in options.gref:
-            if gref not in ['full', 'clip', 'filter']:
-                raise RuntimeError('Unrecognized value for --gref: {}. Must be one of {{full, clip, filter}}'.format(gref))
-            if gref == 'clip' and not options.clip:
-                raise RuntimeError('--gref clip requires clipping to be enabled (--clip must not be 0)')
-            if gref == 'filter' and not options.filter:
-                raise RuntimeError('--gref filter requires filtering to be enabled (--filter must not be 0)')
-        options.gref = [gref for gref in ['full', 'clip', 'filter'] if gref in options.gref]
+        # in bypass mode the graphs are given, not made: see the bypass checks below
+        if options.gref == 'clip' and not options.clip and not options.bypass:
+            raise RuntimeError('--gref clip requires clipping to be enabled (--clip must not be 0)')
+        if options.gref == 'filter' and not options.filter and not options.bypass:
+            raise RuntimeError('--gref filter requires filtering to be enabled (--filter must not be 0)')
         # collapsing makes the reference path self-cyclic, which vg paths -u rejects.  --collapse
         # and --collapseRefPAF are mutually exclusive, so both have to be checked; a --configFile
         # that sets graphmap/@collapse directly is caught later, in the workflow, since the config
@@ -929,13 +922,6 @@ def graphmap_join_validate_options(options):
         if getattr(options, 'collapse', False) or getattr(options, 'collapseRefPAF', None):
             raise RuntimeError('--gref is not compatible with --collapse or --collapseRefPAF '
                                '(vg paths -u requires acyclic reference paths)')
-        # the base graph's .hapl cannot stand in for a .gref.hapl (see the gref call site)
-        no_hapl = [gref for gref in options.gref if gref not in options.haplo]
-        if options.haplo and no_hapl:
-            logger.warning('No .gref.hapl will be made for the --gref graph type(s) {}, since they are not '
-                           'among the --haplo types ({})'.format(' '.join(no_hapl), ' '.join(options.haplo)))
-    else:
-        options.gref = []
 
     # check the --pgrealign targets now rather than after the alignment that cactus-pangenome runs
     # first.  the workflow imports them from a job, whose working directory is not the user's
@@ -964,15 +950,18 @@ def graphmap_join_validate_options(options):
                            'allele merging that -L does), so the .wave.vcf.gz will be unclustered.')
 
     # Prevent some useless compute due to default param combos
-    gref_needs_clip = 'clip' in options.gref or 'filter' in options.gref
-    gref_needs_filter = 'filter' in options.gref
     if options.clip and 'clip' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus\
-       and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus\
-       and not gref_needs_clip:
+       and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
         options.clip = None
-    if options.filter and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus\
-       and not gref_needs_filter:
+    if options.filter and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
         options.filter = None
+    # a --gref type whose graphs are not made, as nothing is asked of them or of those after them,
+    # has nothing to add the gref paths to
+    if options.gref and not options.bypass and \
+       ((options.gref == 'clip' and not options.clip) or (options.gref == 'filter' and not options.filter)):
+        logger.warning('--gref {} has no effect: no {} graph output was requested, so the {} graphs are not '
+                       'made'.format(options.gref, options.gref, options.gref))
+        options.gref = None
 
     if options.bypass:
         # Disallow per-chromosome outputs in bypass mode
@@ -994,20 +983,18 @@ def graphmap_join_validate_options(options):
             raise RuntimeError('Output type(s) {} requested but not available from bypass inputs. '
                              'Available types: {}'.format(unavailable, options.bypass_available_types))
 
-        # In bypass mode, validate that every gref type is available
-        for gref in options.gref:
-            if gref not in options.bypass_available_types:
-                raise RuntimeError('--gref {} requested but {} was not provided as a bypass input'.format(
-                    gref, gref))
-        # and that there is only one: the paths get from one graph type to the next by being clipped
-        # along with it, and in bypass mode nothing is clipped.  computing them again on each graph
-        # would give each its own cover, in its own coordinates
-        if len(options.gref) > 1:
-            raise RuntimeError('--gref can name only one graph type with --vgFull, --vgClip or --vgFilter, '
-                               'not {}: graph reference paths are carried from one type to the next by '
-                               'the clipping that makes it, which is skipped when the graphs are given. '
-                               'Run without them to get gref outputs for several types'.format(
-                                   ' '.join(options.gref)))
+        # in bypass mode the gref paths are the ones the graphs were made with: nothing computes them,
+        # as they get from one graph type to the next by being clipped along with it, and nothing is
+        # clipped.  --gref says which of the graphs given have them
+        if options.gref and not gref_graph_types(options):
+            raise RuntimeError('--gref {} names no graph type given with --vgFull, --vgClip or --vgFilter, '
+                               'or any clipped from it. Graphs given that way keep the graph reference '
+                               'paths they were made with: give --gref the first type of them that has '
+                               'them'.format(options.gref))
+        if options.gref and not any(gref_type in options.vcf for gref_type in gref_graph_types(options)):
+            logger.warning('--gref {} has no effect here: with --vgFull, --vgClip or --vgFilter it only says '
+                           'which graph types get .gref VCFs, and none of {} is a --vcf type'.format(
+                               options.gref, ', '.join(gref_graph_types(options))))
 
     return options
 
@@ -1156,13 +1143,14 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
     # have a lot of trouble getting something working for small contigs, hack here:
     og_min_size = max(2**31, int(sum(vg_id.size for vg_id in vg_ids) / len(vg_ids)) * 32)
 
-    # graph reference paths (--gref) are computed on the first --gref type, and each later phase up to
-    # the last --gref type clips the graph with them in it, which cuts them down to what it keeps.
-    # the graph it hands on is that one, and the graph it hands everything else is that one with them
-    # taken out, which is the graph clipping without them would have made.  a phase between two --gref
-    # types carries them without making gref outputs of its own
+    # graph reference paths (--gref) are computed on the --gref graph type, after which they are part
+    # of the graph.  each later phase clips the graph with them in it, which cuts them down to what
+    # it keeps without letting them decide anything (see clip_vg): the graph it makes is the one it
+    # would have made without them, plus what is left of them.  so every graph of gref_types, and
+    # every output made from one, has them.  in bypass mode nothing is computed, and the graphs come
+    # with the ones they were made with
     gref_sample = None
-    gref_carry = []
+    gref_types = gref_graph_types(options)
     if options.gref:
         # the option-level check in graphmap_join_validate_options runs before the config is
         # loaded, so it cannot see a --configFile (or --collapseRefPAF) that sets this attribute.
@@ -1174,33 +1162,41 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                'is set in the config): vg paths -u requires acyclic reference paths')
         # gref only works with the primary reference (whose paths are guaranteed acyclic)
         gref_sample = gref_sample_name(options.reference[0])
-        if not options.bypass:
-            phase_order = ['full', 'clip', 'filter']
-            gref_carry = phase_order[phase_order.index(options.gref[0]) + 1 :
-                                     phase_order.index(options.gref[-1]) + 1]
-    # what compute_gref_paths returns, per chromosome, by name (see add_gref_jobs), and the job they
-    # are ready after
+    # what compute_gref_paths returns, per chromosome, by name (see add_gref_jobs), and the job it is
+    # all ready after.  in bypass mode, nothing
     gref_out = None
     gref_root_job = None
-    # the graphs with gref paths of each --gref type and of each phase carrying them, per chromosome
-    gref_vg_ids_of = {}
 
-    def add_gref_jobs(after_job, source_vg_ids):
-        """ compute the gref paths of each chromosome of source_vg_ids once after_job is done.  returns
-        the job they are ready after and compute_gref_paths' promises by name """
+    # the per-chromosome odgi graphs of a phase, for --odgi, --chrom-og, --viz and --draw
+    og_memory_factor = {'full' : 32, 'clip' : 32, 'filter' : 64}
+    def add_og_job(parent_job, phase, vg_path, vg_id, input_vg_id):
+        """ make the odgi graph of one chromosome of the phase from vg_id, after parent_job """
+        if phase in options.odgi + options.chrom_og + options.viz + options.draw:
+            og_job = parent_job.addFollowOnJobFn(vg_to_og, options, config, vg_path, vg_id,
+                                                 disk=input_vg_id.size * 16,
+                                                 memory=min(max(og_min_size, input_vg_id.size * og_memory_factor[phase]),
+                                                            max_mem),
+                                                 walltime=scaled_walltime(VG_TO_OG_SECS_PER_GB,
+                                                                          input_vg_id.size, io_multiple=3))
+            og_chrom_ids[phase]['og'].append(og_job.rv())
+
+    def add_gref_jobs(after_job, phase, source_vg_ids):
+        """ add the gref paths to each chromosome graph of the phase, source_vg_ids, once after_job is
+        done.  returns the job they are ready after and compute_gref_paths' promises by name: the
+        graphs with them are 'vg'.  the phase's odgi graphs are made from those """
         root = Job(walltime=cactus_walltime())
         after_job.addFollowOn(root)
         out = defaultdict(list)
         for vg_path, vg_id, input_vg_id in zip(options.vg, source_vg_ids, vg_ids):
             gref_job = root.addChildJobFn(compute_gref_paths, config, options, vg_path, vg_id, options.reference[0],
-                                          carry=bool(gref_carry),
                                           disk=input_vg_id.size * 20,
                                           memory=max(2**31, min(input_vg_id.size * 20, max_mem)),
                                           cores=options.indexCores,
                                           walltime=scaled_walltime(COMPUTE_GREF_PATHS_SECS_PER_GB,
                                                                    input_vg_id.size))
-            for i, name in enumerate(['export', 'segs', 'fai', 'carry']):
+            for i, name in enumerate(['vg', 'segs', 'fai']):
                 out[name].append(gref_job.rv(i))
+            add_og_job(gref_job, phase, vg_path, gref_job.rv(0), input_vg_id)
         return root, out
 
     if options.bypass:
@@ -1220,11 +1216,6 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if filter_vg_ids:
             workflow_phases.append(('filter', filter_vg_ids, root_job))
         prev_job = root_job
-
-        # the one --gref type there can be in bypass mode (see graphmap_join_validate_options)
-        if options.gref:
-            bypass_vg_ids_of = {wp_name : wp_vg_ids for wp_name, wp_vg_ids, _ in workflow_phases}
-            gref_root_job, gref_out = add_gref_jobs(root_job, bypass_vg_ids_of[options.gref[0]])
     else:
         # the --pgrealign targets, when a file names them (otherwise each chromosome finds its own)
         pgrealign_targets_id = None
@@ -1312,11 +1303,9 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 full_job = Job.wrapJobFn(clip_vg, options, config, vg_path, vg_id, 'full', **full_resources)
                 root_job.addChild(full_job)
             full_vg_ids.append(full_job.rv(0))
-            if 'full' in options.odgi + options.chrom_og + options.viz + options.draw:
-                full_og_job = full_job.addFollowOnJobFn(vg_to_og, options, config, vg_path, full_job.rv(0),
-                                                        disk=vg_id.size * 16, memory=min(max(og_min_size, vg_id.size * 32), max_mem),
-                                                        walltime=scaled_walltime(VG_TO_OG_SECS_PER_GB, vg_id.size, io_multiple=3))
-                og_chrom_ids['full']['og'].append(full_og_job.rv())
+            # with --gref full, the odgi graphs are made from the graphs with the gref paths instead
+            if options.gref != 'full':
+                add_og_job(full_job, 'full', vg_path, full_job.rv(0), vg_id)
 
         prev_job = root_job
 
@@ -1328,28 +1317,30 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                                                       sum(f.size for f in vg_ids)))
         full_vg_ids = [join_job.rv(i) for i in range(len(vg_ids))]
         prev_job = join_job
+        # the job the full graphs are ready after, which is where the full phase's outputs start
+        full_ready_job = join_job
+
+        # gref paths computed on the full graph, which everything after this gets with them
+        if options.gref == 'full':
+            gref_root_job, gref_out = add_gref_jobs(join_job, 'full', full_vg_ids)
+            full_vg_ids = gref_out['vg']
+            prev_job = full_ready_job = gref_root_job
 
         # take out the _MINIGRAPH_ paths
         full_vg_empty = []
         if 'full' in options.chrom_vg:
             output_full_vg_ids = []
             for vg_path, vg_id, full_vg_id in zip(options.vg, vg_ids, full_vg_ids):
-                drop_graph_event_job = join_job.addFollowOnJobFn(drop_graph_event, config, vg_path, full_vg_id,
-                                                                 disk=vg_id.size * 3,
-                                                                 memory=cactus_clamp_memory(min(vg_id.size * 6, max_mem)),
-                                                                 walltime=scaled_walltime(DROP_GRAPH_EVENT_SECS_PER_GB,
-                                                                                          vg_id.size))
+                drop_graph_event_job = full_ready_job.addFollowOnJobFn(drop_graph_event, config, vg_path, full_vg_id,
+                                                                       disk=vg_id.size * 3,
+                                                                       memory=cactus_clamp_memory(min(vg_id.size * 6, max_mem)),
+                                                                       walltime=scaled_walltime(DROP_GRAPH_EVENT_SECS_PER_GB,
+                                                                                                vg_id.size))
                 output_full_vg_ids.append(drop_graph_event_job.rv(0))
                 full_vg_empty.append(drop_graph_event_job.rv(1))
         else:
             output_full_vg_ids = full_vg_ids
             full_vg_empty = [False] * len(full_vg_ids)
-
-        # gref paths computed on the full graph.  if the clip phase carries them, it waits for them
-        if options.gref and options.gref[0] == 'full':
-            gref_root_job, gref_out = add_gref_jobs(join_job, full_vg_ids)
-            if 'clip' in gref_carry:
-                prev_job = gref_root_job
 
         # run the "clip" phase to do the clip-vg clipping
         clip_vg_ids = []
@@ -1358,37 +1349,29 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             clip_root_job = Job(walltime=cactus_walltime())
             prev_job.addFollowOn(clip_root_job)
             clip_vg_stats = []
-            clip_input_ids = gref_out['carry'] if 'clip' in gref_carry else full_vg_ids
-            assert len(options.vg) == len(clip_input_ids) == len(vg_ids)
-            for vg_path, vg_id, input_vg_id in zip(options.vg, clip_input_ids, vg_ids):
+            assert len(options.vg) == len(full_vg_ids) == len(vg_ids)
+            for vg_path, vg_id, input_vg_id in zip(options.vg, full_vg_ids, vg_ids):
                 clip_job = Job.wrapJobFn(clip_vg, options, config, vg_path, vg_id, 'clip',
-                                         gref_sample=gref_sample if 'clip' in gref_carry else None,
+                                         gref_sample=gref_sample if options.gref == 'full' else None,
                                          disk=input_vg_id.size * 20, memory=max(2**31, min(input_vg_id.size * 20, max_mem)),
                                          walltime=scaled_walltime(CLIP_VG_SECS_PER_GB['clip'], input_vg_id.size))
                 clip_root_job.addChild(clip_job)
                 clip_vg_ids.append(clip_job.rv(0))
                 clip_vg_stats.append(clip_job.rv(1))
-                if 'clip' in gref_carry:
-                    gref_vg_ids_of.setdefault('clip', []).append(clip_job.rv(2))
-                if 'clip' in options.odgi + options.chrom_og + options.viz + options.draw:
-                    clip_og_job = clip_job.addFollowOnJobFn(vg_to_og, options, config, vg_path, clip_job.rv(0),
-                                                            disk=input_vg_id.size * 16,
-                                                            memory=min(max(og_min_size, input_vg_id.size * 32), max_mem),
-                                                            walltime=scaled_walltime(VG_TO_OG_SECS_PER_GB,
-                                                                                     input_vg_id.size, io_multiple=3))
-                    og_chrom_ids['clip']['og'].append(clip_og_job.rv())
+                if options.gref != 'clip':
+                    add_og_job(clip_job, 'clip', vg_path, clip_job.rv(0), input_vg_id)
 
             # join the stats (pgrealign's or centrolign's are gathered with them, as they go in the same
             # directory)
             clipped_stats = clip_root_job.addFollowOnJobFn(cat_stats, clip_vg_stats + realign_stats,
                                                            walltime=cactus_walltime(CAT_STATS_SECS)).rv()
-            prev_job = clip_root_job
+            prev_job = clip_ready_job = clip_root_job
 
-            # gref paths computed on the clip graph.  if the filter phase carries them, it waits for them
-            if options.gref and options.gref[0] == 'clip':
-                gref_root_job, gref_out = add_gref_jobs(clip_root_job, clip_vg_ids)
-                if 'filter' in gref_carry:
-                    prev_job = gref_root_job
+            # gref paths computed on the clip graph, which everything after this gets with them
+            if options.gref == 'clip':
+                gref_root_job, gref_out = add_gref_jobs(clip_root_job, 'clip', clip_vg_ids)
+                clip_vg_ids = gref_out['vg']
+                prev_job = clip_ready_job = gref_root_job
         elif realign_stats:
             clipped_stats = join_job.addFollowOnJobFn(cat_stats, realign_stats,
                                                       walltime=cactus_walltime(CAT_STATS_SECS)).rv()
@@ -1398,35 +1381,24 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if options.filter:
             filter_root_job = Job(walltime=cactus_walltime())
             prev_job.addFollowOn(filter_root_job)
-            # what the clip phase handed on, if it carried gref paths, or computed them
-            filter_input_ids = clip_vg_ids
-            if 'filter' in gref_carry:
-                filter_input_ids = gref_out['carry'] if options.gref[0] == 'clip' else gref_vg_ids_of['clip']
-            assert len(options.vg) == len(filter_input_ids) == len(vg_ids)
-            for vg_path, vg_id, input_vg_id in zip(options.vg, filter_input_ids, vg_ids):
+            assert len(options.vg) == len(clip_vg_ids) == len(vg_ids)
+            for vg_path, vg_id, input_vg_id in zip(options.vg, clip_vg_ids, vg_ids):
                 filter_job = filter_root_job.addChildJobFn(vg_clip_vg, options, config, vg_path, vg_id,
-                                                           gref_sample=gref_sample if 'filter' in gref_carry else None,
                                                            disk=input_vg_id.size * 20,
                                                            memory=max(2**31, min(input_vg_id.size * 22, max_mem)),
                                                            walltime=scaled_walltime(VG_CLIP_VG_SECS_PER_GB,
                                                                                     input_vg_id.size))
-                filter_vg_ids.append(filter_job.rv(0))
-                if 'filter' in gref_carry:
-                    gref_vg_ids_of.setdefault('filter', []).append(filter_job.rv(1))
-                if 'filter' in options.odgi + options.chrom_og + options.viz + options.draw:
-                    filter_og_job = filter_job.addFollowOnJobFn(vg_to_og, options, config, vg_path, filter_job.rv(0),
-                                                                disk=input_vg_id.size * 16,
-                                                                memory=min(max(og_min_size, input_vg_id.size * 64), max_mem),
-                                                                walltime=scaled_walltime(VG_TO_OG_SECS_PER_GB,
-                                                                                         input_vg_id.size, io_multiple=3))
-                    og_chrom_ids['filter']['og'].append(filter_og_job.rv())
+                filter_vg_ids.append(filter_job.rv())
+                if options.gref != 'filter':
+                    add_og_job(filter_job, 'filter', vg_path, filter_job.rv(), input_vg_id)
 
+            prev_job = filter_ready_job = filter_root_job
 
-            prev_job = filter_root_job
-
-            # gref paths computed on the filter graph, the last there is: nothing carries them
-            if options.gref and options.gref[0] == 'filter':
-                gref_root_job, gref_out = add_gref_jobs(filter_root_job, filter_vg_ids)
+            # gref paths computed on the filter graph, the last there is
+            if options.gref == 'filter':
+                gref_root_job, gref_out = add_gref_jobs(filter_root_job, 'filter', filter_vg_ids)
+                filter_vg_ids = gref_out['vg']
+                prev_job = filter_ready_job = gref_root_job
 
     # set up our whole-genome output
     out_dicts = []
@@ -1492,11 +1464,57 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                                                             io_multiple=1))
 
     if not options.bypass:
-        workflow_phases = [('full', full_vg_ids, join_job)]
+        # each phase's graphs, with the gref paths if it is one of gref_types, and the job they are
+        # ready after
+        workflow_phases = [('full', full_vg_ids, full_ready_job)]
         if options.clip:
-            workflow_phases.append(('clip', clip_vg_ids, clip_root_job))
+            workflow_phases.append(('clip', clip_vg_ids, clip_ready_job))
         if options.filter:
-            workflow_phases.append(('filter', filter_vg_ids, filter_root_job))
+            workflow_phases.append(('filter', filter_vg_ids, filter_ready_job))
+
+    # the graph types that get a .gref VCF: those with gref paths that are --vcf types.  it holds the
+    # sites the first reference's VCF lacks, so it is made beside that one, or not at all
+    gref_vcf_types = [gref_type for gref_type in gref_types if gref_type in options.vcf] \
+        if options.reference[0] in (options.vcfReference or []) else []
+
+    # the gref fragments' sequence, to normalize the .gref VCFs with as the reference's normalizes the
+    # others.  it comes from the graphs of the first type that has the gref paths: those they were
+    # computed on, where every fragment is in one piece, unless they came in with --vgClip or
+    # --vgFilter, in which case gref_fragments_fasta puts the pieces back in place
+    gref_fasta_job = None
+    if need_ref_fasta and gref_vcf_types:
+        gref_source_vg_ids, gref_source_job = next((wp_vg_ids, wp_root_job) for wp_name, wp_vg_ids, wp_root_job
+                                                   in workflow_phases if wp_name == gref_types[0])
+        # sized as in the bypass call above
+        gref_fasta_job = gref_source_job.addFollowOnJobFn(extract_vg_fasta, options, gref_source_vg_ids,
+                                                          vcf_ref=gref_sample, gref_fragments=True,
+                                                          disk=sum(f.size for f in vg_ids) * 2,
+                                                          memory=cactus_clamp_memory(min(max(f.size for f in vg_ids) * 6, max_mem)),
+                                                          walltime=scaled_walltime(EXTRACT_VG_FASTA_SECS_PER_GB,
+                                                                                   sum(f.size for f in vg_ids),
+                                                                                   io_multiple=1))
+    # the gref contigs' lengths, for the .gref VCF headers: the .fai compute_gref_paths wrote of each
+    # chromosome, or in bypass mode one of the graphs the gref FASTA comes from, by gref_contig_fai,
+    # which refuses one without gref paths.  so every .gref VCF of a run, and its FASTA, give a contig
+    # one length
+    gref_fai_ids = gref_out['fai'] if gref_out else None
+    gref_fai_root_job = None
+    if options.bypass and gref_vcf_types:
+        gref_source_vg_ids, gref_source_job = next((wp_vg_ids, wp_root_job) for wp_name, wp_vg_ids, wp_root_job
+                                                   in workflow_phases if wp_name == gref_types[0])
+        gref_fai_root_job = Job(walltime=cactus_walltime())
+        gref_source_job.addFollowOn(gref_fai_root_job)
+        gref_fai_ids = []
+        for vg_path, source_vg_id in zip(options.vg, gref_source_vg_ids):
+            # sized as extract_vg_fasta is, for one chromosome
+            gref_fai_job = gref_fai_root_job.addChildJobFn(gref_contig_fai, options, vg_path, source_vg_id, gref_sample,
+                                                           disk=source_vg_id.size * 2,
+                                                           memory=cactus_clamp_memory(min(source_vg_id.size * 6, max_mem)),
+                                                           walltime=scaled_walltime(EXTRACT_VG_FASTA_SECS_PER_GB,
+                                                                                    source_vg_id.size,
+                                                                                    io_multiple=1))
+            gref_fai_ids.append(gref_fai_job.rv())
+
     # Account for input sequence that isn't in the output graphs.  This only ever measures the
     # phases that were actually built -- it never causes a phase to run.
     #
@@ -1512,8 +1530,6 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
     # collected across the phase loop; a single combined panacus report is built afterwards
     panacus_phase_dicts = {}
     panacus_merge_jobs = []
-    # each phase's make_vg_indexes job, whose output holds its snarls, for sizing the gref graph's indexes
-    phase_index_jobs = {}
 
     for workflow_phase, phase_vg_ids, phase_root_job in workflow_phases:
 
@@ -1546,7 +1562,6 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             out_dicts.append(gfa_merge_job.rv())
             prev_job = gfa_merge_job
             current_out_dict = gfa_merge_job.rv()
-            phase_index_jobs[workflow_phase] = gfa_merge_job
             if workflow_phase == 'full' and need_ref_fasta and not options.bypass:
                 # we need fasta references from the gbz for vcf normalization
                 ref_fasta_job = gfa_merge_job.addFollowOnJobFn(extract_gbz_fasta, options, current_out_dict,
@@ -1609,7 +1624,25 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                     if ref_fasta_job:
                         ref_fasta_job.addFollowOn(l_job)
                     out_dicts.append(l_job.rv())
-                    
+
+            # and the .gref VCF beside them, of the sites on the gref contigs: deconstructed against the
+            # gref paths and left with the fragments' sites, which are all the reference's VCF lacks
+            # (see deconstruct).  the lengths of the contigs, which clipping may have cut, come from
+            # gref_fai_ids
+            if workflow_phase in gref_vcf_types:
+                for decon_L in [None] + ([options.vcfL] if options.vcfL is not None else []):
+                    gref_vcf_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, workflow_phase,
+                                                                 index_mem, gref_sample, phase_vg_ids,
+                                                                 gref_fasta_job.rv() if gref_fasta_job else None,
+                                                                 vcftag=workflow_phase + '.gref', decon_L=decon_L,
+                                                                 contig_fai_ids=gref_fai_ids,
+                                                                 gref_fragments=True, walltime=cactus_walltime())
+                    if gref_fasta_job:
+                        gref_fasta_job.addFollowOn(gref_vcf_job)
+                    if gref_fai_root_job:
+                        gref_fai_root_job.addFollowOn(gref_vcf_job)
+                    out_dicts.append(gref_vcf_job.rv())
+
         # optional giraffe
         giraffe_job = None
         if workflow_phase in options.giraffe + options.lrGiraffe:
@@ -1720,68 +1753,8 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             merge_job.addFollowOn(panacus_job)
         out_dicts.append(panacus_job.rv())
 
-    # optional graph reference
-    if options.gref:
-        # computed on the first --gref type (see add_gref_jobs), which gets the graphs compute_gref_paths
-        # made for export, and carried through each later one by the clipping that made it
-        gref_source = options.gref[0]
-        gref_vg_ids_of[gref_source] = gref_out['export']
-        phase_root_job_of = {wp_name : wp_root_job for wp_name, _, wp_root_job in workflow_phases}
-        for gref in options.gref:
-            assert gref in phase_root_job_of, 'gref phase {} not found in workflow_phases'.format(gref)
-            assert len(gref_vg_ids_of[gref]) == len(options.vg), 'gref phase {} has no graphs with gref paths'.format(gref)
-
-        # extract gref reference fasta for vcf normalization (only if needed, and only if there is
-        # going to be a gref VCF to normalize).  it comes from the graph the paths were computed on,
-        # whose gref contigs are whole: it serves every gref graph, since they all share its
-        # coordinates, where a later graph's own would have its contigs in pieces
-        gref_fasta_dict = None
-        gref_fasta_job = None
-        if need_ref_fasta and any(gref in options.vcf for gref in options.gref):
-            # sized as in the bypass call above
-            gref_fasta_job = gref_root_job.addFollowOnJobFn(extract_vg_fasta, options, gref_vg_ids_of[gref_source],
-                                                              vcf_ref=gref_sample,
-                                                              disk=sum(f.size for f in vg_ids) * 2,
-                                                              memory=cactus_clamp_memory(min(max(f.size for f in vg_ids) * 6, max_mem)),
-                                                              walltime=scaled_walltime(EXTRACT_VG_FASTA_SECS_PER_GB,
-                                                                                       sum(f.size for f in vg_ids),
-                                                                                       io_multiple=1))
-            gref_fasta_dict = gref_fasta_job.rv()
-
-        for gref in options.gref:
-            if gref == gref_source:
-                gref_phase_fai_ids = None
-                gref_phase_parent_job = gref_fasta_job if gref_fasta_job else gref_root_job
-            else:
-                # the phase that made this graph carried the paths, so they are ready when it is, and it
-                # waited for gref_root_job to begin with.  its VCF needs the fasta too, and the whole
-                # lengths of the contigs it has in pieces
-                gref_phase_fai_ids = gref_out['fai']
-                gref_phase_parent_job = Job(walltime=cactus_walltime())
-                phase_root_job_of[gref].addFollowOn(gref_phase_parent_job)
-                if gref_fasta_job:
-                    gref_fasta_job.addFollowOn(gref_phase_parent_job)
-
-            # build GFA, GBZ and, if VCFs were asked for this graph, a VCF from the graph-reference
-            # VGs.  a gref graph is topologically identical to its base graph (it only adds paths),
-            # so the base graph's snarls and dist work on its gref.gbz and it gets none of its own.
-            # the .hapl is the exception: it addresses haplotypes by GBWT path id, and the gref
-            # paths, which land within each chromosome's block of paths, renumber nearly all of
-            # them.  vg haplotypes refuses a .hapl built for a different path count, so a gref.gbz
-            # needs its own
-            gref_out_dicts = build_vg_indexes_and_vcf(gref_phase_parent_job, options, config, gref,
-                                                     gref_vg_ids_of[gref], vg_ids,
-                                                     tag=gref + '.gref.', index_mem=index_mem, max_mem=max_mem,
-                                                     vcf_ref=gref_sample, vcftag=gref + '.gref',
-                                                     do_haplo=gref in options.haplo,
-                                                     ref_fasta_dict=gref_fasta_dict,
-                                                     is_gref=True, decon_L=options.vcfL,
-                                                     source_index_job=phase_index_jobs.get(gref),
-                                                     source_tag=gref + '.',
-                                                     contig_fai_ids=gref_phase_fai_ids)
-            out_dicts.extend(gref_out_dicts)
-
-        # merge gref segments
+    # the gref segment table: where each fragment of the cover came from
+    if gref_out:
         gref_segs_merge_job = gref_root_job.addFollowOnJobFn(merge_gref_segs, options.vg, gref_out['segs'],
                                                             disk=sum(f.size for f in vg_ids),
                                                             walltime=scaled_walltime(MERGE_CHROM_TSV_SECS_PER_GB,
@@ -1833,7 +1806,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 chrom_name = os.path.splitext(os.path.basename(vg_path))[0]
                 gap_job = excl_root_job.addChildJobFn(
                     ref_gaps_job, config, options, vg_path, phase_vg_id, chrom_name, ref_event,
-                    refgap_phase == 'full',
+                    refgap_phase == 'full', drop_gref=refgap_phase in gref_types,
                     disk=input_vg_id.size * 4,
                     # `vg depth -m0` walks the reference at ~53 bytes per base, plus the rest of
                     # the graph on top.  the second term is noise at 6 genomes (which is why this
@@ -1871,11 +1844,12 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     it was changed, and gfa_verify names the option that made it (--pgrealign or --centrolign) when its
     paths are to be checked (pgrealign_verify)
 
-    returns the clipped graph, the stats (clip phase only, otherwise None) and the clipped graph with
-    graph reference paths (otherwise None).  gref_sample, in the clip phase, says vg_id carries the
-    graph reference paths of that sample (see compute_gref_paths).  clip-vg and vg clip cut them down
-    as they go without letting them decide anything, so the graph comes out as it would have without
-    them, and taking them out gives the graph returned first
+    returns the clipped graph and the stats (clip phase only, otherwise None).  gref_sample, in the
+    clip phase, says vg_id has the graph reference paths of that sample (see compute_gref_paths).
+    clip-vg and vg clip cut them down as they go without letting them decide anything, so the graph
+    comes out as it would have without them, plus what is left of them.  they, and any other gref
+    sample vg made (see make_vg_indexes), are kept out of the path stats, which are of the input
+    genomes
     """
     assert phase in ['full', 'clip']
     assert not gref_sample or phase == 'clip'
@@ -1899,6 +1873,11 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
                 'Check --reference against the graph: it must name a sample that is actually present, '
                 'and for a per-chromosome run it must be present in this chromosome.'.format(
                     options.reference[0], os.path.basename(vg_path), ', '.join(graph_samples)))
+
+    # the gref paths go through clip-vg and then vg clip, which both have to carry them
+    if gref_sample:
+        require_gref_clipping('clip-vg')
+        require_gref_clipping('vg clip')
 
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
@@ -2068,23 +2047,18 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         if gfa_id:
             job.fileStore.deleteGlobalFile(gfa_id)
 
-    # the graph with the gref paths goes on to the gref outputs and the filter phase, and everything
-    # else, the stats below included, gets the graph without them
-    gref_clipped_path = None
-    if gref_sample:
-        gref_clipped_path = clipped_path + '.gref'
-        os.rename(clipped_path, gref_clipped_path)
-        cactus_call(parameters=['vg', 'paths', '-d', '-S', gref_sample, '-x', gref_clipped_path],
-                    outfile=clipped_path, job_memory=job.memory)
-
     # keep some stats of the chromosomal vg file:
     # Path Lengths
     if phase == 'clip':
         chr_name = os.path.splitext(os.path.basename(vg_path))[0]
         path_stats_path = vg_path + '.path-stats.tsv'
-        cactus_call(parameters=[['vg', 'paths', '-E', '-v', clipped_path],
-                                ['awk', '{{print "{}\t" $0}}'.format(chr_name)]],
-                    outfile=path_stats_path)
+        path_stats_cmd = [['vg', 'paths', '-E', '-v', clipped_path]]
+        if gref_sample:
+            # every gref sample: vg names a fragment it cannot trace back to the reference after the
+            # sample it came from (see make_vg_indexes)
+            path_stats_cmd.append(['awk', 'index($1, "{}") != 1'.format(GREF_SAMPLE_PREFIX)])
+        path_stats_cmd.append(['awk', '{{print "{}\t" $0}}'.format(chr_name)])
+        cactus_call(parameters=path_stats_cmd, outfile=path_stats_path)
         # Nodes, edges and total length.  vg prints these one per line; transpose to a single row
         # per chromosome so the table can be read as a table
         graph_stats_path = vg_path + '.graph-stats.tsv'
@@ -2135,8 +2109,7 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
                       'inversion-stats.tsv' : job.fileStore.writeGlobalFile(inversion_stats_path) }
     else:
         out_stats = None
-    return job.fileStore.writeGlobalFile(clipped_path), out_stats, \
-        job.fileStore.writeGlobalFile(gref_clipped_path) if gref_clipped_path else None
+    return job.fileStore.writeGlobalFile(clipped_path), out_stats
 
 def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
     """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_replace or
@@ -3249,13 +3222,13 @@ def centrolign_report(job, work_dir, chrom, report_dir, summary, gfa_path, out_g
          os.path.basename(archive_path): job.fileStore.writeGlobalFile(archive_path)}, \
         gfa_realigned or out_gfa_path != gfa_path
 
-def vg_clip_vg(job , options, config, vg_path, vg_id, gref_sample=None):
-    """ run vg clip, chaining multiple invocations if desired.
-
-    returns the clipped graph and, if gref_sample says vg_id carries the graph reference paths of that
-    sample (see clip_vg), the clipped graph with them (otherwise None).  the first is the second with
-    them taken out
+def vg_clip_vg(job , options, config, vg_path, vg_id):
+    """ run vg clip, chaining multiple invocations if desired.  graph reference paths in vg_id are cut
+    down as clip_vg's are (see there)
     """
+    # the clip graph has gref paths if they were computed on it or on the full graph
+    if options.gref in ['full', 'clip']:
+        require_gref_clipping('vg clip')
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, vg_path)
@@ -3286,15 +3259,7 @@ def vg_clip_vg(job , options, config, vg_path, vg_id, gref_sample=None):
     # worth it
     cactus_call(parameters=['vg', 'validate', clipped_path])
 
-    gref_clipped_path = None
-    if gref_sample:
-        gref_clipped_path = clipped_path + '.gref'
-        os.rename(clipped_path, gref_clipped_path)
-        cactus_call(parameters=['vg', 'paths', '-d', '-S', gref_sample, '-x', gref_clipped_path],
-                    outfile=clipped_path, job_memory=job.memory)
-
-    return job.fileStore.writeGlobalFile(clipped_path), \
-        job.fileStore.writeGlobalFile(gref_clipped_path) if gref_clipped_path else None
+    return job.fileStore.writeGlobalFile(clipped_path)
     
 def join_vg(job, options, config, clipped_vg_ids):
     """ run vg ids -j
@@ -3373,15 +3338,16 @@ def vg_to_og(job, options, config, vg_path, vg_id):
                             os.path.basename(og_path), '-t', str(job.cores)], work_dir=work_dir, job_memory=job.memory)
     return job.fileStore.writeGlobalFile(og_path)
 
-def make_vg_indexes(job, options, config, gfa_ids, tag="", do_gbz=False, do_snarls=True, ref_samples=None):
+def make_vg_indexes(job, options, config, gfa_ids, tag="", do_gbz=False, do_snarls=True):
     """ merge of the gfas, then make gbz / snarls / trans
 
-    ref_samples overrides which samples the merged GFA declares as reference-sense (default
-    --reference).  the gref graph must add its gref_<reference> sample, or its synthetic
-    reference paths are demoted to haplotypes and the gbz cannot be deconstructed against them
+    the merged GFA declares --reference reference-sense, and any graph reference (gref) samples the
+    graphs declare.  those are reference-sense wherever vg paths -u made them, and a graph given
+    with --vgClip, say, has the ones it was made with, whether or not --gref is given.  left out,
+    they would be haplotypes in the gbz, which could not be deconstructed against them.  vg names
+    the fragments it cannot trace back to the reference after the sample they came from
+    (gref_<sample>), so there can be more than one
     """
-    if ref_samples is None:
-        ref_samples = options.reference
     work_dir = job.fileStore.getLocalTempDir()
     vg_paths = []
     merge_gfa_path = os.path.join(work_dir, '{}merged.gfa'.format(tag))
@@ -3390,21 +3356,32 @@ def make_vg_indexes(job, options, config, gfa_ids, tag="", do_gbz=False, do_snar
     
     # merge the gfas
     assert len(options.vg) == len(gfa_ids)
-    for i, (vg_path, gfa_id) in enumerate(zip(options.vg, gfa_ids)):
+    gfa_paths = []
+    gref_samples = []
+    for vg_path, gfa_id in zip(options.vg, gfa_ids):
         gfa_path = os.path.join(work_dir, os.path.basename(vg_path) +  '.gfa')
         job.fileStore.readGlobalFile(gfa_id, gfa_path, mutable=True)
+        gfa_paths.append(gfa_path)
+        with open(gfa_path, 'r') as gfa_file:
+            for tok in gfa_file.readline().rstrip('\n').split('\t'):
+                if tok.startswith('RS:Z:'):
+                    gref_samples += [sample for sample in tok[len('RS:Z:'):].split()
+                                     if sample.startswith(GREF_SAMPLE_PREFIX) and sample not in gref_samples]
+    for i, (vg_path, gfa_path) in enumerate(zip(options.vg, gfa_paths)):
         if i == 0:
             # make sure RS tag reflects only the reference samples
             cmd = [['head', '-1', gfa_path], ['sed', '-e', '1s/{}//'.format(graph_event)]]
             gfa_header = cactus_call(parameters=cmd, check_output=True).strip().split('\t')
-            for i in range(len(gfa_header)):
-                if gfa_header[i].startswith('RS:Z:'):
-                    gfa_header[i] = 'RS:Z:' + ' '.join(ref_samples)
+            for j in range(len(gfa_header)):
+                if gfa_header[j].startswith('RS:Z:'):
+                    gfa_header[j] = 'RS:Z:' + ' '.join(options.reference + gref_samples)
             with open(merge_gfa_path, 'w') as merge_gfa_file:
                 merge_gfa_file.write('\t'.join(gfa_header) + '\n')
         # strip out header and minigraph paths
         cmd = ['grep', '-v', r'^H\|^W	{}'.format(graph_event), gfa_path]
         cactus_call(parameters=cmd, outfile=merge_gfa_path, outappend=True, job_memory=job.memory)
+        os.remove(gfa_path)
+    for gfa_id in gfa_ids:
         job.fileStore.deleteGlobalFile(gfa_id)
 
     # make the gbz
@@ -3493,9 +3470,11 @@ def extract_gbz_fasta(job, options, index_dict, tag):
 
     return out_dict
 
-def extract_vg_fasta(job, options, vg_ids, vcf_ref=None):
+def extract_vg_fasta(job, options, vg_ids, vcf_ref=None, gref_fragments=False):
     """ get the reference fasta from per-chromosome vg files for bcftools norm.
     vcf_ref specifies the sample name to extract (default: primary vcfReference).
+    gref_fragments says vcf_ref is a gref sample, and asks for its fragments alone, the contigs
+    a .gref VCF has its sites on (see gref_fragments_fasta)
     """
     work_dir = job.fileStore.getLocalTempDir()
     if vcf_ref is None:
@@ -3508,9 +3487,12 @@ def extract_vg_fasta(job, options, vg_ids, vcf_ref=None):
         vg_path = os.path.join(work_dir, 'chr{}.vg'.format(i))
         job.fileStore.readGlobalFile(vg_id, vg_path)
         chrom_fa_path = os.path.join(work_dir, 'chr{}.fa'.format(i))
-        cactus_call(parameters=[['vg', 'paths', '-x', vg_path, '-S', vcf_ref, '-F'],
-                                ['awk', PANSN_TO_LOCUS_AWK]],
-                    outfile=chrom_fa_path)
+        if gref_fragments:
+            gref_fragments_fasta(vg_path, vcf_ref, chrom_fa_path)
+        else:
+            cactus_call(parameters=[['vg', 'paths', '-x', vg_path, '-S', vcf_ref, '-F'],
+                                    ['awk', PANSN_TO_LOCUS_AWK]],
+                        outfile=chrom_fa_path)
         chrom_fa_paths.append(chrom_fa_path)
 
     catFiles(chrom_fa_paths, fa_ref_path + '.tmp')
@@ -3537,20 +3519,21 @@ def make_xg(job, config, out_name, index_dict, tag='', drop_haplotypes=False):
     return { '{}xg'.format(tag) : job.fileStore.writeGlobalFile(xg_path) }
 
 def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, ref_fasta_dict, vcftag=None, decon_L=None,
-             contig_fai_ids=None):
+             contig_fai_ids=None, gref_fragments=False):
     """ make the raw vcf with deconstruct. optionally add in the bub and wave vcfs too
     this is done in parallel on each chrom .vg graph
 
-    workflow_phase is the graph type (full, clip or filter) of the vgs, or of the graph a gref graph
-    belongs to: the wave VCF is made if it is one of the --vcfwave types
+    workflow_phase is the graph type (full, clip or filter) of the vgs: the wave VCF is made if it is
+    one of the --vcfwave types
 
     a decon_L (--vcfL) run adds clustered copies of the raw and bub VCFs beside the unclustered
     ones.  it never makes a wave VCF: -L has already merged away the alleles vcfwave would
     realign
 
-    contig_fai_ids, one per vg, are the whole contig lengths of a gref graph whose contigs may be in
-    pieces, a later one than the paths were computed on (see compute_gref_paths), which deconstruct
-    puts in its VCF header
+    gref_fragments makes the .gref VCFs, of the sites on the gref fragments: vcf_ref is the gref
+    sample of the first reference, and deconstruct keeps only those sites.  contig_fai_ids, one per
+    vg, give the fragments' whole lengths, from the graph the gref paths were computed on (see
+    compute_gref_paths), for the VCF header
     """
     root_job = Job(walltime=cactus_walltime())
     job.addChild(root_job)
@@ -3568,6 +3551,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                                  vcf_ref, vg_id, decon_L,
                                                  tag=os.path.splitext(os.path.basename(vg_path))[0] + '.' + vcftag + '.',
                                                  contig_fai_id=contig_fai_ids[i] if contig_fai_ids else None,
+                                                 gref_base=options.reference[0] if gref_fragments else None,
                                                  cores=options.indexCores,
                                                  disk = vg_id.size * 6,
                                                  memory=index_mem,
@@ -3657,10 +3641,12 @@ def index_vcf(vcf_path, rt_log_cmd=True):
         cactus_call(parameters=['bcftools', 'index', '-c', vcf_path], rt_log_cmd=rt_log_cmd)
         return vcf_path + '.csi'
 
-def deconstruct(job, config, out_name, vcf_ref, vg_id, decon_L, tag, contig_fai_id=None):
+def deconstruct(job, config, out_name, vcf_ref, vg_id, decon_L, tag, contig_fai_id=None, gref_base=None):
     """ make the raw vcf
 
-    contig_fai_id, a .fai, gives the lengths of the contigs for the header, in place of vg's (see
+    gref_base, a reference whose gref sample vcf_ref is, makes a .gref VCF: of the sites on the gref
+    fragments alone, as those on the copies of gref_base's contigs are gref_base's own VCF's.
+    contig_fai_id, a .fai, gives the fragments' lengths for its header, in place of vg's (see
     compute_gref_paths)
     """ 
     work_dir = job.fileStore.getLocalTempDir()
@@ -3689,6 +3675,10 @@ def deconstruct(job, config, out_name, vcf_ref, vg_id, decon_L, tag, contig_fai_
                 alt_paths.append(graph_path)
 
     if len(ref_paths) == 0:
+        # a graph with gref_base but not its gref paths was not made with --gref, which in bypass
+        # mode is all there is to go on, and its .gref VCF would be empty rather than wrong
+        if gref_base and any(graph_path.strip().startswith(gref_base + '#') for graph_path in graph_paths):
+            raise missing_gref_error(tag.rstrip('.'), gref_base, vcf_ref)
         # this can happen in cases where we specified a seoncd reference but get a contig
         # (dictated bt first reference) where it's not present
         RealtimeLogger.warning('No reference found for {} in {}: VCF generation skipped'.format(vcf_ref, tag))
@@ -3726,7 +3716,12 @@ def deconstruct(job, config, out_name, vcf_ref, vg_id, decon_L, tag, contig_fai_
             decon_cmd += ['-p', ref_path]
     if decon_L is not None:
         decon_cmd += ['-L', str(decon_L)]
-    cactus_call(parameters=[decon_cmd, ['bgzip', '--threads', str(job.cores)]], outfile=vcf_path, job_memory=job.memory)
+    decon_pipeline = [decon_cmd]
+    if gref_base:
+        # with -C the CHROM of a site is the bare name of the gref path it is on: keep the fragments'
+        decon_pipeline.append(['awk', '-F', '\t', '/^#/ || $1 ~ /_[0-9]+_alt$/'])
+    decon_pipeline.append(['bgzip', '--threads', str(job.cores)])
+    cactus_call(parameters=decon_pipeline, outfile=vcf_path, job_memory=job.memory)
 
     # -C asks deconstruct for bare contig names, which is what makes this VCF line up with the
     # reference FASTA and with the other VCFs from the same run.  vg silently overrides it when it
@@ -3750,23 +3745,29 @@ def deconstruct(job, config, out_name, vcf_ref, vg_id, decon_L, tag, contig_fai_
             'path names in {} with `vg paths -L`.'.format(
                 tag.rstrip('.'), pansn_contigs[0], vcf_ref, os.path.basename(vg_path)))
 
-    # vg gives each contig the length of its last piece in the graph, which in a gref graph made by
-    # clipping the one the paths were computed on can be short of the whole contig.  put back the
-    # lengths the contigs have in the graph the paths were computed on, and so in its VCF.  bcftools
-    # reheader -f drops the contigs its .fai does not list, so it gets every contig vg wrote, and
-    # only those
-    if contig_fai_id:
+    # a .gref VCF's header lists the fragments, which are all it has sites on, each with its whole
+    # length.  vg gives a contig the length of its last piece in the graph, which in a graph clipped
+    # from the one the paths were computed on can be short of the whole fragment.  the lengths in the
+    # .fai contig_fai_id gives are put back: those of the graph the paths were computed on, from
+    # compute_gref_paths, or in bypass mode those of the graphs the gref FASTA comes from (see
+    # gref_contig_fai).  with none, the most of each fragment that is left in this graph.
+    # bcftools reheader -f drops the contigs its .fai does not list, so it gets the fragments vg wrote
+    if gref_base:
         whole_lengths = {}
-        fai_path = os.path.join(work_dir, os.path.basename(out_name) + '.' + tag + 'contigs.fai')
-        job.fileStore.readGlobalFile(contig_fai_id, fai_path)
-        with open(fai_path, 'r') as fai_file:
-            for line in fai_file:
-                toks = line.rstrip('\n').split('\t')
-                if len(toks) >= 2:
-                    whole_lengths[toks[0]] = int(toks[1])
-        new_lengths = [(contig, whole_lengths.get(contig, length)) for contig, length in header_contigs]
+        if contig_fai_id:
+            fai_path = os.path.join(work_dir, os.path.basename(out_name) + '.' + tag + 'contigs.fai')
+            job.fileStore.readGlobalFile(contig_fai_id, fai_path)
+            with open(fai_path, 'r') as fai_file:
+                for line in fai_file:
+                    toks = line.rstrip('\n').split('\t')
+                    if len(toks) >= 2:
+                        whole_lengths[toks[0]] = int(toks[1])
+        else:
+            whole_lengths = gref_contig_lengths(vg_path, vcf_ref, job_memory=job.memory)
+        new_lengths = [(contig, whole_lengths.get(contig, length)) for contig, length in header_contigs
+                       if GREF_FRAGMENT_RE.search(contig)]
         if any(length is None for _, length in new_lengths):
-            RealtimeLogger.warning('A contig in the {} VCF header has no length: its contig lengths are left '
+            RealtimeLogger.warning('A contig in the {} VCF header has no length: its contigs are left '
                                    'as vg wrote them'.format(tag.rstrip('.')))
         elif new_lengths != header_contigs:
             header_fai_path = os.path.join(work_dir, os.path.basename(out_name) + '.' + tag + 'header.fai')
@@ -3799,14 +3800,136 @@ def gref_sample_name(reference):
     vg picks this, not cactus; compute_gref_paths checks it really turned up, since a mismatch
     gives empty output rather than an error
     """
-    return 'gref_' + reference
+    return GREF_SAMPLE_PREFIX + reference
+
+def require_gref_clipping(tool):
+    """ refuse a clip-vg or vg clip (tool, as it is run) too old to carry graph reference paths through
+    clipping.  such a one does not fail on them: it clips them as genomes of their own and lets them
+    keep nodes and edges alive, so the graph comes out other than it would have without them.  one
+    that carries them says so in its help, which both print exiting 1 """
+    tool_help = cactus_call(parameters=['bash', '-c', '{} -h 2>&1 || true'.format(tool)], check_output=True,
+                            rt_log_cmd=False)
+    if GREF_SAMPLE_PREFIX not in tool_help:
+        raise RuntimeError('{} is too old for --gref: it needs a version that carries graph reference ({}) '
+                           'paths through clipping, as its -h says when it does'.format(tool, GREF_SAMPLE_PREFIX))
+
+def missing_gref_error(graph_name, reference, gref_sample):
+    """ the error for a graph of a --gref type with no gref paths: in bypass mode, one not made with --gref """
+    return RuntimeError(
+        '{} has paths of {} but no graph reference paths ({}). With --vgFull, --vgClip or --vgFilter, --gref '
+        'names the first of the graph types given that was made with --gref, and these graphs were not'.format(
+            graph_name, reference, gref_sample))
+
+def gref_contig_fai(job, options, vg_path, vg_id, gref_sample):
+    """ in bypass mode, a .fai of the lengths of the gref contigs in one chromosome's graph of the first
+    type given that has gref paths, for the .gref VCF headers: their whole lengths if the paths were
+    computed on this graph, and otherwise the most of each that is left in it, as in the gref FASTA,
+    which comes from the same graphs.  the graph has to have the gref paths """
+    work_dir = job.fileStore.getLocalTempDir()
+    vg_path = os.path.join(work_dir, os.path.basename(vg_path))
+    job.fileStore.readGlobalFile(vg_id, vg_path)
+    contig_lengths = gref_contig_lengths(vg_path, gref_sample, job_memory=job.memory)
+    if not contig_lengths:
+        # as in deconstruct: a chromosome with no path of the reference has nothing to cover
+        graph_paths = cactus_call(parameters=['vg', 'paths', '-x', vg_path, '-L'], check_output=True,
+                                  job_memory=job.memory).split('\n')
+        if any(graph_path.strip().startswith(options.reference[0] + '#') for graph_path in graph_paths):
+            raise missing_gref_error(os.path.basename(vg_path), options.reference[0], gref_sample)
+    fai_path = vg_path + '.gref.fai'
+    with open(fai_path, 'w') as fai_file:
+        for contig, length in contig_lengths.items():
+            fai_file.write('{}\t{}\t0\t0\t0\n'.format(contig, length))
+    return job.fileStore.writeGlobalFile(fai_path)
+
+def gref_graph_types(options):
+    """ the graph types whose graphs have graph reference paths: the --gref type and every type
+    clipped from it, of those that are made, or in bypass mode given """
+    if not options.gref:
+        return []
+    phase_order = ['full', 'clip', 'filter']
+    types = phase_order[phase_order.index(options.gref):]
+    if options.bypass:
+        return [t for t in types if t in options.bypass_available_types]
+    return [t for t in types if t == 'full' or (t == 'clip' and options.clip) or (t == 'filter' and options.filter)]
+
+# the name vg paths -u gives a gref fragment: the reference contig it hangs off, then _<N>_alt.  with
+# vg deconstruct -C it is the CHROM of the fragment's sites, which are all a .gref VCF keeps
+GREF_FRAGMENT_RE = re.compile(r'_\d+_alt$')
+
+def gref_path_re(gref_sample):
+    """ a gref path's name: its contig is group 1 and the start of the piece of it, if it is in pieces
+    (a subrange), group 2 """
+    return re.compile(r'^{}#[^#]*#([^#\[]+)(?:#\d+)?(?:\[(\d+)(?:-\d+)?\])?$'.format(re.escape(gref_sample)))
+
+def gref_contig_lengths(vg_path, gref_sample, job_memory=None):
+    """ the length of each gref contig of the graph, by name: from the start of its first piece to the
+    end of its last, a piece being a subrange of the contig (vg paths -E).  that is its whole length
+    in the graph the paths were computed on, where every contig is in one piece, and the most of it
+    that is left in a graph clipped from that one """
+    gref_paths = cactus_call(parameters=['vg', 'paths', '-x', vg_path, '-E', '-S', gref_sample],
+                             check_output=True, job_memory=job_memory)
+    name_re = gref_path_re(gref_sample)
+    lengths = {}
+    for line in gref_paths.split('\n'):
+        toks = line.split('\t')
+        if len(toks) == 2:
+            match = name_re.match(toks[0])
+            if not match:
+                raise RuntimeError('Graph reference path {} in {} is not named {}#<haplotype>#<contig>'.format(
+                    toks[0], os.path.basename(vg_path), gref_sample))
+            contig = match.group(1)
+            lengths[contig] = max(lengths.get(contig, 0), int(match.group(2) or 0) + int(toks[1]))
+    return lengths
+
+def gref_fragments_fasta(vg_path, gref_sample, fa_path):
+    """ write the gref fragments of the graph to fa_path, each named for its contig, as a .gref VCF's
+    CHROM is.  a fragment in pieces, in a graph clipped from the one it was computed on, is put back
+    together: each piece where it was, and N between them, so that a site's position in the VCF is its
+    position in the FASTA """
+    name_re = gref_path_re(gref_sample)
+    names_path = fa_path + '.names'
+    with open(names_path, 'w') as names_file:
+        for path_name in cactus_call(parameters=['vg', 'paths', '-x', vg_path, '-L', '-S', gref_sample],
+                                     check_output=True).split('\n'):
+            match = name_re.match(path_name.strip())
+            if match and GREF_FRAGMENT_RE.search(match.group(1)):
+                names_file.write(path_name.strip() + '\n')
+    # the pieces of each contig, (start, sequence), in the order vg lists the contigs
+    pieces = {}
+    if os.path.getsize(names_path) > 0:
+        pieces_path = fa_path + '.pieces'
+        cactus_call(parameters=['vg', 'paths', '-x', vg_path, '-F', '-p', names_path], outfile=pieces_path)
+        name, seq_lines = None, []
+        def add_piece():
+            if name is not None:
+                match = name_re.match(name)
+                if not match:
+                    raise RuntimeError('vg paths -F wrote a graph reference path {} from {} that is not named '
+                                       '{}#<haplotype>#<contig>'.format(name, os.path.basename(vg_path), gref_sample))
+                pieces.setdefault(match.group(1), []).append((int(match.group(2) or 0), ''.join(seq_lines)))
+        with open(pieces_path, 'r') as pieces_file:
+            for line in pieces_file:
+                line = line.rstrip('\n')
+                if line.startswith('>'):
+                    add_piece()
+                    name, seq_lines = line[1:].split()[0], []
+                else:
+                    seq_lines.append(line.strip())
+        add_piece()
+        os.remove(pieces_path)
+    with open(fa_path, 'w') as fa_file:
+        for contig, contig_pieces in pieces.items():
+            seq = bytearray(b'N' * max(start + len(piece) for start, piece in contig_pieces))
+            for start, piece in contig_pieces:
+                seq[start:start + len(piece)] = piece.encode()
+            fa_file.write('>{}\n{}\n'.format(contig, seq.decode()))
 
 def vcfbub(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_allele, fasta_ref_dict, tag):
     """ make the vcfbub vcf
 
-    gref VCFs go through here unchanged.  vg counts LV within each reference contig, so a gref
-    contig's own top-level sites are at LV=0 just like the base reference's, and one --max-level 0
-    pass covers both halves of the file
+    .gref VCFs, of the sites on the gref fragments, go through here unchanged.  vg counts LV within
+    each reference contig, so a fragment's own top-level sites are at LV=0 just like the
+    reference's, and --max-level 0 keeps the same ones of them it would from a VCF of the whole graph
     """
     if vcf_id is None:
         return None, None
@@ -4576,14 +4699,11 @@ def index_job_memory(options, sizing, index_dict, tag):
     the larger of index_mem_factor * index_mem, capped at 128Gi, which covers vg minimizer and vg
     haplotypes on a small graph without reserving a terabyte on a big panel, and
     INDEX_MEMORY_PER_SNARLS_BYTE times the size of the graph's snarls file, which covers vg index -j on a
-    big graph.  a gref graph has no snarls file, so it uses the snarls of the phase it was made from
-    (sizing's source_dict and source_tag), whose topology it has """
+    big graph """
     if options.indexMemory:
         return sizing['index_mem']
     memory = min(int(sizing['index_mem'] * sizing['index_mem_factor']), 128 * 2**30)
     snarls_id = index_dict.get('{}snarls'.format(tag))
-    if not snarls_id and sizing.get('source_dict'):
-        snarls_id = sizing['source_dict'].get('{}snarls'.format(sizing['source_tag']))
     if snarls_id:
         memory = max(memory, snarls_id.size * INDEX_MEMORY_PER_SNARLS_BYTE)
     return cactus_clamp_memory(memory)
@@ -4646,8 +4766,8 @@ def make_haplo_index(job, options, config, index_dict, giraffe_dict, tag='', siz
         # -P always roots the snarl tree on the true reference: it must be an acyclic linear backbone,
         # so never the graph-reference cover (whose _alt fragments make a top-level chain that loops).
         # -P is a prefix that upweights the end nodes of the paths it matches, so -P gref_<ref> would
-        # take in the fragments too.  on gref.gbz, -P <ref> roots on exactly the base gref_<ref>
-        # paths, which are copies of the reference paths and so end on the same nodes
+        # take in the fragments too.  in a graph with gref paths -P <ref> roots on the reference's
+        # own, which the gref copies of them follow node for node
         dist_path += '1'
         dist_cmd = ['vg', 'index', '-t', str(job.cores), '-j', dist_path, gbz_path, '--no-nested-distance',
                     '-P', options.reference[0]]
@@ -4748,100 +4868,17 @@ def snarl_stats(job, options, config, vg_path, vg_id):
 
     return job.fileStore.writeGlobalFile(snarl_stats_path)
 
-def build_vg_indexes_and_vcf(parent_job, options, config, phase, phase_vg_ids, vg_ids,
-                             tag, index_mem, max_mem, vcf_ref=None, vcftag=None,
-                             ref_fasta_dict=None, do_haplo=False, is_gref=False,
-                             decon_L=None, source_index_job=None, source_tag=None,
-                             contig_fai_ids=None):
-    """ Common workflow: per-chrom VG -> GFA -> GBZ (+snarls unless is_gref), with optional VCF and haplo.
-    phase is the graph type (full, clip or filter) the VGs are, or are the gref graph of: a VCF is made
-    if it is one of the --vcf types, and waved if it is one of the --vcfwave types.
-    For the gref graph (is_gref) the topology matches the base graph, so no snarls are built, but
-    its haplo index must be its own.  source_index_job is the make_vg_indexes job of the phase the
-    gref graph was made from, and source_tag its tag: its snarls size the haplo index.
-    contig_fai_ids, one per chromosome, give the whole contig lengths for the VCF header of a gref graph
-    that has them in pieces (see compute_gref_paths).  Returns list of output dicts to append to out_dicts.
-    """
-    out_dicts = []
-
-    # per-chromosome GFA conversion
-    gfa_root_job = Job(walltime=cactus_walltime())
-    parent_job.addFollowOn(gfa_root_job)
-    gfa_ids = []
-    for vg_path, vg_id, input_vg_id in zip(options.vg, phase_vg_ids, vg_ids):
-        gfa_job = gfa_root_job.addChildJobFn(vg_to_gfa, options, config, vg_path, vg_id,
-                                             disk=input_vg_id.size * 10,
-                                             memory=min(max(2**31, input_vg_id.size * 16), max_mem),
-                                             walltime=scaled_walltime(VG_TO_GFA_SECS_PER_GB,
-                                                                      input_vg_id.size, io_multiple=5))
-        gfa_ids.append(gfa_job.rv())
-
-    # GBZ from merged GFA.  the gref graph reuses the base graph's snarls (identical topology),
-    # so skip its snarls build (do_snarls=False) rather than emit a redundant gref.snarls.
-    gbz_job = gfa_root_job.addFollowOnJobFn(make_vg_indexes, options, config, gfa_ids,
-                                             tag=tag, do_gbz=True, do_snarls=not is_gref,
-                                             ref_samples=(options.reference + [vcf_ref]) if is_gref else None,
-                                             cores=options.indexCores,
-                                             disk=sum(f.size for f in vg_ids) * 6,
-                                             memory=index_mem,
-                                             walltime=scaled_walltime(MAKE_VG_INDEXES_SECS_PER_GB,
-                                                                      sum(f.size for f in vg_ids)))
-    out_dicts.append(gbz_job.rv())
-    index_dict = gbz_job.rv()
-
-    # optional VCF.  vcf_ref is also what makes the gref sample reference-sense in the merged GFA
-    # above, so it stays set even when no VCF was asked for -- --vcf is the switch for that, as
-    # it is for the base graph of the same type
-    if vcf_ref and phase in options.vcf:
-        vcf_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, phase,
-                                                 index_mem, vcf_ref, phase_vg_ids,
-                                                 ref_fasta_dict, vcftag=vcftag,
-                                                 contig_fai_ids=contig_fai_ids, walltime=cactus_walltime())
-        out_dicts.append(vcf_job.rv())
-
-        if decon_L is not None:
-            # --vcfL adds a clustered VCF alongside the ones above (see make_vcf).  it reuses
-            # vcftag, onto which make_vcf appends the .L<NN> suffix
-            l_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, phase,
-                                                   index_mem, vcf_ref, phase_vg_ids,
-                                                   ref_fasta_dict, vcftag=vcftag,
-                                                   decon_L=decon_L, contig_fai_ids=contig_fai_ids,
-                                                   walltime=cactus_walltime())
-            out_dicts.append(l_job.rv())
-
-    # optional haplo index
-    if do_haplo:
-        # see the other make_haplo_index call site.  the rate is the source phase's, whose topology this has
-        sizing = dict(index_mem=index_mem, index_mem_factor=1.5,
-                      disk=sum(f.size for f in vg_ids) * 16,
-                      walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB[source_tag.rstrip('.')],
-                                               sum(f.size for f in vg_ids),
-                                               io_multiple=0.5))
-        if source_index_job:
-            sizing.update(source_dict=source_index_job.rv(), source_tag=source_tag)
-        haplo_job = gbz_job.addFollowOnJobFn(make_haplo_index, options, config, index_dict,
-                                              None, tag=tag, sizing=sizing,
-                                              walltime=cactus_walltime())
-        if source_index_job:
-            # the source phase's indexes are not otherwise done before this graph's, and
-            # index_job_memory reads its snarls
-            source_index_job.addFollowOn(haplo_job)
-        out_dicts.append(haplo_job.rv())
-
-    return out_dicts
-
-def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=False):
+def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref):
     """ run vg paths -u on a single per-chromosome VG to add graph reference paths
 
-    returns the graph with them for the gref outputs, the segment table, a .fai of the whole lengths
-    of the gref contigs, and, if carry, the graph with them for the next phase to clip (otherwise
-    None).  the two graphs differ only in a full graph, whose minigraph paths the clip phase still
-    needs (clip-vg -a and -d): the cover is never taken from them, and the graph for the outputs
-    leaves them out, as drop_graph_event does.  the next phase clips the graph with them in it, which
-    cuts the gref paths down without letting them decide anything (see clip_vg), so each later graph
-    gets what it keeps of them, in these coordinates.  vg gives a contig the length of the last of its
-    pieces in a graph, so the .fai is what puts the whole length back in its VCF header (see
-    deconstruct)
+    returns the graph with them, the segment table, and a .fai of the whole lengths of the gref
+    contigs.  from here on the gref paths are part of the graph: each later phase clips it with them
+    in it, which cuts them down to what it keeps without letting them decide anything (see clip_vg),
+    so each later graph has what is left of them, in these coordinates.  a full graph keeps its
+    minigraph paths, which the clip phase still needs (clip-vg -a and -d) and its outputs leave out as
+    they always have, but the cover is never taken from them.  vg gives a contig the length of the
+    last of its pieces in a graph, so the .fai is what puts the whole length back in the VCF header
+    of a graph clipped from this one (see deconstruct)
     """
     work_dir = job.fileStore.getLocalTempDir()
     vg_path = os.path.join(work_dir, os.path.basename(vg_path))
@@ -4859,7 +4896,7 @@ def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=Fals
     # vg paths -u treats "no path matches the prefix" as fatal, but every other per-chromosome
     # consumer of the reference tolerates it (see deconstruct()).  a chromosome with no reference
     # simply has no cover to compute, which is not a reason to fail a multi-day run, so hand the
-    # graph back untouched instead
+    # graph back as it is
     graph_paths = [p.strip() for p in
                    cactus_call(parameters=['vg', 'paths', '-x', vg_path, '-L'], check_output=True).split('\n')
                    if p.strip()]
@@ -4867,21 +4904,23 @@ def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=Fals
     if not ref_paths:
         RealtimeLogger.warning('No reference {} found in {}: graph reference paths skipped'.format(
             vcf_ref, os.path.basename(vg_path)))
-        shutil.copyfile(vg_path, gref_vg_path)
         for empty_path in [segs_path, fai_path]:
             with open(empty_path, 'w'):
                 pass
-        gref_vg_id = job.fileStore.writeGlobalFile(gref_vg_path)
-        return gref_vg_id, job.fileStore.writeGlobalFile(segs_path), job.fileStore.writeGlobalFile(fai_path), \
-            gref_vg_id if carry else None
+        return vg_id, job.fileStore.writeGlobalFile(segs_path), job.fileStore.writeGlobalFile(fai_path)
+
+    # a graph that has them already would get a second set on top, which vg would not tell apart
+    # from the first
+    if any(p.split('#')[0] == gref_sample for p in graph_paths):
+        raise RuntimeError('{} already has graph reference paths ({}): --gref adds them to a graph that '
+                           'has none'.format(os.path.basename(vg_path), gref_sample))
 
     # vg paths -u skips any -Q match that already looks like a gref path, so a reference contig
     # ending in _<N>_alt would be silently dropped from the cover and its name handed to a
     # synthetic fragment of some other contig.  say so rather than shipping that
-    gref_name_re = re.compile(r'_\d+_alt$')
     for ref_path in ref_paths:
         locus = ref_path.split('#')[2] if ref_path.count('#') >= 2 else ref_path
-        if gref_name_re.search(locus):
+        if GREF_FRAGMENT_RE.search(locus):
             raise RuntimeError(
                 '--gref cannot be used with a reference contig named {} (in {}): the _<N>_alt suffix is '
                 'how cactus and vg identify synthetic graph-reference fragments, so a real contig using '
@@ -4889,10 +4928,10 @@ def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=Fals
                 '--gref.'.format(locus, os.path.basename(vg_path)))
 
     # the "full" phase graphs still carry minigraph path fragments (clip_vg keeps them, and
-    # drop_graph_event only runs on the copies that get exported).  vg paths -u would happily
-    # source a synthetic reference fragment from one, naming a path in the segment table that
+    # drop_graph_event and make_vg_indexes take them out of what gets exported).  vg paths -u would
+    # happily source a synthetic reference fragment from one, naming a path in the segment table that
     # exists in nothing the user receives, so they are kept out of the cover.  they stay in the
-    # graph, which the clip phase may still need
+    # graph, which the clip phase still needs
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"),
                                     "assemblyName", default="_MINIGRAPH_")
     has_graph_event = any(p.split('#')[0] == graph_event for p in graph_paths)
@@ -4902,27 +4941,18 @@ def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=Fals
            '--gref-segs', segs_path,
            '-t', str(job.cores)]
     if has_graph_event:
+        # vg paths -u heeds --exclude-sample in the vg whose vg clip carries gref paths, which says
+        # so (see require_gref_clipping): they came together.  an older vg takes the option, which
+        # it has for selecting paths, and builds the cover from the sample all the same
+        require_gref_clipping('vg clip')
         cmd += ['--exclude-sample', graph_event]
     cactus_call(parameters=cmd, outfile=gref_vg_path, job_memory=job.memory)
 
     # vg names the new sample itself, and every stage after this one addresses it by the name
     # cactus derived above -- deconstruct -P, extract_vg_fasta -S, the RS tag on the exported
     # graph.  a mismatch would not fail, it would quietly produce nothing, so check it here.  their
-    # lengths go in the .fai: the whole contig, from the start of its first piece, if it is in pieces
-    # here already, to the end of its last
-    gref_lengths = cactus_call(parameters=['vg', 'paths', '-x', gref_vg_path, '-E', '-S', gref_sample],
-                               check_output=True)
-    gref_path_re = re.compile(r'^{}#[^#]*#([^#\[]+)(?:#\d+)?(?:\[(\d+)(?:-\d+)?\])?$'.format(re.escape(gref_sample)))
-    contig_lengths = {}
-    for line in gref_lengths.split('\n'):
-        toks = line.split('\t')
-        if len(toks) == 2:
-            match = gref_path_re.match(toks[0])
-            if not match:
-                raise RuntimeError('vg paths -u made a graph reference path named {} in {}, which is not '
-                                   '{}#<haplotype>#<contig>'.format(toks[0], os.path.basename(vg_path), gref_sample))
-            contig = match.group(1)
-            contig_lengths[contig] = max(contig_lengths.get(contig, 0), int(match.group(2) or 0) + int(toks[1]))
+    # lengths go in the .fai: here every contig is in one piece, so it is its whole length
+    contig_lengths = gref_contig_lengths(gref_vg_path, gref_sample, job_memory=job.memory)
     if not contig_lengths:
         raise RuntimeError(
             'vg paths -u did not create the expected sample {} in {}. Cactus reproduces vg\'s naming '
@@ -4945,17 +4975,9 @@ def compute_gref_paths(job, config, options, vg_path, vg_id, vcf_ref, carry=Fals
                         '--exclude-sample asked it not to. vg is too old for --gref: it needs a version '
                         'whose vg paths -u leaves out the samples --exclude-sample names'.format(
                             line.split('\t')[3], graph_event, line.split('\t', 1)[0], os.path.basename(vg_path)))
-        # the outputs leave the minigraph paths out, as drop_graph_event does for the full graph
-        export_vg_path = gref_vg_path + '.nomg'
-        cactus_call(parameters=['vg', 'paths', '-d', '-S', graph_event, '-x', gref_vg_path],
-                    outfile=export_vg_path, job_memory=job.memory)
-        export_id = job.fileStore.writeGlobalFile(export_vg_path)
-        carry_id = job.fileStore.writeGlobalFile(gref_vg_path) if carry else None
-    else:
-        export_id = job.fileStore.writeGlobalFile(gref_vg_path)
-        carry_id = export_id if carry else None
 
-    return export_id, job.fileStore.writeGlobalFile(segs_path), job.fileStore.writeGlobalFile(fai_path), carry_id
+    return job.fileStore.writeGlobalFile(gref_vg_path), job.fileStore.writeGlobalFile(segs_path), \
+        job.fileStore.writeGlobalFile(fai_path)
 
 def merge_gref_segs(job, vg_paths, segs_ids):
     """ concatenate per-chromosome gref segment TSV files, skipping duplicate headers """

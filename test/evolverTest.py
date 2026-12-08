@@ -824,7 +824,11 @@ class TestCase(unittest.TestCase):
         if collapse:
             cactus_pangenome_cmd += ['--collapse']
         if gref:
-            cactus_pangenome_cmd += ['--gref'] + ([gref] if isinstance(gref, str) else list(gref))
+            # gref=True is a bare --gref, which computes the paths on the full graph
+            cactus_pangenome_cmd += ['--gref'] + ([gref] if isinstance(gref, str) else [])
+            # the full graph's gbz, which the other graphs' gref paths are checked against.  asking for
+            # any gbz turns off the default --gfa clip, which the checks read, so it is asked for too
+            cactus_pangenome_cmd += ['--gbz', 'full', 'clip', 'filter', '--gfa', 'clip']
         if vcfL is not None:
             cactus_pangenome_cmd += ['--vcfL', str(vcfL)]
         if extend:
@@ -996,14 +1000,15 @@ class TestCase(unittest.TestCase):
                 event_of[toks[1]] = toks[0]
         self.assertEqual(set(input_bp.keys()), set(events))
 
-        # what actually survived into the clipped graph, straight off its W-lines
+        # what actually survived into the clipped graph, straight off its W-lines.  graph reference
+        # paths (--gref) are in it too, but are no input genome, as the minigraph is not
         coverage = {}
         with gzip.open(os.path.join(join_path, 'yeast.gfa.gz'), 'rt') as gfa_file:
             for line in gfa_file:
                 if not line.startswith('W'):
                     continue
                 fields = line.split('\t')
-                if fields[1] == '_MINIGRAPH_':
+                if fields[1] == '_MINIGRAPH_' or fields[1].startswith('gref_'):
                     continue
                 coverage.setdefault((fields[1] + '#' + fields[2], fields[3]), []).append(
                     (int(fields[4]), int(fields[5])))
@@ -1394,56 +1399,61 @@ class TestCase(unittest.TestCase):
                 self.assertGreaterEqual(os.path.getsize(os.path.join(join_path, 'yeast.chroms', chr + '.full.og')), 3000000)
                 self.assertGreaterEqual(os.path.getsize(os.path.join(join_path, 'yeast.chroms', chr + '.og')), 3000000)
 
-        # make sure graph reference outputs exist and are sane
+        # make sure the graph reference paths are in the graphs, and their VCFs beside the others
         if expect_gref:
-            # check that aug GBZ exists and has at least as many nodes as the clip GBZ
-            gref_gbz_path = os.path.join(join_path, 'yeast.gref.gbz')
-            self.assertTrue(os.path.exists(gref_gbz_path))
-            gref_nodes = int(subprocess.check_output(['vg', 'stats', '-N', gref_gbz_path]).strip().decode('utf-8'))
-            self.assertGreaterEqual(gref_nodes, clip_nodes)
+            gref_sample = 'gref_S288C'
+            clip_gbz_path = os.path.join(join_path, 'yeast.gbz')
+            full_gbz_path = os.path.join(join_path, 'yeast.full.gbz')
+            filter_gbz_path = os.path.join(join_path, 'yeast.d2.gbz')
 
-            # check that aug GFA exists and is non-trivial
-            gref_gfa_path = os.path.join(join_path, 'yeast.gref.gfa.gz')
-            self.assertTrue(os.path.exists(gref_gfa_path))
-            self.assertGreaterEqual(os.path.getsize(gref_gfa_path), 1000000)
+            # they are part of the graphs, so there are no gref graphs of their own
+            for gref_graph in ['yeast.gref.gbz', 'yeast.gref.gfa.gz', 'yeast.gref.hapl', 'yeast.full.gref.gbz',
+                               'yeast.d2.gref.gbz', 'yeast.gref.snarls']:
+                self.assertFalse(os.path.exists(os.path.join(join_path, gref_graph)))
 
-            # the gref graph is topologically identical to the base graph, so it gets no snarls
-            # of its own: the base graph's yeast.snarls applies to yeast.gref.gbz directly
-            self.assertFalse(os.path.exists(os.path.join(join_path, 'yeast.gref.snarls')))
-            self.assertTrue(os.path.exists(os.path.join(join_path, 'yeast.snarls')))
-
-            # check that aug raw VCF exists and has some records
-            gref_raw_vcf_path = os.path.join(join_path, 'yeast.gref.raw.vcf.gz')
-            self.assertTrue(os.path.exists(gref_raw_vcf_path))
-            gref_raw_vcf_records = int(subprocess.check_output(
-                'bcftools view -H {} | wc -l'.format(gref_raw_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_raw_vcf_records, 0)
-
-            # count _alt (gref) records in the raw VCF
-            gref_raw_alt_records = int(subprocess.check_output(
-                'bcftools view -H {} | grep "_alt" | wc -l'.format(gref_raw_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_raw_alt_records, 0)
-
-            # check that aug vcfbub VCF exists and gref _alt records survive vcfbub
-            # (vg counts LV within each reference contig, so a gref contig's own top-level sites
-            #  are at LV=0 and survive the same --max-level 0 pass the base contigs get)
-            gref_bub_vcf_path = os.path.join(join_path, 'yeast.gref.vcf.gz')
-            self.assertTrue(os.path.exists(gref_bub_vcf_path))
-            gref_bub_alt_records = int(subprocess.check_output(
-                'bcftools view -H {} | grep "_alt" | wc -l'.format(gref_bub_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_bub_alt_records, 0)
-
-            # the haplo index, unlike the snarls, cannot be shared: the gref paths renumber the
-            # GBWT paths it refers to, so gref.gbz gets its own.  --statistics loads the .hapl
-            # against the graph without needing kmers, and fails on a mismatched pair
+            # computed on the full graph, they are in every graph after it, fragments and all, and
+            # reference-sense in each: a haplotype-sense gref path is one the gbz demoted
+            for gbz_path in [full_gbz_path, clip_gbz_path, filter_gbz_path]:
+                ref_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-R']).decode('utf-8').split()
+                gref_paths = [p for p in ref_sense if p.startswith(gref_sample + '#')]
+                self.assertTrue(any(re.search(r'_\d+_alt(\[|#|$)', p) for p in gref_paths),
+                                'no gref fragments in {}'.format(gbz_path))
+                hap_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-H']).decode('utf-8').split()
+                self.assertEqual([p for p in hap_sense if p.startswith('gref_')], [])
+            # and so in what is made from them: the chromosome graphs, the haplotype index
+            chrom_paths = subprocess.check_output(['vg', 'paths', '-x', os.path.join(join_path, 'yeast.chroms', 'chrI.vg'),
+                                                   '-L', '-S', gref_sample]).decode('utf-8').split()
+            self.assertGreater(len(chrom_paths), 0)
             if expect_haplo:
-                gref_hapl_path = os.path.join(join_path, 'yeast.gref.hapl')
-                self.assertGreaterEqual(os.path.getsize(gref_hapl_path), 9000000)
-                subprocess.check_call(['vg', 'haplotypes', '-i', gref_hapl_path, '--statistics', 'S288C',
-                                       gref_gbz_path], stdout=subprocess.DEVNULL)
+                subprocess.check_call(['vg', 'haplotypes', '-i', os.path.join(join_path, 'yeast.hapl'),
+                                       '--statistics', 'S288C', clip_gbz_path], stdout=subprocess.DEVNULL)
+
+            # a gref coordinate is the same in every graph: the clip and filter graphs' gref paths are
+            # pieces of the full graph's, at their offsets in them, and so are the .gref VCF's REFs
+            gref_raw_vcf_path = os.path.join(join_path, 'yeast.gref.raw.vcf.gz')
+            gref_bub_vcf_path = os.path.join(join_path, 'yeast.gref.vcf.gz')
+            self._check_gref_projection(full_gbz_path, clip_gbz_path, [gref_raw_vcf_path, gref_bub_vcf_path], gref_sample)
+            self._check_gref_projection(full_gbz_path, filter_gbz_path, [], gref_sample)
+
+            # the .gref VCFs have the sites on the gref fragments, which the reference's VCF has none
+            # of, and nothing else, and the same samples: so the two concatenate into one
+            main_vcf_path = os.path.join(join_path, 'yeast.vcf.gz')
+            self.assertFalse(any(re.search(r'_\d+_alt$', contig) for contig in self._vcf_contigs_with_records(main_vcf_path)))
+            main_samples = subprocess.check_output(['bcftools', 'query', '-l', main_vcf_path])
+            for gref_vcf_path in [gref_raw_vcf_path, gref_bub_vcf_path]:
+                contigs = self._vcf_contigs_with_records(gref_vcf_path)
+                self.assertGreater(len(contigs), 0)
+                for contig in contigs:
+                    self.assertRegex(contig, r'_\d+_alt$')
+                header = subprocess.check_output(['bcftools', 'view', '-h', gref_vcf_path]).decode('utf-8')
+                for match in re.finditer(r'##contig=<ID=([^,>]+)', header):
+                    self.assertRegex(match.group(1), r'_\d+_alt$')
+                self.assertEqual(subprocess.check_output(['bcftools', 'query', '-l', gref_vcf_path]), main_samples)
+            all_vcf_path = os.path.join(self.tempDir, 'yeast.all.vcf.gz')
+            subprocess.check_call(['bcftools', 'concat', main_vcf_path, gref_bub_vcf_path, '-Oz', '-o', all_vcf_path])
+            def count_records(vcf_path):
+                return int(subprocess.check_output('bcftools view -H {} | wc -l'.format(vcf_path), shell=True).strip())
+            self.assertEqual(count_records(all_vcf_path), count_records(main_vcf_path) + count_records(gref_bub_vcf_path))
 
             # check that the gref segments table exists and has content
             gref_segs_path = os.path.join(join_path, 'yeast.gref.gref-segs.tsv.gz')
@@ -1452,17 +1462,6 @@ class TestCase(unittest.TestCase):
             num_lines = int(subprocess.check_output(
                 'gzip -dc {} | wc -l'.format(gref_segs_path), shell=True).strip())
             self.assertGreater(num_lines, 1)
-
-            # with --gref full clip the paths are computed on the full graph, and the clip graph gets
-            # them cut down to what clipping left: the same coordinates in both graphs
-            if expect_gref is not True and 'full' in expect_gref:
-                full_gref_gbz_path = os.path.join(join_path, 'yeast.full.gref.gbz')
-                self.assertTrue(os.path.exists(full_gref_gbz_path))
-                self.assertTrue(os.path.exists(os.path.join(join_path, 'yeast.full.gref.gfa.gz')))
-                # no --vcf full, so no gref VCF of the full graph either
-                self.assertFalse(os.path.exists(os.path.join(join_path, 'yeast.full.gref.vcf.gz')))
-                self._check_gref_projection(full_gref_gbz_path, gref_gbz_path,
-                                            [gref_raw_vcf_path, gref_bub_vcf_path], 'gref_S288C')
 
         if vcfL is not None:
             # --vcfL only ever ADDS VCFs: everything checked above must still be there
@@ -2620,30 +2619,85 @@ class TestCase(unittest.TestCase):
                                  '{}: ##contig {} does not have the source length'.format(vcf_path, match.group(1)))
         return len(pieces)
 
-    def testGrefBypassOneTypeLocal(self):
-        """ --gref names one graph type in bypass mode: the paths get from one type to the next by
-        being clipped along with it, and bypass mode clips nothing.  --gref full clip with --vgFull
-        and --vgClip is refused before anything runs, rather than giving each graph a cover of its
-        own in its own coordinates """
+    def _write_nested_gref_vg(self, work_dir, with_gref=True):
+        """ the graph of _write_nested_gref_gfa as chr1.vg in work_dir, with gref paths computed on it
+        as compute_gref_paths does, unless with_gref is False.  returns its path """
+        gfa_path = os.path.join(work_dir, 'chr1.gfa')
+        self._write_nested_gref_gfa(gfa_path)
+        base_vg_path = os.path.join(work_dir, 'chr1.base.vg')
+        with open(base_vg_path, 'wb') as vg_file:
+            subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
+        vg_path = os.path.join(work_dir, 'chr1.vg')
+        if with_gref:
+            with open(vg_path, 'wb') as vg_file:
+                subprocess.check_call(['vg', 'paths', '-x', base_vg_path, '-u', '-Q', 'REF', '--min-gref-len', '50'],
+                                      stdout=vg_file)
+        else:
+            os.rename(base_vg_path, vg_path)
+        return vg_path
+
+    def testGrefBypassLocal(self):
+        """ in bypass mode nothing computes gref paths: the graphs have the ones they were made with,
+        and --gref names the first type given that has them.  a graph that has none is refused
+        rather than given an empty .gref VCF, and so is a --gref type of which no graph is given, and
+        one whose graphs have none, though a later type's do """
         binariesMode = 'local'
         work_dir = os.path.join(self.tempDir, 'gref-bypass')
         os.makedirs(work_dir)
-        gfa_path = os.path.join(work_dir, 'chr1.gfa')
-        self._write_nested_gref_gfa(gfa_path)
-        full_vg_path = os.path.join(work_dir, 'chr1.full.vg')
-        clip_vg_path = os.path.join(work_dir, 'chr1.vg')
-        for vg_path in [full_vg_path, clip_vg_path]:
-            with open(vg_path, 'wb') as vg_file:
-                subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
-        join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref-bypass',
-                    '--vgFull', full_vg_path, '--vgClip', clip_vg_path,
-                    '--outDir', os.path.join(work_dir, 'join'), '--outName', 'gb',
-                    '--reference', 'REF', '--gref', 'full', 'clip',
-                    '--binariesMode', binariesMode, '--workDir', self.tempDir, '--maxCores', '4']
-        result = subprocess.run(join_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        vg_path = self._write_nested_gref_vg(work_dir, with_gref=False)
+        def run_join(tag, args):
+            join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref-bypass-' + tag,
+                        '--outDir', os.path.join(work_dir, 'join-' + tag), '--outName', 'gb',
+                        '--reference', 'REF', '--binariesMode', binariesMode, '--workDir', self.tempDir,
+                        '--maxCores', '4', '--retryCount', '0'] + args
+            return subprocess.run(join_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # a graph made without --gref
+        result = run_join('none', ['--vgFull', vg_path, '--vcf', 'full', '--gref', 'full'])
         self.assertNotEqual(result.returncode, 0)
-        # the refusal, and not some other failure
-        self.assertIn('can name only one graph type', result.stderr.decode('utf-8'))
+        self.assertIn('no graph reference paths', result.stderr.decode('utf-8'))
+
+        # a --gref type with no graph of it or after it
+        result = run_join('type', ['--vgFull', vg_path, '--vcf', 'full', '--gref', 'clip'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('names no graph type given', result.stderr.decode('utf-8'))
+
+        # a --gref type whose graphs lack them, though a later type's have them.  no .gref VCF is made
+        # from the full graph here, but the clip graph's takes its contig lengths (and FASTA) from it
+        clip_dir = os.path.join(work_dir, 'clip')
+        os.makedirs(clip_dir)
+        clip_vg_path = self._write_nested_gref_vg(clip_dir)
+        result = run_join('first', ['--vgFull', vg_path, '--vgClip', clip_vg_path, '--vcf', 'clip', '--gref', 'full'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no graph reference paths', result.stderr.decode('utf-8'))
+
+        # the graphs of the --gref type give every .gref VCF of the run its contig lengths (and its
+        # FASTA): a clip graph that has lost the end of a fragment still gives its whole length.  the
+        # end is cut off with a BED interval, which takes no node with it
+        frag_lengths = dict(line.split('\t') for line in subprocess.check_output(
+            ['vg', 'paths', '-x', clip_vg_path, '-E', '-S', 'gref_REF']).decode('utf-8').split('\n')
+                            if '_alt\t' in line)
+        frag, frag_len = max(frag_lengths.items(), key=lambda kv: int(kv[1]))
+        cut_dir = os.path.join(work_dir, 'cut')
+        os.makedirs(cut_dir)
+        cut_bed_path = os.path.join(cut_dir, 'cut.bed')
+        with open(cut_bed_path, 'w') as cut_bed:
+            cut_bed.write('{}\t{}\t{}\n'.format(frag, int(frag_len) - 100, frag_len))
+        cut_vg_path = os.path.join(cut_dir, 'chr1.vg')
+        with open(cut_vg_path, 'wb') as cut_vg:
+            subprocess.check_call(['clip-vg', clip_vg_path, '-e', 'REF', '-b', cut_bed_path], stdout=cut_vg,
+                                  stderr=subprocess.DEVNULL)
+        cut_paths = subprocess.check_output(['vg', 'paths', '-x', cut_vg_path, '-L']).decode('utf-8').split()
+        self.assertIn('{}[0-{}]'.format(frag, int(frag_len) - 100), cut_paths)
+        result = run_join('lengths', ['--vgFull', clip_vg_path, '--vgClip', cut_vg_path, '--vcf', 'full', 'clip',
+                                      '--gref', 'full'])
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8')[-2000:])
+        def contig_lines(vcf_path):
+            header = subprocess.check_output(['bcftools', 'view', '-h', vcf_path]).decode('utf-8')
+            return [line for line in header.split('\n') if line.startswith('##contig')]
+        full_contigs = contig_lines(os.path.join(work_dir, 'join-lengths', 'gb.full.gref.vcf.gz'))
+        self.assertIn('##contig=<ID={},length={}>'.format(frag.split('#')[2], frag_len), full_contigs)
+        self.assertEqual(contig_lines(os.path.join(work_dir, 'join-lengths', 'gb.gref.vcf.gz')), full_contigs)
 
     def _vcf_contigs_with_records(self, vcf_path):
         """ the set of CHROMs that actually carry at least one record """
@@ -2651,21 +2705,19 @@ class TestCase(unittest.TestCase):
         return set(query.decode('utf-8').split())
 
     def testGrefNestedVcfLocal(self):
-        """ --gref on a deliberately deeply-nested graph: flattening the gref VCF must not empty
-        out a gref contig, and the gref gbz must be able to deconstruct itself """
+        """ --gref on a deliberately deeply-nested graph: flattening the .gref VCF must not empty out
+        a gref fragment, the .gref VCF and the reference's must split the graph's sites between them,
+        and the graph must be able to deconstruct itself against the gref sample.  the graph comes
+        in with --vgFull, with its gref paths made as compute_gref_paths makes them """
         binariesMode = 'local'
         work_dir = os.path.join(self.tempDir, 'gref-nested')
         os.makedirs(work_dir)
-        gfa_path = os.path.join(work_dir, 'chr1.gfa')
-        vg_path = os.path.join(work_dir, 'chr1.vg')
-        self._write_nested_gref_gfa(gfa_path)
-        with open(vg_path, 'wb') as vg_file:
-            subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
+        vg_path = self._write_nested_gref_vg(work_dir)
 
         out_dir = os.path.join(work_dir, 'join')
         join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref',
                     '--vgFull', vg_path, '--outDir', out_dir, '--outName', 'gt',
-                    '--reference', 'REF', '--vcf', 'full', '--gref', 'full',
+                    '--reference', 'REF', '--vcf', 'full', '--gref', 'full', '--gbz', 'full',
                     '--clip', '0', '--filter', '0',
                     '--binariesMode', binariesMode, '--logInfo',
                     '--workDir', self.tempDir, '--maxCores', '4']
@@ -2677,6 +2729,7 @@ class TestCase(unittest.TestCase):
         subprocess.check_call(join_cmd)
 
         # the gref outputs carry their graph type, as the VCFs do: full, here
+        main_raw_path = os.path.join(out_dir, 'gt.full.raw.vcf.gz')
         raw_path = os.path.join(out_dir, 'gt.full.gref.raw.vcf.gz')
         bub_path = os.path.join(out_dir, 'gt.full.gref.vcf.gz')
 
@@ -2684,45 +2737,52 @@ class TestCase(unittest.TestCase):
         # level, the test still passes everything below while covering nothing.  vg counts LV
         # within each reference contig, so a fragment's own sites are LV=0 however deeply the
         # bubble holding them is nested -- what marks the fragment as nested is its PS naming a
-        # base-contig site that is itself nested
-        rows = subprocess.check_output(
-            'bcftools query -f "%CHROM\\t%ID\\t%INFO/LV\\t%INFO/PS\\n" {}'.format(raw_path),
-            shell=True).decode('utf-8')
+        # base-contig site that is itself nested.  those are in the reference's VCF
         level_of = {}
         gref_parents = []
-        for row in rows.split('\n'):
-            fields = row.split('\t')
-            if len(fields) != 4:
-                continue
-            chrom, snarl_id, level, parent = fields
-            level_of[snarl_id] = level
-            if chrom.endswith('_alt'):
-                gref_parents.append(parent)
+        for vcf_path in [main_raw_path, raw_path]:
+            rows = subprocess.check_output(
+                'bcftools query -f "%CHROM\\t%ID\\t%INFO/LV\\t%INFO/PS\\n" {}'.format(vcf_path),
+                shell=True).decode('utf-8')
+            for row in rows.split('\n'):
+                fields = row.split('\t')
+                if len(fields) != 4:
+                    continue
+                chrom, snarl_id, level, parent = fields
+                level_of[snarl_id] = level
+                if chrom.endswith('_alt'):
+                    gref_parents.append(parent)
         deep_gref = [parent for parent in gref_parents
                      if level_of.get(parent, '').isdigit() and int(level_of[parent]) >= 1]
         self.assertGreater(len(deep_gref), 0)
 
-        # the invariant that matters: flattening drops nested sites, but it must never leave a gref
-        # contig with no records at all when the raw VCF had some
+        # the .gref VCF has the fragments' sites and nothing else, and flattening drops nested sites
+        # but must never leave a fragment with no records at all when the raw VCF had some
         raw_contigs = self._vcf_contigs_with_records(raw_path)
-        self.assertTrue(any(contig.endswith('_alt') for contig in raw_contigs))
+        self.assertGreater(len(raw_contigs), 0)
+        for contig in raw_contigs:
+            self.assertRegex(contig, r'_\d+_alt$')
         self.assertEqual(self._vcf_contigs_with_records(bub_path), raw_contigs)
         if do_wave:
             self.assertEqual(self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.full.gref.wave.vcf.gz')),
                              raw_contigs)
 
-        # every reference contig in the ordinary VCF must survive into the gref VCF: the gref cover
-        # can otherwise absorb a reference interval into a haplotype one and lose the contig
-        for contig in self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.full.vcf.gz')):
-            self.assertIn(contig, raw_contigs)
+        # the graph keeps the gref sample reference-sense, so it can be deconstructed against it, and
+        # what that gives is the reference's VCF and the .gref VCF together: the sites on the copy of
+        # the reference are the reference's own
+        gbz_path = os.path.join(out_dir, 'gt.full.gbz')
+        gbz_vcf = subprocess.check_output(['vg', 'deconstruct', gbz_path, '-P', 'gref_REF', '-C', '-a']).decode('utf-8')
+        def sites(vcf_text):
+            return sorted(tuple(line.split('\t')[i] for i in [0, 1, 3, 4])
+                          for line in vcf_text.split('\n') if line and not line.startswith('#'))
+        split_vcf = ''.join(subprocess.check_output(['bcftools', 'view', '-H', vcf_path]).decode('utf-8')
+                            for vcf_path in [main_raw_path, raw_path])
+        self.assertEqual(sites(gbz_vcf), sites(split_vcf))
 
-        # the gref gbz has to keep the gref sample reference-sense, or it cannot be deconstructed
-        # against the very sample its own VCF is built on
-        subprocess.check_call(['vg', 'deconstruct', os.path.join(out_dir, 'gt.full.gref.gbz'),
-                               '-P', 'gref_REF', '-C', '-a'], stdout=subprocess.DEVNULL)
-
-    def _test_vg_bypass(self, binariesMode):
-        """Test that --vgClip/--vgFilter bypass produces equivalent indexes to the original run"""
+    def _test_vg_bypass(self, binariesMode, expect_gref=False):
+        """Test that --vgClip/--vgFilter bypass produces equivalent indexes to the original run.
+        expect_gref says the graphs have gref paths, from a run with --gref: they keep them, and
+        --gref clip gets the clip graph's .gref VCF from them again """
         import glob
         import re
 
@@ -2750,6 +2810,8 @@ class TestCase(unittest.TestCase):
                       '--gbz', 'clip', 'filter', '--gfa', 'clip',
                       '--vcf', 'clip',
                       '--indexCores', '4'] + cactus_opts
+        if expect_gref:
+            bypass_cmd += ['--gref', 'clip']
         subprocess.check_call(bypass_cmd)
 
         # Compare GBZ stats: bypass clip GBZ should match original clip GBZ
@@ -2785,6 +2847,19 @@ class TestCase(unittest.TestCase):
             'bcftools view -H {} | wc -l'.format(os.path.join(bypass_path, 'yeast.vcf.gz')),
             shell=True).strip())
         self.assertEqual(orig_vcf_records, bypass_vcf_records)
+
+        if expect_gref:
+            # the gref paths come through reference-sense, and give the same .gref VCF
+            for gbz_name in ['yeast.gbz', 'yeast.d2.gbz']:
+                gbz_path = os.path.join(bypass_path, gbz_name)
+                ref_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-R']).decode('utf-8').split()
+                self.assertTrue(any(p.startswith('gref_S288C#') for p in ref_sense))
+                hap_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-H']).decode('utf-8').split()
+                self.assertEqual([p for p in hap_sense if p.startswith('gref_')], [])
+            def records(vcf_path):
+                return subprocess.check_output(['bcftools', 'view', '-H', vcf_path])
+            self.assertEqual(records(os.path.join(bypass_path, 'yeast.gref.vcf.gz')),
+                             records(os.path.join(join_path, 'yeast.gref.vcf.gz')))
 
     def _check_pgrealign(self, binariesMode, references):
         """ the reports of a cactus-pangenome run with --pgrealign, which realigned the tandem repeats it
@@ -2989,17 +3064,17 @@ class TestCase(unittest.TestCase):
         pruneOtherContigs> took off the other chromosomes) that the separation pass later cuts down,
         so the walks GAF has to match that graph and not the cut-down one. """
         name = "local"
-        self._run_yeast_pangenome(name, mgSplit=True, gref=['full', 'clip'], vcfL=0.95, zipWalks='gaf')
+        self._run_yeast_pangenome(name, mgSplit=True, gref=True, vcfL=0.95, zipWalks='gaf')
 
         # check the output
-        self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=True, expect_unchopped_gfa=True, expect_gref=['full', 'clip'], vcfL=0.95)
+        self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=True, expect_unchopped_gfa=True, expect_gref=True, vcfL=0.95)
         self._check_pruned_chrom_minigraphs(os.path.join(self.tempDir, 'join'))
         self._check_chrom_zip_output(os.path.join(self.tempDir, 'join'), walks=True)
         mg_dir = os.path.join(self.tempDir, 'join', 'chrom-minigraph')
         self._check_zip_log(self._yeast_log_path(), [f[:-len('.sv.gfa.gz')] for f in os.listdir(mg_dir) if f.endswith('.sv.gfa.gz')])
 
         # Test bypass re-indexing with --vgClip and --vgFilter
-        self._test_vg_bypass(name)
+        self._test_vg_bypass(name, expect_gref=True)
 
 
 if __name__ == '__main__':
