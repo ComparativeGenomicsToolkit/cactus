@@ -18,6 +18,7 @@ import re
 import shutil
 import math
 import copy
+import tarfile
 from Bio import SeqIO
 from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances, multifurcation_pair_secondaries
 from cactus.shared.common import cactus_call, getOptionalAttrib, zip_gz, cactus_walltime
@@ -38,6 +39,25 @@ def get_divergence_class(distance, params):
         if distance <= float(divergences.attrib[i]):
             return i
     return "default"
+
+
+def get_gpu_aligner(params):
+    """ The aligner that <blast gpu> runs in place of lastz (<blast gpuAligner>): "hspz" for hspZ, whose HSPs
+    cactus-hspz has lastz extend, or "kegalign".  A configuration without the attribute is one from before hspZ,
+    which has no hspzArguments either, and gets KegAlign as it did """
+    aligner = getOptionalAttrib(params.find("blast"), 'gpuAligner', typeFn=str, default='kegalign').lower()
+    if aligner not in ('kegalign', 'hspz'):
+        raise RuntimeError('<blast gpuAligner> must be kegalign or hspz, not {}'.format(aligner))
+    return aligner
+
+
+def get_hspz_cores(params):
+    """ The cores of the job that runs hspZ: those of a lastz job (<blast cpu>, which is --lastzCores), up to
+    the <blast hspzCpu> that hspZ has a use for beside a GPU.  None, for Toil's default, without the first """
+    blast_node = params.find("blast")
+    lastz_cores = getOptionalAttrib(blast_node, 'cpu', typeFn=int, default=None)
+    hspz_cores = getOptionalAttrib(blast_node, 'hspzCpu', typeFn=int, default=None)
+    return min(lastz_cores, hspz_cores) if lastz_cores and hspz_cores else lastz_cores
 
 
 def get_lastz_walltime(distance, params, chunk_a, chunk_b):
@@ -68,7 +88,77 @@ def get_lastz_walltime(distance, params, chunk_a, chunk_b):
     return base
 
 
-def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
+def get_lastz_params(genome_A, genome_B, distance, params):
+    """ The options of the pair's divergence class, for the aligner that <blast gpu> and gpuAligner make it """
+    lastz_params_node = params.find("blast")
+    gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
+    hspz = gpu > 0 and get_gpu_aligner(params) == 'hspz'
+    kegalign = gpu > 0 and not hspz
+    lastz_divergence_node = lastz_params_node.find("hspzArguments" if hspz else "kegalignArguments" if kegalign else "lastzArguments")
+    divergences = params.find("constants").find("divergences")
+    lastz_params = lastz_divergence_node.attrib[get_divergence_class(distance, params)]
+    if not getOptionalAttrib(divergences, 'useDefault', typeFn=bool, default=False):
+        logger.info("For distance {} for genomes {}, {} using {} lastz parameters".format(distance, genome_A,
+                                                                                          genome_B, lastz_params))
+    return lastz_params
+
+
+# Memory for each lastz of a job that runs one a core (cactus-hspz --segmentsIn), for where that comes to more than
+# the job has by the size of its pair of genomes (15 bytes a base, as hspZ's job).  A lastz holds the sequences its
+# segments are in, so a job's worth of them on a small pair needs more than the pair's size says.  Measured in a
+# busco5 run (human, mouse, opossum, chicken, gar) with 32 cores: 1.2 GiB a lastz at most over 16 whole-genome
+# pairs, with chromosomes of up to 760 Mbp; and 18 to 20 GiB a job on pairs of 1.3 to 2.3 Gbp, which 15 bytes a
+# base gives 19 to 32
+LASTZ_MEMORY_PER_CORE = 3 * 2**29
+
+
+def get_hspz_lastz_memory(memory, cores, genome_A, genome_B):
+    """ The memory of the job that runs lastz on hspZ's segments: that of hspZ's job (memory), which goes by the
+    size of the pair, or what its lastz processes, one for each of its cores, need between them if that is more """
+    # a lastz cannot hold more than both genomes, the query's a second time for its other strand, and what it
+    # allocates whatever the sequences (80 MB for its traceback): the bound that matters for small genomes
+    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * (genome_A.size + genome_B.size))
+    return cactus_clamp_memory(max(memory, (cores if cores else 1) * per_core))
+
+
+def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
+    """ The GPU half of an alignment with hspZ (<blast gpuAligner="hspz">): its seeding and gap-free extension,
+    which leave the HSPs they find as lastz segment files.  lastz's gapped extension of them is most of the
+    work, and uses no GPU, so it is not done here, where it would keep the GPUs from the next pair: run_lastz
+    follows this job with the cores of a lastz job and no GPU, and its alignments are this job's """
+    work_dir = job.fileStore.getLocalTempDir()
+    genome_a_file = os.path.join(work_dir, '{}.fa'.format(name_A))
+    genome_b_file = os.path.join(work_dir, '{}.fa'.format(name_B))
+    job.fileStore.readGlobalFile(genome_A, genome_a_file)
+    job.fileStore.readGlobalFile(genome_B, genome_b_file)
+
+    lastz_params_node = params.find("blast")
+    gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
+    cpu = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)
+    # cactus-hspz takes the options of both halves, and gives hspZ its own
+    hspz_cmd = ['cactus-hspz', os.path.basename(genome_a_file), os.path.basename(genome_b_file)] + \
+        get_lastz_params(genome_A, genome_B, distance, params).split(' ') + \
+        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments']
+    cactus_call(parameters=hspz_cmd, work_dir=work_dir, gpus=gpu, cpus=int(job.cores), job_memory=job.memory)
+
+    # a file for each query interval, reference bin and strand: one file for the job store
+    segments_tar = os.path.join(work_dir, 'segments.tar')
+    with tarfile.open(segments_tar, 'w') as tar:
+        tar.add(os.path.join(work_dir, 'segments'), arcname='segments')
+    segments_id = job.fileStore.writeGlobalFile(segments_tar, cleanup=True)
+
+    # lastz's job has what this one has on disk and the segments again, unpacked.  That it asks for more than this
+    # job, in anything, is also what has Toil start it as a job at all: Toil runs a job's only successor in the
+    # job's own allocation whenever its cores, memory and disk are no more than the job's (it does not look at
+    # accelerators, up to Toil 9.6 at least: https://github.com/DataBiosphere/toil/pull/5740 has it do so), and
+    # that would be lastz in the allocation with the GPUs
+    return job.addFollowOnJobFn(run_lastz, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=segments_id,
+                                cores=cpu, disk=job.disk + 2 * os.path.getsize(segments_tar),
+                                memory=get_hspz_lastz_memory(job.memory, cpu, genome_A, genome_B),
+                                walltime=cactus_walltime(get_lastz_walltime(distance, params, genome_A, genome_B))).rv()
+
+
+def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=None):
     # Create a local temporary file to put the alignments in.
     work_dir = job.fileStore.getLocalTempDir()
     alignment_file = os.path.join(work_dir, '{}_{}.paf'.format(name_A, name_B))
@@ -83,13 +173,20 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
     lastz_params_node = params.find("blast")
     gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
     cpu = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)        
-    lastz_divergence_node = lastz_params_node.find("kegalignArguments" if gpu else "lastzArguments")
-    divergences = params.find("constants").find("divergences")
-    lastz_params = lastz_divergence_node.attrib[get_divergence_class(distance, params)]
-    if not getOptionalAttrib(divergences, 'useDefault', typeFn=bool, default=False):
-        logger.info("For distance {} for genomes {}, {} using {} lastz parameters".format(distance, genome_A,
-                                                                                          genome_B, lastz_params))
-    if gpu:
+    hspz = gpu > 0 and get_gpu_aligner(params) == 'hspz'
+    kegalign = gpu > 0 and not hspz
+    lastz_params = get_lastz_params(genome_A, genome_B, distance, params)
+    if hspz:
+        # hspZ has found the HSPs, in the job that had the GPUs (run_hspz): this one has lastz extend them
+        if hspz_segments is None:
+            raise RuntimeError('With <blast gpuAligner="hspz"> the lastz job follows run_hspz, which gives it hspZ\'s segments')
+        with tarfile.open(job.fileStore.readGlobalFile(hspz_segments)) as tar:
+            tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+        lastz_bin = 'cactus-hspz'
+        suffix_a, suffix_b = '', ''
+        lastz_params += ' --segmentsIn=segments --threads={}'.format(int(job.cores))
+        gpu = 0
+    elif kegalign:
         lastz_bin = 'run_kegalign'
         suffix_a, suffix_b = '', ''
         assert gpu > 0
@@ -107,10 +204,10 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
         
     # note: it's very important to set the work_dir here, because cactus_call is not able to
     # sort out the mount directory by itself, presumably due to square brackets...
-    kegalign_messages = cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, returnStdErr=gpu>0, gpus=gpu,
+    kegalign_messages = cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, returnStdErr=kegalign, gpus=gpu,
                                     cpus=cpu, job_memory=job.memory)
 
-    if gpu:
+    if kegalign:
         # run_kegalign can crash and still exit 0, so it's worth taking a moment to check the log for errors
         kegalign_messages = kegalign_messages.lower()
         for line in kegalign_messages.split("\n"):
@@ -526,10 +623,16 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
         for j, chunk_b in enumerate(chunks_b):
             mappers = { "lastz":run_lastz, "minimap2":run_minimap2, "fastga":run_fastga}
             mappingFn = mappers[params.find("blast").attrib["mapper"]]
+            cores = lastz_cores
+            if mappingFn is run_lastz and gpu and get_gpu_aligner(params) == 'hspz':
+                # hspZ has the GPUs in a job of its own, with the few cores it has a use for: it has run_lastz
+                # follow it, with lastz_cores and no GPU
+                mappingFn = run_hspz
+                cores = get_hspz_cores(params)
             memory = lastz_memory if lastz_memory else max(200000000, 15*(chunk_a.size+chunk_b.size))
             chunked_alignment_files.append(job.addChildJobFn(mappingFn, '{}_{}'.format(event_a, i), chunk_a,
                                                              '{}_{}'.format(event_b, j), chunk_b, distance, params,
-                                                             cores=lastz_cores,
+                                                             cores=cores,
                                                              disk=max(4*(chunk_a.size+chunk_b.size), memory),
                                                              memory=cactus_clamp_memory(memory),
                                                              accelerators=accelerators,

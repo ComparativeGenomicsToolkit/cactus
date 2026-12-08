@@ -86,6 +86,8 @@ test-job:
     - git clone https://github.com/ComparativeGenomicsToolkit/cactusTestData
     - export ASAN_OPTIONS="detect_leaks=0"
     - quiet build-debug env CGL_DEBUG=ultra make -j 8
+    # cactus-hspz gives its genomes to lastz as 2bit: its tests are skipped without this (the production Dockerfile pulls it too)
+    - wget -nv http://hgdownload.cse.ucsc.edu/admin/exe/linux.x86_64/faToTwoBit -O bin/faToTwoBit && chmod +x bin/faToTwoBit
     - CACTUS_BINARIES_MODE=local SON_TRACE_DATASETS=$(pwd)/cactusTestData CACTUS_TEST_CHOICE=normal make test
     - pip install -U newick attrs
     - make -j 8 hal_test

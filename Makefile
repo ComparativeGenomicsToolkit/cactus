@@ -103,6 +103,7 @@ testModules = \
     hal/cactus_validateTest.py \
     maf/cactus_phastTest.py \
     paf/pafTest.py \
+    paf/cactus_hspzTest.py \
     preprocessor/cactus_preprocessorTest.py \
     preprocessor/checkPreprocessedSequenceTest.py \
     preprocessor/lastzRepeatMasking/cactus_lastzRepeatMaskTest.py \
