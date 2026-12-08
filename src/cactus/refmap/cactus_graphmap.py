@@ -31,6 +31,7 @@ from cactus.shared.common import unzip_gz, zip_gz
 from cactus.shared.version import cactus_commit
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
+from cactus.refmap.end_pins import pinned_block_length
 from cactus.paf.last_scoring import parse_train_file, minigraph_wfa_penalties
 from toil.job import Job
 from toil.common import Toil
@@ -62,6 +63,10 @@ def main():
     parser.add_argument("--mapCores", type=int, help = "Number of cores for minigraph.  Overrides graphmap cpu in configuration")
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
     parser.add_argument("--collapseRefPAF", help ="Incorporate given (reference-only) self-alignments in PAF format [Experimental]")
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="For input that was cut at shared anchors, to be aligned with cactus-align --pinEnds: map with minigraph's "
+                        "gc-rescue option whatever the config's mapping options (they have it by default), which keeps the alignment "
+                        "of a contig end that lies beyond a rearrangement (sets endPins in <graphmap> in config)")
     parser.add_argument("--inGAF", type=str, default=None,
                         help = "Reuse the mappings in this GAF (from a previous cactus-graphmap or cactus-pangenome run) instead "
                         "of running minigraph for the genomes it covers. For use with a graph made by cactus-minigraph --inGFA")
@@ -190,6 +195,10 @@ def graph_map(options):
             if options.batchSystem.lower() in ['single_machine', 'singleMachine']:
                 mg_cores = min(mg_cores, cactus_cpu_count(), int(options.maxCores) if options.maxCores else sys.maxsize)
                 findRequiredNode(config_node, "graphmap").attrib["cpu"] = str(mg_cores)
+
+            # input cut at anchors: minigraph_map_one() adds what end pins need to the mapping options
+            if getattr(options, 'pinEnds', False):
+                findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
 
             # apply the collapse overrides
             if options.collapse:
@@ -1321,6 +1330,9 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
         opts_list += ["-c"]
     if "-t" not in opts_list:
         opts_list += ["-t", str(int(job.cores))]
+    # input cut at anchors (<graphmap endPins>): keep the alignments of contig ends that graph chaining loses
+    from cactus.refmap.end_pins import end_pin_map_options
+    opts_list += end_pin_map_options(xml_node, opts_list)
     # penalties given in minigraphMapOptions win over the trained ones
     if scores_id and "--wfa-pen" not in opts_list and getOptionalAttrib(xml_node, "lastTrainMap", typeFn=bool, default=False):
         scores_path = os.path.join(work_dir, "mg.train")
@@ -1776,37 +1788,22 @@ def apply_mgsplit_filter_overrides(config_node):
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
-# Seconds per GB of PAF for filter_paf: gaffilter is measured at 1475s on the 34.4 GiB whole-panel
-# PAF and 270s worst case on the 2.2 GiB per-chromosome ones, and the python line-by-line pass that
-# always runs adds about as much again at ~60 MB/s.  Lives here, next to the job, because
-# cactus-graphmap-split and cactus-align both schedule it.
-FILTER_PAF_SECS_PER_GB = 60
-
-def filter_paf(job, paf_id, config, reference=None):
-    """ run basic paf-filtering.  these are quick filters that are best to do on-the-fly when reading the paf and
-        as such, they are called by cactus-graphmap-split and cactus-align, not here
-
-        both callers must pass the same arguments: depending on --noSplit and on how a step-by-step
-        run is driven, this may run before the split, before cactus-align, or both, and those three
-        need to agree """
-    work_dir = job.fileStore.getLocalTempDir()
-    paf_path = os.path.join(work_dir, 'mg.paf')
-    filter_paf_path = os.path.join(work_dir, 'mg.paf.filter')
-    job.fileStore.readGlobalFile(paf_id, paf_path)
-
-    min_block = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minGAFBlockLength", typeFn=int, default=0)
-    min_mapq = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minMAPQ", typeFn=int, default=0)
-    min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
-    min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
-    max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
-    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio,
+                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None):
+    """ filter_paf()'s line filter: the lines of paf_path that pass are written to filter_paf_path.  The lines of the
+    query contigs in pinned (the contigs with an end pin, see end_pinned_queries()) that are longer than min_block
+    pass with a block length of pin_min_block where the others need min_block, and are written to pinned_paf_path
+    instead if one is given.  (A contig no longer than min_block passes with any block length, pinned or not: its
+    lines are filtered, and written, as they are without the pins.)  Returns the lines read and the lines kept per
+    query contig (a contig with none kept is not in the second) """
     # a contig whose alignments are all filtered out here vanishes from everything downstream: it
     # reaches neither rgfa-split's coverage map nor any chromosome, so it is never assigned, never
     # binned ambiguous, and never logged.  count what goes in and what survives so it can be said
     # out loud rather than inferred from a missing output fasta at the end of the run.
     query_line_counts = {}
     query_kept_counts = {}
-    with open(paf_path, 'r') as paf_file, open(filter_paf_path, 'w') as filter_paf_file:
+    with open(paf_path, 'r') as paf_file, open(filter_paf_path, 'w') as filter_paf_file, \
+         open(pinned_paf_path or os.devnull, 'w') as pinned_paf_file:
         for line in paf_file:
             toks = line.split('\t')
             query_name = toks[0]
@@ -1815,6 +1812,10 @@ def filter_paf(job, paf_id, config, reference=None):
             is_ref = reference and query_name.startswith('id={}|'.format(reference)) and query_name != target_name
             mapq = int(toks[11])
             query_len = int(toks[1])
+            # a contig with an end pin has a minimum block length of its own (which matters if it is longer than
+            # the others': up to that, a contig is exempt as it is)
+            is_pinned = query_len > min_block and query_name in pinned
+            line_min_block = pin_min_block if is_pinned else min_block
             ident = float(toks[9]) / (float(toks[10]) + 0.00000001)
             bl = None
             score = None
@@ -1839,10 +1840,52 @@ def filter_paf(job, paf_id, config, reference=None):
                 dist = target_start - query_end if query_start < target_start else query_start - target_end
                 if block_length > 0 and dist > 0:
                     collapse_ratio = dist / block_length
-            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= min_block or bl >= min_block) and ident >= min_ident and \
+            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= line_min_block or bl >= line_min_block) and ident >= min_ident and \
                           (score is None or score >= min_score) and (collapse_ratio is None or collapse_ratio <= max_collapse_ratio)):
-                filter_paf_file.write(line)
+                (pinned_paf_file if is_pinned and pinned_paf_path else filter_paf_file).write(line)
                 query_kept_counts[query_name] = query_kept_counts.get(query_name, 0) + 1
+
+    return query_line_counts, query_kept_counts
+
+# Seconds per GB of PAF for filter_paf: gaffilter is measured at 1475s on the 34.4 GiB whole-panel
+# PAF and 270s worst case on the 2.2 GiB per-chromosome ones, and the python line-by-line pass that
+# always runs adds about as much again at ~60 MB/s.  Lives here, next to the job, because
+# cactus-graphmap-split and cactus-align both schedule it.
+FILTER_PAF_SECS_PER_GB = 60
+
+def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
+    """ run basic paf-filtering.  these are quick filters that are best to do on-the-fly when reading the paf and
+        as such, they are called by cactus-graphmap-split and cactus-align, not here
+
+        both callers must pass the same arguments: depending on --noSplit and on how a step-by-step
+        run is driven, this may run before the split, before cactus-align, or both, and those three
+        need to agree
+
+        seq_id_map: the sanitized sequences, which both callers give where the contigs with an end pin
+        have a minimum block length of their own (filter_paf_needs_sequences()); they are read to find them """
+    work_dir = job.fileStore.getLocalTempDir()
+    paf_path = os.path.join(work_dir, 'mg.paf')
+    filter_paf_path = os.path.join(work_dir, 'mg.paf.filter')
+    job.fileStore.readGlobalFile(paf_id, paf_path)
+
+    min_block = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minGAFBlockLength", typeFn=int, default=0)
+    min_mapq = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minMAPQ", typeFn=int, default=0)
+    min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
+    min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
+    max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
+    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+    # input cut at anchors (<graphmap endPins>): a contig that gets a pin is a piece, cut at an anchor it shares with
+    # the reference.  Its mapping blocks are short because it is, and because the cut is near a rearrangement, so
+    # they are kept from endPinMinGAFBlockLength on.  The other contigs are filtered as they are without the pins
+    pinned = set()
+    pin_min_block = pinned_block_length(findRequiredNode(config.xmlRoot, "graphmap"))
+    if pin_min_block is not None and seq_id_map and reference:
+        pinned = end_pinned_queries(job, seq_id_map, config, reference)
+        RealtimeLogger.info("PAF filter: minBlock={} for the {} contigs with an end pin".format(pin_min_block, len(pinned)))
+    pinned_paf_path = filter_paf_path + '.pinned' if pinned else None
+    query_line_counts, query_kept_counts = filter_paf_lines(
+        paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio, reference=reference,
+        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path)
 
     eliminated = sorted(q for q, n in query_line_counts.items() if not query_kept_counts.get(q))
     if eliminated:
@@ -1862,9 +1905,55 @@ def filter_paf(job, paf_id, config, reference=None):
         cactus_call(parameters=['gaffilter', filter_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
                                 '-b', str(min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                     outfile=overlap_filter_paf_path, job_memory=job.memory)
+        if pinned_paf_path and os.path.getsize(pinned_paf_path) > 0:
+            # gaffilter's -b is the length from which a block may put another out, and the filter is within a
+            # query contig, so the pinned contigs' lines go through it on their own, with their own length
+            cactus_call(parameters=['gaffilter', pinned_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
+                                    '-b', str(pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                        outfile=overlap_filter_paf_path, outappend=True, job_memory=job.memory)
         filter_paf_path = overlap_filter_paf_path
+    elif pinned_paf_path:
+        with open(pinned_paf_path, 'rb') as pinned_paf_file, open(filter_paf_path, 'ab') as filter_paf_file:
+            shutil.copyfileobj(pinned_paf_file, filter_paf_file)
 
-    return job.fileStore.writeGlobalFile(filter_paf_path)    
+    return job.fileStore.writeGlobalFile(filter_paf_path)
+
+def end_pinned_queries(job, seq_id_map, config, reference):
+    """ the PAF query names (id=EVENT|CONTIG) of the contigs with an end that end pins pin to the reference
+    (end_pins.pinned_contigs()), read from the sanitized sequences """
+    from cactus.refmap.end_pins import pinned_contigs
+    graphmap_node = findRequiredNode(config.xmlRoot, "graphmap")
+    mg_event = getOptionalAttrib(graphmap_node, 'assemblyName', default='_MINIGRAPH_')
+    # the minigraph genome has no contigs to pin
+    seq_paths = {event: job.fileStore.readGlobalFile(seq_id) for event, seq_id in seq_id_map.items() if event != mg_event}
+    contigs = pinned_contigs(seq_paths, reference, minigraph_event=mg_event,
+                             min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
+                             max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
+                             threads=job.cores)
+    queries = set()
+    for event, contig in contigs:
+        prefix = 'id={}|'.format(event)
+        queries.add(contig if contig.startswith(prefix) else prefix + contig)
+    return queries
+
+# Seconds per GB of fasta for end_pinned_queries(), which reads every sequence once for its contigs' ends
+END_PIN_SCAN_SECS_PER_GB = 20
+
+def filter_paf_needs_sequences(config, reference):
+    """ whether cactus-graphmap-split and cactus-align are to schedule filter_paf() through filter_paf_end_pins(),
+    after the job that sanitizes the sequences, rather than as a job sized off the PAF alone: so where the contigs
+    with an end pin have a minimum block length of their own (<graphmap endPins> and endPinMinGAFBlockLength) """
+    return bool(reference) and pinned_block_length(findRequiredNode(config.xmlRoot, "graphmap")) is not None
+
+def filter_paf_end_pins(job, paf_id, paf_size, config, reference, seq_id_map):
+    """ filter_paf() with the sequences, sized off them too: whoever schedules it holds a promise for them """
+    mg_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), 'assemblyName', default='_MINIGRAPH_')
+    seq_size = sum(getattr(seq_id, 'size', 0) for event, seq_id in seq_id_map.items() if event != mg_event)
+    return job.addChildJobFn(filter_paf, paf_id, config, reference=reference, seq_id_map=seq_id_map,
+                             disk=paf_size * 10 + seq_size, memory=cactus_clamp_memory(max(paf_size * 10, 2**32)),
+                             walltime=cactus_walltime(60 + (FILTER_PAF_SECS_PER_GB * paf_size +
+                                                            END_PIN_SCAN_SECS_PER_GB * seq_size) / 1e9,
+                                                      io_bytes=2 * paf_size + seq_size)).rv()
 
 def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, filter_query_size_threshold, max_remove=None, min_support=None):
     """ run filter-paf-deletions on a paf to break out giant-snarl-making edges """
