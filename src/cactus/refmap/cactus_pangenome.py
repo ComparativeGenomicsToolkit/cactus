@@ -691,18 +691,19 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
 
     # snapshot the input contig sizes while the sanitized fastas still exist: they are the baseline
     # the exclusion report measures the output graphs against, and they are cleaned out of the
-    # jobstore once splitting is done.  chained (rather than run alongside) so it cannot race that
-    # cleanup.  the graph event isn't in seq_id_map yet -- update_seqfile adds it further down.
+    # jobstore once splitting is done.  it is made a child of the minigraph construction job below,
+    # so it runs alongside construction (rather than holding it up: 12 min in the HPRC v2.1 run)
+    # but still finishes before anything that follows construction, that cleanup included.
+    # the graph event isn't in seq_id_map yet -- update_seqfile adds it further down.
     # skipped when the join output is discarded (cactus-panpatch), where no report is written and
     # this would be one faidx per genome for nothing.
     contig_sizes_id = None
-    prev_job = sanitize_job
+    sizes_job = None
     if not options.noJoinExport:
-        prev_job = sanitize_job.addFollowOnJobFn(
-            contig_sizes_job, seq_id_map,
-            getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName",
-                              default="_MINIGRAPH_"), walltime=cactus_walltime())
-        contig_sizes_id = prev_job.rv()
+        sizes_job = Job.wrapJobFn(contig_sizes_job, seq_id_map,
+                                  getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName",
+                                                    default="_MINIGRAPH_"), walltime=cactus_walltime())
+        contig_sizes_id = sizes_job.rv()
 
     assert type(options.reference) == list
 
@@ -734,8 +735,10 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         split_config_node = config_node
         split_config_wrapper = config_wrapper
     # scores_id: a --scoresFile model, for the mapping zipWalks="gaf" runs before the zip
-    minigraph_job = prev_job.addFollowOnJobFn(minigraph_construct_workflow, mg_options, split_config_node, seq_id_map, seq_order, sv_gfa_path, sanitize=False,
-                                              in_gfa_id=in_gfa_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    minigraph_job = sanitize_job.addFollowOnJobFn(minigraph_construct_workflow, mg_options, split_config_node, seq_id_map, seq_order, sv_gfa_path, sanitize=False,
+                                                  in_gfa_id=in_gfa_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    if sizes_job:
+        minigraph_job.addChild(sizes_job)
     sv_gfa_id = minigraph_job.rv(0)
     pansn_sv_gfa_id = minigraph_job.rv(1)
     if not last_scores_id:

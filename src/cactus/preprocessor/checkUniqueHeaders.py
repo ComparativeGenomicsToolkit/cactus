@@ -7,6 +7,7 @@ import os
 from cactus.shared.common import cactus_call
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import batch_by_size
 
 # Seconds per GB of *input* fasta for sanitize_fasta_header, the busiest job this module
 # defines.  Rank-pairing its command time against its input size gives 42-49 s/GB at the median
@@ -16,6 +17,12 @@ from cactus.shared.common import cactus_walltime
 # different instances, so their sum is an upper bound rather than one job's time; 250 s/GB is
 # aimed at that bound rather than at the median.
 SANITIZE_SECS_PER_GB = 250
+
+# The most input fasta, in bytes as stored, one sanitize_fasta_header_batch job takes on.  A whole genome is
+# about this big gzipped, so genomes still get a job each, while the per-chromosome fastas cactus-pangenome
+# sanitizes (~3e7 bytes a haplotype gzipped, in HPRC) go ~30 to a job.  HPRC v2.1 sanitized those as two
+# rounds of ~11k jobs of 9-15 s, which took 89 and 28 min on Slurm.
+SANITIZE_BATCH_BYTES = 1e9
 
 def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False, checkUCSC=False, checkAssemblyHub=True):
     """Check that headers are unique and meet certain requirements."""
@@ -46,17 +53,30 @@ def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False
 
     
 def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True):
-    """ input must be map of event -> fasta id"""
+    """ input must be map of event -> fasta id.  the fastas are sanitized by child jobs of up to
+    SANITIZE_BATCH_BYTES of input each """
     out_fasta_id_map = {}
-    for event, fasta_id in fasta_id_map.items():
+    events = list(fasta_id_map.keys())
+    for batch in batch_by_size(events, [fasta_id_map[event].size for event in events], SANITIZE_BATCH_BYTES):
+        batch_id_map = {event : fasta_id_map[event] for event in batch}
+        batch_bytes = sum(fasta_id.size for fasta_id in batch_id_map.values())
         # fasta_id.size is the compressed size when the input is gzipped, while the job writes
-        # the fasta back out uncompressed -- the same reason disk is 7x -- so io_bytes is 4x
-        out_fasta_id_map[event] = job.addChildJobFn(sanitize_fasta_header, fasta_id, event, pangenome, log_stats,
-                                                    memory=cactus_clamp_memory(fasta_id.size * 4),
-                                                    disk=fasta_id.size*7,
-                                                    walltime=cactus_walltime(SANITIZE_SECS_PER_GB * fasta_id.size / 1e9,
-                                                                             io_bytes=4 * fasta_id.size)).rv()
+        # the fasta back out uncompressed -- the same reason disk is 7x -- so io_bytes is 4x.
+        # the fastas are done one at a time, so memory is for the biggest
+        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats,
+                                      memory=cactus_clamp_memory(max(fasta_id.size for fasta_id in batch_id_map.values()) * 4),
+                                      disk=batch_bytes*7,
+                                      walltime=cactus_walltime(SANITIZE_SECS_PER_GB * batch_bytes / 1e9,
+                                                               io_bytes=4 * batch_bytes))
+        for event in batch:
+            out_fasta_id_map[event] = batch_job.rv(event)
     return out_fasta_id_map
+
+def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats):
+    """ sanitize_fasta_header on each fasta of a map of event -> fasta id, returning the same map to the
+    sanitized fastas """
+    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats)
+            for event, fasta_id in fasta_id_map.items()}
 
 def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats):
     """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary.
