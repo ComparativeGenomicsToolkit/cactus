@@ -47,6 +47,7 @@ with open(os.environ['FAKE_HSPZ_LOG'], 'a') as log_file:
 del opts['--gpus'], opts['--threads'], opts['--max-hits']
 lastz_opts = ['{{}}={{}}'.format(k, v) for k, v in opts.items()] + flags
 os.makedirs(out)
+hsp_count = 0
 query_order = {{name: i for i, name in enumerate(two_bit_names(query))}}
 target_order = {{name: i for i, name in enumerate(two_bit_names(reference))}}
 for strand in 'plus', 'minus':
@@ -67,6 +68,11 @@ for strand in 'plus', 'minus':
         name = 'tmp{{}}.block0.r{{}}.{{}}.segments'.format(interval + 1, reference_bin, strand)
         with open(os.path.join(out, name), 'w') as segments_file:
             segments_file.writelines(line for _, line in lines)
+        hsp_count += len(lines)
+# what it says it found, as hspZ does, or not (FAKE_HSPZ_COUNT=none), or one more than that (FAKE_HSPZ_COUNT=more)
+report = os.environ.get('FAKE_HSPZ_COUNT')
+if report != 'none':
+    sys.stderr.write('#raw HSPs: {{}}\n#HSPs: {{}}\n'.format(hsp_count + 7, hsp_count + (report == 'more')))
 '''
 
 # run_kegalign as KegAlign has it, in what matters here: it runs the lastz commands that kegalign prints as it reads
@@ -274,6 +280,77 @@ class TestCase(unittest.TestCase):
             self.assertEqual(cactus_hspz.main(common + ['--segmentsOut=' + segments_dir]), 1)
             self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + os.path.join(self.work_dir, 'none')]), 1)
 
+    def test_manifest(self):
+        """ lastz's half runs on what hspZ's left only if all of it is there as it was left, and nothing else is:
+        a seed file lost or cut short between the two would otherwise be alignments lost, and no error """
+        self._require()
+        segments_dir = os.path.join(self.work_dir, 'segments')
+        common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
+        self.assertEqual(cactus_hspz.main(common + ['--threads=2', '--segmentsOut=' + segments_dir]), 0)
+        names = sorted(os.listdir(segments_dir))
+        manifest_path = os.path.join(segments_dir, cactus_hspz.MANIFEST_FILE)
+        with open(manifest_path) as manifest_file:
+            manifest = manifest_file.read().splitlines()
+        # every file hspZ's half left but the manifest, which is last
+        self.assertEqual(manifest[0], '{}\t{}'.format(cactus_hspz.MANIFEST_HEADER, len(names) - 1))
+        self.assertEqual([line.split('\t')[0] for line in manifest[1:]], [n for n in names if n != cactus_hspz.MANIFEST_FILE])
+        biggest = max((path for path, strand in cactus_hspz.segment_files(segments_dir)), key=os.path.getsize)
+        biggest = os.path.basename(biggest)
+
+        def cut(path, size):
+            with open(path, 'r+b') as cut_file:
+                cut_file.truncate(size)
+
+        def half_lines(path):
+            with open(path) as in_file:
+                lines = in_file.readlines()
+            with open(path, 'w') as out_file:
+                out_file.writelines(lines[:len(lines) // 2])
+
+        def change_digit(path):
+            with open(path, 'r+b') as changed_file:
+                data = changed_file.read()
+                i = re.search(rb'[0-9]', data).start()
+                changed_file.seek(i)
+                changed_file.write(b'1' if data[i:i + 1] == b'0' else b'0')
+
+        def write(path, text):
+            with open(path, 'w') as out_file:
+                out_file.write(text)
+
+        def manifest_lines(lines):
+            return lambda path: write(path, ''.join(line + '\n' for line in lines))
+
+        damages = [(biggest, lambda path: cut(path, os.path.getsize(path) // 2 + 7), 'not as hspZ\'s half left it'),
+                   (biggest, half_lines, 'not as hspZ\'s half left it'),
+                   (biggest, change_digit, 'not as hspZ\'s half left it'),
+                   (biggest, os.remove, 'files hspZ\'s half left are not in'),
+                   (cactus_hspz.LASTZ_MEMORY_FILE, lambda path: write(path, '1\n'), 'not as hspZ\'s half left it'),
+                   ('tmp99.block0.r0.plus.segments', lambda path: shutil.copy(os.path.join(os.path.dirname(path), biggest), path),
+                    'files hspZ\'s half did not leave'),
+                   (cactus_hspz.MANIFEST_FILE, os.remove, 'has no manifest'),
+                   (cactus_hspz.MANIFEST_FILE, manifest_lines(manifest[:-1]), 'not a whole manifest'),
+                   (cactus_hspz.MANIFEST_FILE, manifest_lines(manifest[1:]), 'not a whole manifest'),
+                   (cactus_hspz.MANIFEST_FILE, lambda path: cut(path, os.path.getsize(path) - 10), 'not a whole manifest')]
+        copy_dir = os.path.join(self.work_dir, 'copy')
+        out_path = os.path.join(self.work_dir, 'out.paf')
+        stderr_path = os.path.join(self.work_dir, 'stderr')
+        for name, damage, message in damages:
+            shutil.copytree(segments_dir, copy_dir)
+            damage(os.path.join(copy_dir, name))
+            with open(stderr_path, 'w') as stderr_file, unittest.mock.patch.object(sys, 'stderr', stderr_file):
+                self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + copy_dir, '--output=' + out_path]), 1)
+            with open(stderr_path) as stderr_file:
+                errors = stderr_file.read()
+            self.assertIn('cactus-hspz: error: ', errors)
+            self.assertIn(message, errors)
+            # before lastz ran on any of them
+            self.assertNotIn('running lastz', errors)
+            shutil.rmtree(copy_dir)
+        # what is as it was left gives every alignment
+        self.assertEqual(cactus_hspz.main(common + ['--threads=2', '--segmentsIn=' + segments_dir, '--output=' + out_path]), 0)
+        self.assertEqual(self._paf_lines(out_path), self._lastz(LASTZ_OPTIONS))
+
     def test_no_alignments(self):
         """ hspZ makes no files when it finds nothing, and the output is then empty """
         self._require()
@@ -287,7 +364,7 @@ class TestCase(unittest.TestCase):
         segments_dir = os.path.join(self.work_dir, 'segments')
         common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
         self.assertEqual(cactus_hspz.main(common + ['--segmentsOut=' + segments_dir]), 0)
-        self.assertEqual(os.listdir(segments_dir), [cactus_hspz.LASTZ_MEMORY_FILE])
+        self.assertEqual(sorted(os.listdir(segments_dir)), [cactus_hspz.LASTZ_MEMORY_FILE, cactus_hspz.MANIFEST_FILE])
         os.remove(out_path)
         self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + segments_dir, '--output=' + out_path]), 0)
         self.assertEqual(os.path.getsize(out_path), 0)
@@ -310,6 +387,20 @@ class TestCase(unittest.TestCase):
         self.assertNotIn(hint, messages['--lastz:nosuchoption'])
         self.assertIn(hint, messages['--hspz:nosuchoption=1'])
         self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'target.fa'])
+        # an hspZ that ends well, but whose segment files do not hold all the HSPs it says it found, or that does not
+        # say, has failed too, in either way of running it
+        segments_dir = os.path.join(self.work_dir, 'segments')
+        common = [arg for arg in args if not arg.startswith('--output=')]
+        for report, message in ('more', 'hspZ says it found '), ('none', 'hspZ did not say how many HSPs'):
+            for way in '--output=' + out_path, '--segmentsOut=' + segments_dir:
+                with tempfile.TemporaryFile('w+') as stderr, unittest.mock.patch.object(sys, 'stderr', stderr), \
+                     unittest.mock.patch.dict(os.environ, {'FAKE_HSPZ_COUNT': report}):
+                    self.assertEqual(cactus_hspz.main(common + [way]), 1)
+                    stderr.seek(0)
+                    errors = stderr.read()
+                self.assertIn('cactus-hspz: error: ' + message, errors)
+                self.assertNotIn('running lastz', errors)
+                self.assertFalse(os.path.exists(segments_dir))
 
     def test_gpu_aligner(self):
         """ hspZ is the GPU aligner of the configuration, and KegAlign that of one that says so, or that is from

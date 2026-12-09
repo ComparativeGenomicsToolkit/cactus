@@ -11,6 +11,9 @@ together -- what run_kegalign does for KegAlign, whose kegalign prints the lastz
 The two halves can be run apart, which is how cactus runs them: hspZ alone where there are GPUs
 (--segmentsOut), and lastz alone, on what that left, where there need be none (--segmentsIn).
 
+No HSP is lost without an error: hspZ's segment files must hold as many as it says it found (HSP_COUNT), and the
+lastz half checks that it has every file the hspZ half left, as it left it (MANIFEST_FILE).
+
 The options are lastz's, each given to the stage it belongs to (see usage()), so that a set of them reads
 like the one cactus gives lastz itself.
 
@@ -21,6 +24,7 @@ for it, and a segment file whose targets come to more than it takes at once is e
 Released under the MIT license, see LICENSE.txt
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -82,6 +86,16 @@ LASTZ_OVERHEAD = 2**27
 # bytes, for whoever has to give the lastz half its memory
 LASTZ_MEMORY_FILE = 'lastz-memory'
 
+# What hspZ prints at the end of a run, of the HSPs it found: its segment files hold a line for each
+HSP_COUNT = re.compile(r'^#HSPs: (\d+)$')
+
+# The file --segmentsOut leaves last: the name, size and SHA-256 of each other file it leaves, which --segmentsIn
+# checks before lastz reads any of them.  In between, cactus tars them, Toil's job store holds the tar, and another
+# machine unpacks it, and a file lost or cut short on the way would otherwise come out as fewer alignments and no
+# error.  Its first line is MANIFEST_HEADER and the number of files, so that a manifest cut short is no manifest
+MANIFEST_FILE = 'manifest'
+MANIFEST_HEADER = '#cactus-hspz segments'
+
 
 def usage():
     return """usage: cactus-hspz <target> <query> [options]
@@ -94,8 +108,9 @@ and lastz for the gapped extension.
   --output=<file>       where to write the alignments (default: stdout)
   --segmentsOut=<dir>   run hspZ only, which is all that uses a GPU: leave its segment files in <dir>, which
                         must not exist, and write no alignments.  <dir>/{} has the most memory one lastz
-                        of --segmentsIn will need, in bytes
-  --segmentsIn=<dir>    run lastz only, on the segment files --segmentsOut left for these two genomes and options
+                        of --segmentsIn will need, in bytes, and <dir>/{} the size and SHA-256 of each file
+  --segmentsIn=<dir>    run lastz only, on the segment files --segmentsOut left for these two genomes and options,
+                        once they are all there as it left them
   --workDir=<dir>       where to make a temporary directory (default: the current directory)
 
 lastz options, by where they go:
@@ -107,7 +122,7 @@ lastz options, by where they go:
 
 hspZ is given --max-hits {}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
 otherwise (0: as much as the GPU allows).
-""".format(LASTZ_MEMORY_FILE, ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), MAX_HITS)
+""".format(LASTZ_MEMORY_FILE, MANIFEST_FILE, ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), MAX_HITS)
 
 
 class HspzError(Exception):
@@ -298,16 +313,26 @@ def make_two_bit(genome, name, work_dir):
     return path
 
 
-def run_command(command, work_dir):
+def run_command(command, work_dir, watch=None):
     """ Run a command in work_dir, with what it prints, to either stream, going to our stderr as it prints it:
-    our stdout is the alignments'.  Returns the seconds it took """
+    our stdout is the alignments'.  Each line it prints is given to watch too, if there is one.  Returns the
+    seconds it took """
     start = time.time()
     if shutil.which(command[0]) is None:
         raise HspzError('{} not found: it must be in the PATH'.format(command[0]))
     sys.stderr.flush()
-    result = subprocess.run(command, cwd=work_dir, stdout=sys.stderr, stderr=sys.stderr)
-    if result.returncode != 0:
-        message = '{} exited {} (its messages are above)'.format(' '.join(command), result.returncode)
+    if watch is None:
+        returncode = subprocess.run(command, cwd=work_dir, stdout=sys.stderr, stderr=sys.stderr).returncode
+    else:
+        with subprocess.Popen(command, cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, errors='replace') as process:
+            for line in process.stdout:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+                watch(line)
+        returncode = process.returncode
+    if returncode != 0:
+        message = '{} exited {} (its messages are above)'.format(' '.join(command), returncode)
         if command[0] == 'hspZ':
             # what it does not have is the likeliest reason, where it has never run
             message += ('.  hspZ needs an NVIDIA GPU of the Turing generation or later (T4, RTX 20xx: not a V100 or '
@@ -319,7 +344,7 @@ def run_command(command, work_dir):
 
 def run_hspz(target_two_bit, query_two_bit, segments_dir, opts, work_dir):
     """ Run hspZ on the two genomes: a segment file per query interval, reference bin and strand it found HSPs
-    for, in segments_dir (not made if it found none) """
+    for, in segments_dir (not made if it found none).  Returns the seconds it took, and the HSPs it says it found """
     command = ['hspZ', 'run',
                '--reference', os.path.basename(target_two_bit),
                '--query', os.path.basename(query_two_bit),
@@ -327,7 +352,12 @@ def run_hspz(target_two_bit, query_two_bit, segments_dir, opts, work_dir):
                '--gpus', str(opts['gpus']),
                '--threads', str(opts['threads'])] + opts['hspz']
     log('running {}'.format(' '.join(command)))
-    return run_command(command, work_dir)
+    counts = []
+    seconds = run_command(command, work_dir, watch=lambda line: counts.extend(HSP_COUNT.findall(line.rstrip('\n'))))
+    if len(counts) != 1:
+        raise HspzError('hspZ did not say how many HSPs it found ("#HSPs: <n>"), which is what checks that its segment '
+                        'files hold all of them')
+    return seconds, int(counts[0])
 
 
 def segment_files(segments_dir):
@@ -344,6 +374,85 @@ def segment_files(segments_dir):
         key = (int(query_bin), int(interval), int(target_bin), strand != 'plus', int(part) if part else 0)
         files.append((key, os.path.join(segments_dir, name), strand))
     return [(path, strand) for key, path, strand in sorted(files)]
+
+
+def file_digest(path):
+    """ A file's size, SHA-256 (in hex) and lines """
+    digest, size, lines = hashlib.sha256(), 0, 0
+    with open(path, 'rb') as in_file:
+        for block in iter(lambda: in_file.read(2**22), b''):
+            digest.update(block)
+            size += len(block)
+            lines += block.count(b'\n')
+    return size, digest.hexdigest(), lines
+
+
+def digests(directory, names, threads):
+    """ file_digest of each of the files in directory, threads at a time (hashlib lets go of the GIL) """
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as executor:
+        return list(executor.map(lambda name: file_digest(os.path.join(directory, name)), names))
+
+
+def check_hsps(segments_dir, hsps, threads):
+    """ That hspZ's segment files in segments_dir hold the hsps HSPs it says it found, a line for each: that none
+    was left out of them.  Returns the file_digest of each of the files there, by name """
+    names = sorted(os.listdir(segments_dir)) if os.path.isdir(segments_dir) else []
+    files = dict(zip(names, digests(segments_dir, names, threads)))
+    lines = sum(files[os.path.basename(path)][2] for path, strand in segment_files(segments_dir))
+    if lines != hsps:
+        raise HspzError('hspZ says it found {} HSPs, and its segment files in {} hold {}'.format(hsps, segments_dir, lines))
+    return files
+
+
+def write_manifest(segments_dir, files, threads):
+    """ The MANIFEST_FILE of the files in segments_dir, which are all hspZ's but the LASTZ_MEMORY_FILE.  files has
+    the file_digest of hspZ's, as check_hsps found them """
+    names = sorted(os.listdir(segments_dir))
+    for name in names:
+        if name == MANIFEST_FILE or not os.path.isfile(os.path.join(segments_dir, name)) or '\t' in name:
+            raise HspzError('{} in {} is not one of the files hspZ leaves'.format(name, segments_dir))
+    gone = sorted(set(files) - set(names))
+    if gone:
+        raise HspzError('{} is not in {}, where hspZ left it'.format(gone[0], segments_dir))
+    files = dict(files)
+    others = [name for name in names if name not in files]
+    files.update(zip(others, digests(segments_dir, others, threads)))
+    with open(os.path.join(segments_dir, MANIFEST_FILE), 'w') as manifest_file:
+        manifest_file.write('{}\t{}\n'.format(MANIFEST_HEADER, len(names)))
+        for name in names:
+            manifest_file.write('{}\t{}\t{}\n'.format(name, *files[name][:2]))
+
+
+def check_manifest(segments_dir, threads):
+    """ That segments_dir has the files its MANIFEST_FILE names and no other, each of the size and SHA-256 it
+    gives: they are what --segmentsOut left """
+    manifest_path = os.path.join(segments_dir, MANIFEST_FILE)
+    if not os.path.isfile(manifest_path):
+        raise HspzError('{} has no {}, which --segmentsOut leaves last: it is not all that was left'.format(
+            segments_dir, MANIFEST_FILE))
+    with open(manifest_path) as manifest_file:
+        entries = manifest_file.read().split('\n')
+    try:
+        header, count = entries[0].split('\t')
+        if header != MANIFEST_HEADER or entries[-1] != '' or len(entries) != int(count) + 2:
+            raise ValueError()
+        listed = {}
+        for line in entries[1:-1]:
+            name, size, digest = line.split('\t')
+            listed[name] = (int(size), digest)
+    except ValueError:
+        raise HspzError('{} is not a whole manifest'.format(manifest_path))
+    names = sorted(name for name in os.listdir(segments_dir) if name != MANIFEST_FILE)
+    missing, extra = sorted(set(listed) - set(names)), sorted(set(names) - set(listed))
+    if missing:
+        raise HspzError('{} of the {} files hspZ\'s half left are not in {}: {}'.format(
+            len(missing), len(listed), segments_dir, ' '.join(missing[:5])))
+    if extra:
+        raise HspzError('{} has files hspZ\'s half did not leave: {}'.format(segments_dir, ' '.join(extra[:5])))
+    for name, (size, digest, _) in zip(names, digests(segments_dir, names, threads)):
+        if (size, digest) != listed[name]:
+            raise HspzError('{} in {} is not as hspZ\'s half left it: {} bytes of SHA-256 {}, where it was {} of {}'.format(
+                name, segments_dir, size, digest, *listed[name]))
 
 
 def prepare_segments(segments_path, target, query, prefix):
@@ -463,9 +572,16 @@ def align(opts, work_dir, output):
         segments_dir = os.path.abspath(opts['segments_in'])
         if not os.path.isdir(segments_dir):
             raise HspzError('--segmentsIn {} is not a directory'.format(segments_dir))
+        start = time.time()
+        check_manifest(segments_dir, opts['threads'])
+        log('checked the files in {} in {:.0f}s'.format(segments_dir, time.time() - start))
     else:
         segments_dir = os.path.join(work_dir, 'segments')
-        log('hspZ took {:.0f}s'.format(run_hspz(target_two_bit.path, query_two_bit.path, segments_dir, opts, work_dir)))
+        seconds, hsps = run_hspz(target_two_bit.path, query_two_bit.path, segments_dir, opts, work_dir)
+        log('hspZ took {:.0f}s'.format(seconds))
+        start = time.time()
+        hspz_files = check_hsps(segments_dir, hsps, opts['threads'])
+        log('checked that its segment files hold the {} HSPs it found in {:.0f}s'.format(hsps, time.time() - start))
 
     if opts['segments_out'] is not None:
         # an empty directory if hspZ found nothing, and so made none
@@ -475,7 +591,9 @@ def align(opts, work_dir, output):
             os.mkdir(opts['segments_out'])
         with open(os.path.join(opts['segments_out'], LASTZ_MEMORY_FILE), 'w') as memory_file:
             memory_file.write('{}\n'.format(lastz_memory(target_two_bit, query_two_bit, opts)))
-        log('left {} segment files in {}'.format(len(segment_files(opts['segments_out'])), opts['segments_out']))
+        write_manifest(opts['segments_out'], hspz_files, opts['threads'])
+        log('left {} segment files in {}, and their {}'.format(len(segment_files(opts['segments_out'])),
+                                                              opts['segments_out'], MANIFEST_FILE))
         return
 
     start = time.time()
