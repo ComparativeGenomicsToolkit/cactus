@@ -474,10 +474,12 @@ def split_reference_ids(job, seq_id_map, references):
            {k: v for k, v in seq_id_map.items() if k not in refs}
 
 def export_split_wrapper(job, wf_output, out_dir, config_node):
-    """ toil job wrapper for cactus_graphmap_split's exporter """
+    """ toil job wrapper for cactus_graphmap_split's exporter: the files go out in child jobs, one per reference
+    contig """
     if not out_dir.startswith('s3://') and not os.path.isdir(out_dir):
         os.makedirs(out_dir)
-    export_split_data(job.fileStore, wf_output[0], wf_output[1], wf_output[2], wf_output[3], out_dir, config_node)
+    export_split_data(job.fileStore, wf_output[0], wf_output[1], wf_output[2], wf_output[3], out_dir, config_node,
+                      export_job=job)
 
 def import_minigraph_batch_wrapper(job, options, config_wrapper, chromfile_path):
     """ import some data for minigraph batch from the graphmap split chromfile """
@@ -786,8 +788,9 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         wf_output = split_job.rv()
         split_log_id = split_job.rv(2)
         split_out_path = os.path.join(options.outDir, 'chrom-subproblems')
+        # the sequences themselves are exported by its children, which size their own walltimes
         split_export_job = split_job.addFollowOnJobFn(export_split_wrapper, wf_output, split_out_path, split_config_wrapper,
-                                                      walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
+                                                      walltime=cactus_walltime())
         chromfile_path = os.path.join(split_out_path, 'chromfile.txt')
 
     # with mgSplitWholeGenomeRef the second pass builds each chromosome's graph against the whole
