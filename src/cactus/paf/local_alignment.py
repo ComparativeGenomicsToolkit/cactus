@@ -136,9 +136,10 @@ def get_hspz_memory(genome_A, genome_B):
 
 # Memory for each lastz of the job that runs one a core on hspZ's segments (cactus-hspz --segmentsIn), and at most
 # for cactus-hspz itself, which holds a segment file for each.  A lastz holds the sequences of its segments: its targets,
-# which are of one of hspZ's reference bins, and one query at a time.  Measured in the busco5 run, with 32 cores: 1.2
-# GiB a lastz at most, with chromosomes of up to 760 Mbp, and 38.8 GiB a job on human and mouse, by Slurm's samples.
-# Genomes whose sequences are longer need more for each, which cactus-hspz works out from them
+# which are of one of hspZ's reference bins, and one query at a time, each forwards and reversed.  Measured in the
+# busco5 run, with 32 cores: 1.2 GiB a lastz at most, with chromosomes of up to 760 Mbp, and 38.8 GiB a job on human and
+# mouse, by Slurm's samples.  Genomes whose sequences are longer need more for each, which cactus-hspz works out from
+# them: 8.04 GiB for a lastz on two salamander chromosomes of 2.146 Gbp, 32 of which ran out of 146.8 GiB
 LASTZ_MEMORY_PER_CORE = 3 * 2**29
 CACTUS_HSPZ_MEMORY = 2**31
 
@@ -147,8 +148,8 @@ def get_hspz_lastz_memory(memory, cores, genome_A, genome_B, per_lastz=None):
     """ The memory of the job that runs lastz on hspZ's segments: what its lastz processes, one for each of its cores,
     need between them, each LASTZ_MEMORY_PER_CORE or, if more, what cactus-hspz says the genomes' longest sequences
     need (per_lastz), and cactus-hspz's own; or memory (--lastzMemory), if that is more """
-    # a lastz cannot hold more than both genomes, the query's a second time for its other strand, and what it
-    # allocates whatever the sequences (80 MB for its traceback): the bound that matters for small genomes
+    # a lastz cannot hold more than both genomes twice, forwards and reversed, and what it allocates whatever the
+    # sequences (80 MB for its traceback): the bound that matters for small genomes
     size = genome_A.size + genome_B.size
     per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * size)
     if per_lastz:

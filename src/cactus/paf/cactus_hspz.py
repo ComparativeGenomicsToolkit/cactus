@@ -79,6 +79,11 @@ LASTZ_MAX_SEQUENCE = 2**31 - 16
 # is longer, which it puts in a bin whole.  The targets of a segment file are of one bin
 HSPZ_SEQ_BLOCK_SIZE = 500000000
 
+# What a lastz holds for each base of its sequences: it keeps each a second time, reversed, which it extends alignments
+# to the left on (copy_reverse_of_string).  2.01 bytes a base of target and query by its maximum resident set, on
+# salamander chromosomes of 2.146 Gbp, and on one of 0.369 against one of 2.146
+LASTZ_BYTES_PER_BASE = 2.1
+
 # What a lastz holds besides its sequences, 80 MB of which is its traceback
 LASTZ_OVERHEAD = 2**27
 
@@ -290,13 +295,14 @@ def check_lengths(two_bit, genome):
 
 def lastz_memory(target, query, opts):
     """ The most memory one lastz of the lastz half on these genomes will need, in bytes, by their longest
-    sequences: a lastz holds its targets, which are of one of hspZ's reference bins, and one query at a time """
+    sequences: a lastz holds its targets, which are of one of hspZ's reference bins, and one query at a time, each of
+    them twice (LASTZ_BYTES_PER_BASE) """
     block = HSPZ_SEQ_BLOCK_SIZE
     for i, arg in enumerate(opts['hspz'][:-1]):
         if arg in ('--seq-block-size', '-B'):
             block = int(opts['hspz'][i + 1]) or LASTZ_MAX_SEQUENCE
     targets = min(sum(target.lengths), block + max(target.lengths, default=0), LASTZ_MAX_SEQUENCE)
-    return int(1.1 * (targets + max(query.lengths, default=0))) + LASTZ_OVERHEAD
+    return int(LASTZ_BYTES_PER_BASE * (targets + max(query.lengths, default=0))) + LASTZ_OVERHEAD
 
 
 def make_two_bit(genome, name, work_dir):

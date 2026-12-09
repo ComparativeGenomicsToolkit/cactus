@@ -448,13 +448,18 @@ class TestCase(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(2**50), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
             # two genomes of 0.6 Mbp: four lastz in what any job has
             self.assertEqual(get_hspz_lastz_memory(None, 4, Genome(600000), Genome(600000)), 2 * gib)
-            # human and mouse on 32 cores, which had 38.8 GiB by Slurm's samples, and cactus-hspz's first guess at
-            # what their longest sequences need, which is less than a lastz has needed
+            # human and mouse on 32 cores, which had 38.8 GiB by Slurm's samples
             self.assertEqual(32 * LASTZ_MEMORY_PER_CORE + CACTUS_HSPZ_MEMORY, 50 * gib)
-            for per_lastz in None, int(1.1 * (500000000 + 248956422 + 248956422)) + 2**27:
-                self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse, per_lastz), 50 * gib)
-            # salamanders, whose chromosomes are of 2.1 Gbp
-            per_lastz = int(1.1 * (2146314909 + 2146314909)) + 2**27
+            self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse), 50 * gib)
+            # and by what cactus-hspz says their longest sequences need, which is more: the most a reference bin can
+            # hold (500 Mbp and a chr1) and chr1 of the query, each twice
+            per_lastz = int(2.1 * (500000000 + 248956422 + 248956422)) + 2**27
+            self.assertGreater(per_lastz, LASTZ_MEMORY_PER_CORE)
+            self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse, per_lastz), 32 * per_lastz + CACTUS_HSPZ_MEMORY)
+            # salamanders, whose chromosomes are of 2.1 Gbp: a lastz on two of them had 8.04 GiB, and 32 ran out of
+            # the 146.8 GiB of a job when a lastz was thought to hold them once
+            per_lastz = int(2.1 * (2146314909 + 2146314909)) + 2**27
+            self.assertGreater(per_lastz, 8.04 * gib)
             self.assertEqual(get_hspz_lastz_memory(None, 32, Genome(24 * 10**9), Genome(23 * 10**9), per_lastz),
                              32 * per_lastz + CACTUS_HSPZ_MEMORY)
             # --lastzMemory, if it is more
@@ -648,14 +653,15 @@ class TestCase(unittest.TestCase):
         self.assertEqual(cactus_hspz.main([self.target, self.query, '--workDir=' + self.work_dir,
                                            '--segmentsOut=' + segments_dir] + LASTZ_OPTIONS), 0)
         with open(os.path.join(segments_dir, cactus_hspz.LASTZ_MEMORY_FILE)) as memory_file:
-            # all four targets of 30000 bases, which are fewer than a reference bin of hspZ's, and the longest query
-            self.assertEqual(int(memory_file.read()), int(1.1 * (120000 + 17000)) + 2**27)
+            # all four targets of 30000 bases, which are fewer than a reference bin of hspZ's, and the longest query,
+            # each forwards and reversed
+            self.assertEqual(int(memory_file.read()), int(2.1 * (120000 + 17000)) + 2**27)
         target, query = (cactus_hspz.TwoBit(cactus_hspz.make_two_bit(genome, name, self.work_dir))
                          for genome, name in ((self.target, 't.2bit'), (self.query, 'q.2bit')))
         opts = cactus_hspz.parse_args(['t', 'q', '--hspz:seq-block-size=40000'])
-        self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(1.1 * (70000 + 17000)) + 2**27)
+        self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(2.1 * (70000 + 17000)) + 2**27)
         with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 50000):
-            self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(1.1 * (50000 + 17000)) + 2**27)
+            self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(2.1 * (50000 + 17000)) + 2**27)
 
     def test_lastz_cores(self):
         """ Without --lastzCores, hspZ's lastz jobs get 16 cores, or fewer if --maxCores or the machine has fewer;
