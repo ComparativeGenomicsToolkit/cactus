@@ -3,6 +3,7 @@
 """
 Tests of cactus-hspz, and of the blast phase's use of it, that need no GPU: a stand-in for hspZ finds the HSPs
 with lastz, so everything but hspZ itself is run, and the alignments must be the ones lastz finds on its own.
+The blast phase's other GPU aligner, KegAlign, has stand-ins too, for what Cactus does about its run_kegalign.
 
 Released under the MIT license, see LICENSE.txt
 """
@@ -68,17 +69,48 @@ for strand in 'plus', 'minus':
             segments_file.writelines(line for _, line in lines)
 '''
 
-# run_kegalign's: lastz itself, given what follows the two genomes but for the GPUs and threads that end it
-FAKE_KEGALIGN = r'''#!/usr/bin/env python3
-import os, subprocess, sys
+# run_kegalign as KegAlign has it, in what matters here: it runs the lastz commands that kegalign prints as it reads
+# them, through a process substitution, and nothing of how kegalign ended reaches it.  It is given what lastz is,
+# after the two genomes, and the GPUs and threads that end it
+FAKE_RUN_KEGALIGN = r"""#!/bin/bash
+set -e
+echo "$*" >> "$FAKE_KEGALIGN_LOG"
+target=$1
+query=$2
+shift 2
+opts=("$@")
+n=${#opts[@]}
+[ "${opts[$((n - 4))]}" = --num_gpu ] && [ "${opts[$((n - 2))]}" = --num_threads ]
+opts=("${opts[@]:0:$((n - 4))}")
+pids=""
+while IFS= read -r line; do
+    eval "$line" & pids="$pids $!"
+done < <(${FAKE_KEGALIGN_PATH:-kegalign} "$target" "$query" "${opts[@]}" | cat)
+wait $pids || true
+for strand in plus minus; do
+    if [ -e kegalign.$strand.paf ]; then
+        cat kegalign.$strand.paf
+        rm kegalign.$strand.paf
+    fi
+done
+"""
 
-args = sys.argv[1:]
-with open(os.environ['FAKE_KEGALIGN_LOG'], 'a') as log_file:
-    log_file.write(' '.join(args) + '\n')
-assert args[-4] == '--num_gpu' and args[-2] == '--num_threads', args
-sys.exit(subprocess.call(['lastz', args[0] + '[multiple][nameparse=darkspace]', args[1] + '[nameparse=darkspace]']
-                         + args[2:-4]))
-'''
+# kegalign's part of that: the lastz commands, here one for each strand.  FAKE_KEGALIGN_END has it end after the
+# first as a kegalign that the kernel kills for memory does ("kill"), or with an exit status ("exit")
+FAKE_KEGALIGN = r"""#!/bin/bash
+target=$1
+query=$2
+shift 2
+for strand in plus minus; do
+    echo "lastz '$target[multiple][nameparse=darkspace]' '$query[nameparse=darkspace]' --strand=$strand $* > kegalign.$strand.paf"
+    if [ $strand = plus ]; then
+        case "$FAKE_KEGALIGN_END" in
+            kill) kill -9 $$ ;;
+            exit) exit 3 ;;
+        esac
+    fi
+done
+"""
 
 LASTZ_OPTIONS = ['--step=2', '--ambiguous=iupac,100,100', '--ydrop=4000', '--hspthresh=2400', '--gappedthresh=2600']
 
@@ -91,13 +123,14 @@ class TestCase(unittest.TestCase):
     def setUp(self):
         self.work_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.work_dir)
-        # the stand-ins for hspZ and run_kegalign, and cactus-hspz as this checkout has it whether or not it is
-        # installed
-        bin_dir = os.path.join(self.work_dir, 'bin')
+        # the stand-ins for hspZ, run_kegalign and kegalign, and cactus-hspz as this checkout has it whether or not
+        # it is installed
+        bin_dir = self.bin_dir = os.path.join(self.work_dir, 'bin')
         os.mkdir(bin_dir)
         src = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(cactus_hspz.__file__))))
         scripts = {'hspZ': FAKE_HSPZ.format(src=src),
-                   'run_kegalign': FAKE_KEGALIGN,
+                   'run_kegalign': FAKE_RUN_KEGALIGN,
+                   'kegalign': FAKE_KEGALIGN,
                    'cactus-hspz': '#!/bin/sh\nexec {} -m cactus.paf.cactus_hspz "$@"\n'.format(sys.executable)}
         for name, script in scripts.items():
             path = os.path.join(bin_dir, name)
@@ -336,6 +369,89 @@ class TestCase(unittest.TestCase):
         # never more than --maxMemory
         with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(32 * gib), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
             self.assertEqual(get_hspz_lastz_memory(19 * gib, 32, Genome(700000000), Genome(650000000)), 32 * gib)
+
+    def test_kegalign_memory(self):
+        """ KegAlign's job has kegalign and a lastz for each of its cores at once, which is more than the size of
+        a small pair says """
+        from collections import namedtuple
+        from cactus.paf.local_alignment import get_kegalign_memory, LASTZ_MEMORY_PER_CORE, KEGALIGN_MEMORY_PER_BASE
+        Genome = namedtuple('Genome', 'size')
+        gib = 2**30
+        gar, chicken = Genome(1212624635), Genome(1061026024)
+        human, mouse = Genome(3130929248), Genome(2755506813)
+        by_size = lambda a, b: 15 * (a.size + b.size)
+        with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(2**50), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
+            # gar and chicken on 32 cores, which had 31.8 GiB by their size and needed 45.5
+            memory = get_kegalign_memory(by_size(gar, chicken), 32, gar, chicken)
+            self.assertEqual(memory, KEGALIGN_MEMORY_PER_BASE * (gar.size + chicken.size) + 32 * LASTZ_MEMORY_PER_CORE)
+            self.assertLess(by_size(gar, chicken), 45.5 * gib)
+            self.assertGreater(memory, 1.25 * 45.5 * gib)
+            # human and mouse: the size of the pair has it
+            self.assertEqual(get_kegalign_memory(by_size(human, mouse), 32, human, mouse), by_size(human, mouse))
+            # as it does on few cores
+            self.assertEqual(get_kegalign_memory(by_size(gar, chicken), 4, gar, chicken), by_size(gar, chicken))
+            # and a lastz cannot hold more than its genomes: four on 0.6 Mbp each, in what any job has
+            self.assertEqual(get_kegalign_memory(2 * gib, 4, Genome(600000), Genome(600000)), 2 * gib)
+            # without <blast cpu> the job has Toil's default cores: one lastz
+            self.assertEqual(get_kegalign_memory(by_size(gar, chicken), None, gar, chicken), by_size(gar, chicken))
+        # never more than --maxMemory
+        with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(32 * gib), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
+            self.assertEqual(get_kegalign_memory(by_size(gar, chicken), 32, gar, chicken), 32 * gib)
+
+    def test_kegalign_status(self):
+        """ run_kegalign exits 0 whatever becomes of kegalign, whose output it reads through a process substitution:
+        Cactus has to find out how kegalign ended, or a part of the alignments passes for all of them """
+        from cactus.shared.common import cactus_call_kegalign, KEGALIGN_STATUS_DIR
+
+        self._require()
+        self.target, self.query = self._write_genomes('')
+        expected = self._lastz(LASTZ_OPTIONS)
+        run_dir = os.path.join(self.work_dir, 'run')
+        os.mkdir(run_dir)
+        shutil.copy(self.target, os.path.join(run_dir, 'T.fa'))
+        shutil.copy(self.query, os.path.join(run_dir, 'Q.fa'))
+        command = ['run_kegalign', 'T.fa', 'Q.fa', '--format=paf:wfmash'] + LASTZ_OPTIONS + ['--num_gpu', '1', '--num_threads', '2']
+        out_path = os.path.join(run_dir, 'out.paf')
+
+        def call(**env):
+            file_store = unittest.mock.Mock()
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            with unittest.mock.patch.dict(os.environ, env):
+                cactus_call_kegalign(command, out_path, run_dir, file_store)
+            return file_store
+
+        # a kegalign that gets to its end: lastz's alignments, and nothing of Cactus's left behind
+        call()
+        self.assertGreater(len(expected), 0)
+        self.assertEqual(self._paf_lines(out_path), expected)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, KEGALIGN_STATUS_DIR)))
+
+        # the stand-in is as run_kegalign is: with its kegalign killed part of the way it exits 0, says nothing
+        # that could be looked for, and has some of the alignments
+        killed = subprocess.run(command, cwd=run_dir, env=dict(os.environ, FAKE_KEGALIGN_END='kill'),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(killed.returncode, 0)
+        self.assertEqual(killed.stderr, '')
+        some = sorted(killed.stdout.splitlines())
+        self.assertTrue(0 < len(some) < len(expected), (len(some), len(expected)))
+        self.assertTrue(set(some) < set(expected))
+
+        # which Cactus does not take: killed, as the kernel kills what is over its memory
+        with self.assertRaisesRegex(RuntimeError, r'exited 0 but kegalign was ended by signal 9 \(SIGKILL\).*--lastzMemory'):
+            call(FAKE_KEGALIGN_END='kill')
+        self.assertFalse(os.path.exists(out_path))
+        # or with an exit status of its own
+        with self.assertRaisesRegex(RuntimeError, r'exited 0 but kegalign exited 3:'):
+            call(FAKE_KEGALIGN_END='exit')
+        self.assertFalse(os.path.exists(out_path))
+        # or by a run_kegalign that does not run the kegalign of its PATH, so that nothing says how it ended
+        with self.assertRaisesRegex(RuntimeError, r'exited 0 but kegalign did not leave an exit status'):
+            call(FAKE_KEGALIGN_PATH=os.path.join(self.bin_dir, 'kegalign'))
+        self.assertFalse(os.path.exists(out_path))
+        # and after any of them, one that gets to its end is taken
+        call()
+        self.assertEqual(self._paf_lines(out_path), expected)
 
     def test_blast_job(self):
         """ With <blast gpu> the blast phase runs hspZ in one job and has lastz extend what it found in the

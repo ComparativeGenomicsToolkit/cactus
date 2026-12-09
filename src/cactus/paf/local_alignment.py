@@ -21,7 +21,7 @@ import copy
 import tarfile
 from Bio import SeqIO
 from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances, multifurcation_pair_secondaries
-from cactus.shared.common import cactus_call, getOptionalAttrib, zip_gz, cactus_walltime
+from cactus.shared.common import cactus_call, cactus_call_kegalign, getOptionalAttrib, zip_gz, cactus_walltime
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
 from cactus.preprocessor.cactus_preprocessor import clean_if_different
@@ -121,6 +121,23 @@ def get_hspz_lastz_memory(memory, cores, genome_A, genome_B):
     return cactus_clamp_memory(max(memory, (cores if cores else 1) * per_core))
 
 
+# Memory for kegalign itself, for each byte of the pair of genomes it is given.  KegAlign's job runs kegalign and,
+# beside it, a lastz on each of the job's cores, and the 15 bytes a base of the pair that a lastz job has is not
+# enough for that on a small pair.  Spotted gar and chicken (2.27 Gbp) on 32 cores had 31.8 GiB by it and needed
+# 45.5: kegalign 8.3 GiB at most, which is 3.9 bytes a base, and 31 lastz 37.7 GiB between them, the largest 1.4.
+# The kernel killed kegalign, or a lastz, ten minutes into the job
+KEGALIGN_MEMORY_PER_BASE = 6
+
+
+def get_kegalign_memory(memory, cores, genome_A, genome_B):
+    """ The memory of KegAlign's job, which runs kegalign and, beside it, a lastz for each of the job's cores: by
+    the size of the pair (memory), or what those need between them if that is more, as it is for a small pair on
+    many cores """
+    size = genome_A.size + genome_B.size
+    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * size)
+    return cactus_clamp_memory(max(memory, KEGALIGN_MEMORY_PER_BASE * size + (cores if cores else 1) * per_core))
+
+
 def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
     """ The GPU half of an alignment with hspZ (<blast gpuAligner="hspz">): its seeding and gap-free extension,
     which leave the HSPs they find as lastz segment files.  lastz's gapped extension of them is most of the
@@ -204,29 +221,11 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_se
         
     # note: it's very important to set the work_dir here, because cactus_call is not able to
     # sort out the mount directory by itself, presumably due to square brackets...
-    kegalign_messages = cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, returnStdErr=kegalign, gpus=gpu,
-                                    cpus=cpu, job_memory=job.memory)
-
     if kegalign:
-        # run_kegalign can crash and still exit 0, so it's worth taking a moment to check the log for errors
-        kegalign_messages = kegalign_messages.lower()
-        for line in kegalign_messages.split("\n"):
-            if not line.startswith("signals delivered"):
-                for keyword in ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']:
-                    if keyword in line and 'signals' not in line:
-                        job.fileStore.logToMaster("KegAlign offending line: " + line)  # Log the messages
-                        raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(lastz_cmd, keyword))
-
-        # kegalign will write an invalid file if the output is empty.  correct it here!
-        empty_output = False
-        with open(alignment_file, 'r') as alignment_fh:
-            first_line = alignment_fh.readline()
-            if first_line.lower().startswith('no alignment'):
-                empty_output = True
-                assert os.path.getsize(alignment_file) < 32
-        if empty_output:
-            with open(alignment_file, 'w') as alignment_fh:
-                pass
+        # run_kegalign can crash and still exit 0: this looks at more than how it exited
+        cactus_call_kegalign(lastz_cmd, alignment_file, work_dir, job.fileStore, gpus=gpu, cpus=cpu, job_memory=job.memory)
+    else:
+        cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, gpus=gpu, cpus=cpu, job_memory=job.memory)
 
     alignment_file = left_align_paf(alignment_file, [genome_a_file, genome_b_file], lastz_params_node, job)
 
@@ -630,10 +629,14 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
                 mappingFn = run_hspz
                 cores = get_hspz_cores(params)
             memory = lastz_memory if lastz_memory else max(200000000, 15*(chunk_a.size+chunk_b.size))
+            disk = max(4*(chunk_a.size+chunk_b.size), memory)
+            if mappingFn is run_lastz and gpu and not lastz_memory:
+                # KegAlign, which has a lastz on each of the job's cores at once
+                memory = get_kegalign_memory(memory, cores, chunk_a, chunk_b)
             chunked_alignment_files.append(job.addChildJobFn(mappingFn, '{}_{}'.format(event_a, i), chunk_a,
                                                              '{}_{}'.format(event_b, j), chunk_b, distance, params,
                                                              cores=cores,
-                                                             disk=max(4*(chunk_a.size+chunk_b.size), memory),
+                                                             disk=disk,
                                                              memory=cactus_clamp_memory(memory),
                                                              accelerators=accelerators,
                                                              walltime=cactus_walltime(get_lastz_walltime(distance, params, chunk_a, chunk_b))).rv())
