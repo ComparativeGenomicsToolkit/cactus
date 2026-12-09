@@ -104,9 +104,10 @@ VG_CLIP_VG_SECS_PER_GB = 500
 #   280-590 s/GB (p50 416) and peaked at 3.5-5.1x the vg's size, in vg snarls.  only vg convert, vg
 #   snarls and pgrealign catalog use the threads, and the jobs kept under two cores busy, so it asks
 #   for at most PGREALIGN_EXTRACT_MAX_CORES of --indexCores, and its rate allows for those three taking
-#   longer with them
+#   longer with them.  on HPRC v2.1 (464 genomes, vgs to 31 GiB) the same commands peak at 1.2-2.2x
+#   (chr1: 48 GiB, in vg snarls), so the peak is a fixed part plus a smaller multiple: see the
+#   memory section below
 PGREALIGN_EXTRACT_SECS_PER_GB = 1000
-PGREALIGN_EXTRACT_MEMORY_PER_VG = 8
 PGREALIGN_EXTRACT_MAX_CORES = 4
 # - pgrealign_realign runs pgrealign realign, whose cost depends on the tandem repeats, not on bytes:
 #   pgrealign's plan of it gives the memory its largest region needs and how long it would take with a
@@ -123,9 +124,9 @@ PGREALIGN_EXTRACT_MAX_CORES = 4
 PGREALIGN_REALIGN_EFFICIENCY = 0.7
 # - pgrealign_replace runs vg convert -f (the vg_to_gfa rate, 250 s/GB) and pgrealign replace, one
 #   thread of python that took 460-1740 s/GB (p50 870) and peaked at 5.3-13.3x the vg's size, then
-#   reads both GFAs for their lengths.  only vg convert uses the threads
+#   reads both GFAs for their lengths.  only vg convert uses the threads.  on HPRC v2.1, replace
+#   peaks at 1.1-1.8x the vg (chr1: 35 GiB), so its memory too is a fixed part and a multiple (below)
 PGREALIGN_REPLACE_SECS_PER_GB = 2500
-PGREALIGN_REPLACE_MEMORY_PER_VG = 20
 PGREALIGN_REPLACE_MAX_CORES = 2
 # and what pgrealign verify adds to clip_vg's 'full' phase, where it runs by default: vg stats, vg
 # paths -M and vg paths -F on each of two vgs, hashing every base of every path.  also a guess
@@ -377,6 +378,54 @@ VCFWAVE_CHUNK_SECS = 1420
 # it is well above what the logs imply (the equivalent tar there ran in 1.4-2.1 s) because
 # path-stats can reach millions of rows on a heavily fragmented panel
 CAT_STATS_SECS = 600
+
+# Memory of the per-chromosome jobs, as (fixed bytes, multiple of the chromosome's input vg): the
+# graph cactus-align wrote, which sizes every phase's job (see vg_memory).  Measured from the peak
+# each command reports (/usr/bin/time's largest process, times the summed-to-largest ratio of its
+# pipe, the larger of what 30-genome chr1 and HPRC v2.1 chr21 measured: 1.24 for the clip phase's
+# clip-vg pipe, 1.37 for the filter phase's vg clip pipe, 1.23 for the full phase's clip-vg pipe and
+# 1.0 for its import) in the 18,000 per-chromosome jobs of 88 runs: 71 of the 30-genome HPRC graph
+# (vgs of 0.1-1.1 GiB), the four HPRC v2.0 joins (v2.9.7, 458-464 genomes) and 13 HPRC v2.1 runs
+# (v4.0.0 and the builds before it, 458-464 genomes, vgs to 31 GiB).  The peak is a smaller multiple
+# of a bigger graph -- the full phase peaks in vg mod -u at 8-14x the vg on the 30-genome graph but
+# 4.7x on v2.1's chr1 (146 GiB of 31 GiB) -- so a fixed part covers the small graphs and the
+# multiple the big ones.  Each covers the worst job seen at any scale with at least 1.3x to spare,
+# and the multiple alone covers the worst job on a vg over 15 GiB by 1.39x or more, so that holds as
+# the fixed part fades.  The 20x and 22x these replace gave 3-6x on HPRC, and at 2,000 haplotypes
+# would have asked for more than any node has for every large chromosome.  The worst jobs, and what
+# is left:
+# - clip_vg 'full': chrX of v2.1, 63.6 GiB from 10.3 GiB (6.2x; chr1 4.7x, the 30-genome chr2 10.6x
+#   of 0.8 GiB).  1.30x at worst, 1.65x on v2.1's chr1
+CLIP_VG_MEMORY = {'full' : (6 * 2**30, 7.5),
+# - clip_vg 'clip': chr17 of v2.1, 3.9x with the pipe; 3.4x on the 30-genome graph.  1.54x
+                  'clip' : (0, 6)}
+# - vg_clip_vg: chrX of v2.0, 5.7x with the pipe (no v2.1 run filtered at that scale).  1.41x
+VG_CLIP_VG_MEMORY = (0, 8)
+# - vg_to_gfa: vg convert -f, 1.3x typically, 1.95x at most (chrY of v2.0, 1.4 GiB).  1.54x.  the
+#   unchopped variant streams the graph through vg mod -u first, which no run measured, so it keeps 16x
+VG_TO_GFA_MEMORY = (0, 3)
+VG_TO_GFA_UNCHOPPED_MEMORY = (0, 16)
+# - snarl_stats: vg stats -R, 4.2x of the 30-genome chr1, 2.5x of v2.0's chr2 (75 GiB).  1.68x
+SNARL_STATS_MEMORY = (4 * 2**30, 4)
+# - compute_gref_paths: vg paths -u, 2.96x at most (chr6 of v2.1).  1.69x
+COMPUTE_GREF_PATHS_MEMORY = (0, 5)
+# - path_coverage_job: vg paths -E, 1.3x typically, 1.94x at most (chrX of v2.1).  1.55x
+PATH_COVERAGE_MEMORY = (0, 3)
+# - ref_gaps_job: see its call site.  raised from 1.75x: the GRCh38 eval's chr2 peaked at 61.6 GiB
+#   of 29.6 GiB, which that left 1.10x, and its chrX at 2.7x of 10.3 GiB.  1.67x
+REF_GAPS_MEMORY = (16 * 2**30, 3)
+# - pgrealign_vg: 5.1x of the 30-genome chr7, but 1.5x of v2.1's chr1 (vg snarls).  1.58x
+PGREALIGN_EXTRACT_MEMORY = (4 * 2**30, 2.5)
+# - pgrealign_replace: 8.3x of the 30-genome chr2 (6.6 GiB), but 1.1x of v2.1's chr1.  1.51x
+PGREALIGN_REPLACE_MEMORY = (8 * 2**30, 2.5)
+# - join_vg, of the largest vg: vg ids -j peaks at 1.2x of it on the 30-genome graph and 1.46x on
+#   HPRC (45 GiB of 31 GiB).  1.71x
+JOIN_VG_MEMORY = (0, 2.5)
+
+def vg_memory(size_bytes, memory):
+    """ the fixed part of memory, a (fixed bytes, multiple) pair of the constants above, plus its
+    multiple of size_bytes, the input vg's size """
+    return int(memory[0] + memory[1] * size_bytes)
 
 
 def main():
@@ -1163,7 +1212,8 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         # may have
         pgrealign_max_mem = cactus_clamp_memory(max_mem)
         for vg_path, vg_id in zip(options.vg, vg_ids):
-            full_resources = dict(disk=vg_id.size * 20, memory=max(2**31, min(vg_id.size * 20, max_mem)),
+            full_resources = dict(disk=vg_id.size * 20,
+                                  memory=max(2**31, min(vg_memory(vg_id.size, CLIP_VG_MEMORY['full']), max_mem)),
                                   walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
             if realign_options:
                 # pgrealign_vg or centrolign_vg runs on the graph cactus-align wrote and hands the full phase
@@ -1190,8 +1240,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                     pgrealign_resources = dict(
                         exclude_id=chrom_targets_id,
                         cores=min(options.indexCores, PGREALIGN_EXTRACT_MAX_CORES), disk=vg_id.size * 40,
-                        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_EXTRACT_MEMORY_PER_VG),
-                                                       max_mem)),
+                        memory=cactus_clamp_memory(min(vg_memory(vg_id.size, PGREALIGN_EXTRACT_MEMORY), max_mem)),
                         walltime=scaled_walltime(PGREALIGN_EXTRACT_SECS_PER_GB, vg_id.size, io_multiple=6))
                     realign_job = realign_job.addFollowOnJobFn(*pgrealign_args, **pgrealign_resources) \
                         if realign_job else root_job.addChildJobFn(*pgrealign_args, **pgrealign_resources)
@@ -1233,7 +1282,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         # join the ids
         join_job = prev_job.addFollowOnJobFn(join_vg, options, config, full_vg_ids,
                                              disk=sum([f.size for f in vg_ids]),
-                                             memory=min(max([f.size for f in vg_ids]) * 4, max_mem),
+                                             memory=max(2**31, min(vg_memory(max(f.size for f in vg_ids), JOIN_VG_MEMORY), max_mem)),
                                              walltime=scaled_walltime(JOIN_VG_SECS_PER_GB,
                                                                       sum(f.size for f in vg_ids)))
         full_vg_ids = [join_job.rv(i) for i in range(len(vg_ids))]
@@ -1265,7 +1314,9 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             assert len(options.vg) == len(full_vg_ids) == len(vg_ids)
             for vg_path, vg_id, input_vg_id in zip(options.vg, full_vg_ids, vg_ids):
                 clip_job = Job.wrapJobFn(clip_vg, options, config, vg_path, vg_id, 'clip',
-                                         disk=input_vg_id.size * 20, memory=max(2**31, min(input_vg_id.size * 20, max_mem)),
+                                         disk=input_vg_id.size * 20,
+                                         memory=max(2**31, min(vg_memory(input_vg_id.size, CLIP_VG_MEMORY['clip']),
+                                                               max_mem)),
                                          walltime=scaled_walltime(CLIP_VG_SECS_PER_GB['clip'], input_vg_id.size))
                 clip_root_job.addChild(clip_job)
                 clip_vg_ids.append(clip_job.rv(0))
@@ -1296,7 +1347,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             for vg_path, vg_id, input_vg_id in zip(options.vg, clip_vg_ids, vg_ids):
                 filter_job = filter_root_job.addChildJobFn(vg_clip_vg, options, config, vg_path, vg_id,
                                                            disk=input_vg_id.size * 20,
-                                                           memory=max(2**31, min(input_vg_id.size * 22, max_mem)),
+                                                           memory=max(2**31, min(vg_memory(input_vg_id.size, VG_CLIP_VG_MEMORY), max_mem)),
                                                            walltime=scaled_walltime(VG_CLIP_VG_SECS_PER_GB,
                                                                                     input_vg_id.size))
                 filter_vg_ids.append(filter_job.rv())
@@ -1413,7 +1464,8 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             for vg_path, vg_id, input_vg_id in zip(options.vg, phase_vg_ids, vg_ids):
                 gfa_job = gfa_root_job.addChildJobFn(vg_to_gfa, options, config, vg_path, vg_id,
                                                      disk=input_vg_id.size * 10,
-                                                     memory=min(max(2**31, input_vg_id.size * 16), max_mem),
+                                                     memory=min(max(2**31, vg_memory(input_vg_id.size, VG_TO_GFA_MEMORY)),
+                                                                max_mem),
                                                      walltime=scaled_walltime(VG_TO_GFA_SECS_PER_GB,
                                                                               input_vg_id.size, io_multiple=5))
                 gfa_ids.append(gfa_job.rv())
@@ -1446,7 +1498,9 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             for vg_path, vg_id, input_vg_id in zip(options.vg, phase_vg_ids, vg_ids):
                 unchopped_gfa_job = gfa_root_job.addChildJobFn(vg_to_gfa, options, config, vg_path, vg_id, unchopped=True,
                                                                disk=input_vg_id.size * 10,
-                                                               memory=min(max(2**31, input_vg_id.size * 16), max_mem),
+                                                               memory=min(max(2**31, vg_memory(input_vg_id.size,
+                                                                                               VG_TO_GFA_UNCHOPPED_MEMORY)),
+                                                                          max_mem),
                                                                walltime=scaled_walltime(VG_TO_GFA_UNCHOPPED_SECS_PER_GB,
                                                                                         input_vg_id.size, io_multiple=5))
                 unchopped_gfa_ids.append(unchopped_gfa_job.rv())
@@ -1566,7 +1620,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 
                 snarl_stats_job = gfa_root_job.addChildJobFn(snarl_stats, options, config, vg_path, vg_id,
                                                              disk=input_vg_id.size * 2,
-                                                             memory=cactus_clamp_memory(min(input_vg_id.size * 10, max_mem)),
+                                                             memory=cactus_clamp_memory(min(vg_memory(input_vg_id.size, SNARL_STATS_MEMORY), max_mem)),
                                                              cores=options.indexCores,
                                                              walltime=scaled_walltime(SNARL_STATS_SECS_PER_GB,
                                                                                       input_vg_id.size))
@@ -1638,7 +1692,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         for vg_path, vg_id, input_vg_id in zip(options.vg, gref_source_vg_ids, vg_ids):
             gref_job = gref_root_job.addChildJobFn(compute_gref_paths, config, options, vg_path, vg_id, vcf_ref,
                                                  disk=input_vg_id.size * 20,
-                                                 memory=max(2**31, min(input_vg_id.size * 20, max_mem)),
+                                                 memory=max(2**31, min(vg_memory(input_vg_id.size, COMPUTE_GREF_PATHS_MEMORY), max_mem)),
                                                  cores=options.indexCores,
                                                  walltime=scaled_walltime(COMPUTE_GREF_PATHS_SECS_PER_GB,
                                                                           input_vg_id.size))
@@ -1705,7 +1759,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 cov_job = excl_root_job.addChildJobFn(
                     path_coverage_job, config, vg_path, phase_vg_id, chrom_name, workflow_phase,
                     disk=input_vg_id.size * 3,
-                    memory=cactus_clamp_memory(min(max(2**31, input_vg_id.size * 6), max_mem)),
+                    memory=cactus_clamp_memory(min(max(2**31, vg_memory(input_vg_id.size, PATH_COVERAGE_MEMORY)), max_mem)),
                     walltime=scaled_walltime(PATH_COVERAGE_SECS_PER_GB, input_vg_id.size))
                 phase_coverage.append((cov_job.rv(0), cov_job.rv(1), cov_job.rv(2), cov_job.rv(3)))
             exclusion_coverage[workflow_phase] = phase_coverage
@@ -1735,11 +1789,13 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                     # the graph on top.  the second term is noise at 6 genomes (which is why this
                     # was flat 16Gi) but not at panel scale: on 460 HPRC haplotypes everything from
                     # chr17 up blew through 16Gi and chr1 peaked at 52.4Gi.  net of the walk those
-                    # 24 peaks are 1.16x-1.34x the input file size, so 1.75x reserves that term
-                    # with ~30% headroom while 16Gi covers the walk to a 324Mbp reference contig.
-                    # a longer contig than that still gets there through --doubleMem
-                    memory=cactus_clamp_memory(min(16 * 2**30 + int(input_vg_id.size * 1.75),
-                                                   max_mem)),
+                    # 24 peaks are 1.16x-1.34x the input file size, and 16Gi covers the walk to a
+                    # 324Mbp reference contig.  the multiple is 3x (REF_GAPS_MEMORY): on the
+                    # GRCh38 eval graph the rest reached 1.65x (chr2, 61.6Gi of a 29.6GiB vg, which
+                    # 1.75x covered by only 10%) and 1.9x (chrX, 28Gi of 10.3GiB), and as the walk
+                    # does not grow with the haplotypes, the multiple alone has to cover the rest
+                    # at 2,000 of them.  a longer contig still gets there through --doubleMem
+                    memory=cactus_clamp_memory(min(vg_memory(input_vg_id.size, REF_GAPS_MEMORY), max_mem)),
                     walltime=scaled_walltime(REF_GAPS_SECS_PER_GB, input_vg_id.size))
                 gap_ids.append(gap_job.rv())
             exclusion_refgap_ids[ref_event] = gap_ids
@@ -2426,7 +2482,7 @@ def pgrealign_vg(job, options, config, vg_path, vg_id, targets_id=None, max_mem=
     replace_job = realign_job.addFollowOnJobFn(
         pgrealign_replace, options, config, in_vg_path, vg_id, report_id, packages_id, summary, realign_job.rv(),
         cores=cores if do_qc else min(options.indexCores, PGREALIGN_REPLACE_MAX_CORES), disk=vg_id.size * 40,
-        memory=cactus_clamp_memory(min(max(2**32, vg_id.size * PGREALIGN_REPLACE_MEMORY_PER_VG,
+        memory=cactus_clamp_memory(min(max(vg_memory(vg_id.size, PGREALIGN_REPLACE_MEMORY),
                                            memory if do_qc else 0), max_mem or sys.maxsize)),
         walltime=None if do_qc else scaled_walltime(PGREALIGN_REPLACE_SECS_PER_GB, vg_id.size, io_multiple=6))
     return replace_job.rv(0), replace_job.rv(1), replace_job.rv(2)
@@ -4591,7 +4647,7 @@ def build_vg_indexes_and_vcf(parent_job, options, config, phase_vg_ids, vg_ids,
     for vg_path, vg_id, input_vg_id in zip(options.vg, phase_vg_ids, vg_ids):
         gfa_job = gfa_root_job.addChildJobFn(vg_to_gfa, options, config, vg_path, vg_id,
                                              disk=input_vg_id.size * 10,
-                                             memory=min(max(2**31, input_vg_id.size * 16), max_mem),
+                                             memory=min(max(2**31, vg_memory(input_vg_id.size, VG_TO_GFA_MEMORY)), max_mem),
                                              walltime=scaled_walltime(VG_TO_GFA_SECS_PER_GB,
                                                                       input_vg_id.size, io_multiple=5))
         gfa_ids.append(gfa_job.rv())
