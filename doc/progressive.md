@@ -638,7 +638,7 @@ To use [KegAlign](https://github.com/galaxyproject/KegAlign) in place of hspZ, s
 
 KegAlign runs lastz itself, so each of its jobs keeps its GPUs, and its `--lastzCores` cores, until lastz is done. It needs 1-2 CPU cores for each GPU for spawning lastz jobs.
 
-A KegAlign job that runs out of memory can end without an error and with only part of its alignments. If your batch system reports one as out of memory, give its jobs more with `--lastzMemory` and run again.
+KegAlign's `run_kegalign` script exits without an error when its `kegalign` is killed or crashes part of the way through, and leaves the alignments it had got to. Cactus checks how `kegalign` ended, and fails the job if it did not finish. A job that fails with `kegalign was ended by signal 9 (SIGKILL)` ran out of memory: Cactus retries it with twice the memory when the batch system reports that, and `--lastzMemory` sets the memory of these jobs.
 
 We've tested KegAlign on Nvidia V100 and A10G GPUs.
 

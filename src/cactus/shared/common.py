@@ -1344,6 +1344,91 @@ def cactus_call(tool=None,
     if returnStdErr:
         return stderr
 
+# KegAlign's kegalign prints the lastz commands for the HSPs it finds, and its run_kegalign script runs them as it
+# reads them, through a process substitution: the script never sees how kegalign ended.  If kegalign is killed (by
+# the kernel, typically, for the memory of its job) or crashes, run_kegalign lets the lastz it has started finish
+# and exits 0 with their alignments, which are a part of the alignment that looks like all of it.  kegalign prints
+# nothing as it ends, either way, that could be looked for.  So Cactus has run_kegalign find the script below in
+# place of kegalign: it runs kegalign, and writes its exit status where cactus_call_kegalign reads it
+KEGALIGN_STATUS_DIR = 'kegalign_status'
+KEGALIGN_STATUS_SCRIPT = '''#!/bin/bash
+# Written by Cactus (cactus_call_kegalign), which puts this ahead of kegalign in the PATH of run_kegalign:
+# run_kegalign does not look at the exit status of kegalign, so this writes it down for Cactus to
+"$CACTUS_KEGALIGN" "$@"
+status=$?
+echo "$status" >> "$CACTUS_KEGALIGN_STATUS"
+exit $status
+'''
+# What runs run_kegalign with that script in its PATH.  It is in the directory of the call when it starts, which is
+# where a container has the work_dir, and the kegalign it finds is the container's.  No single quotes: the Docker
+# image's entrypoint puts each argument between them
+KEGALIGN_STATUS_ENV = ('CACTUS_KEGALIGN="$(command -v kegalign)"; CACTUS_KEGALIGN_STATUS="$PWD/{0}/status"; '
+                       'PATH="$PWD/{0}:$PATH"; export CACTUS_KEGALIGN CACTUS_KEGALIGN_STATUS PATH; '
+                       'exec "$@"').format(KEGALIGN_STATUS_DIR)
+# in what run_kegalign and all it runs write to stderr.  bash's report of a lastz that a signal ended has one
+KEGALIGN_ERROR_KEYWORDS = ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']
+
+
+def cactus_call_kegalign(parameters, outfile, work_dir, fileStore, gpus=None, cpus=None, job_memory=None):
+    """ Run KegAlign's run_kegalign (parameters: the command, which begins with it, and names its files as they
+    are in work_dir) for its alignments in outfile, and raise unless it got through all of them, which its exit
+    status does not say """
+    status_dir = os.path.join(work_dir, KEGALIGN_STATUS_DIR)
+    status_path = os.path.join(status_dir, 'status')
+    os.makedirs(status_dir, exist_ok=True)
+    if os.path.exists(status_path):
+        os.remove(status_path)
+    script_path = os.path.join(status_dir, 'kegalign')
+    with open(script_path, 'w') as script_file:
+        script_file.write(KEGALIGN_STATUS_SCRIPT)
+    os.chmod(script_path, 0o755)
+
+    messages = cactus_call(parameters=['bash', '-c', KEGALIGN_STATUS_ENV, 'bash'] + parameters, outfile=outfile,
+                           work_dir=work_dir, returnStdErr=True, gpus=gpus, cpus=cpus, job_memory=job_memory)
+
+    # one status for each kegalign that run_kegalign ran, which is one
+    statuses = []
+    if os.path.exists(status_path):
+        with open(status_path) as status_file:
+            statuses = status_file.read().split()
+    shutil.rmtree(status_dir)
+    failed = [status for status in statuses if status != '0']
+    if failed or not statuses:
+        if failed:
+            what = 'kegalign exited {}'.format(failed[0])
+            signal_number = int(failed[0]) - 128 if failed[0].isdigit() else 0
+            if signal_number > 0:
+                try:
+                    what = 'kegalign was ended by signal {} ({})'.format(signal_number, signal.Signals(signal_number).name)
+                except ValueError:
+                    pass
+            if signal_number == signal.SIGKILL:
+                what += ', which is what the kernel does to a job that is over its memory (--lastzMemory gives the job more)'
+        else:
+            what = ('kegalign did not leave an exit status: it was stopped along with what Cactus runs it with, or '
+                    'run_kegalign did not run the kegalign of its PATH')
+        fileStore.logToMaster('KegAlign: {}.  The end of what run_kegalign wrote to stderr:\n{}'.format(
+            what, '\n'.join(messages.strip().split('\n')[-10:])))
+        # a part of the alignments, which nothing should come upon
+        os.remove(outfile)
+        raise RuntimeError('{} exited 0 but {}: its alignments are not all of them'.format(parameters, what))
+
+    # and whatever else was run may have said that it failed
+    for line in messages.lower().split('\n'):
+        if not line.startswith('signals delivered'):
+            for keyword in KEGALIGN_ERROR_KEYWORDS:
+                if keyword in line and 'signals' not in line:
+                    fileStore.logToMaster('KegAlign offending line: ' + line)
+                    raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(parameters, keyword))
+
+    # run_kegalign writes a line that says so where there are no alignments, which is not the format asked for
+    with open(outfile) as alignment_file:
+        no_alignments = alignment_file.readline().lower().startswith('no alignment')
+    if no_alignments:
+        assert os.path.getsize(outfile) < 32
+        with open(outfile, 'w'):
+            pass
+
 class RunAsFollowOn(Job):
     def __init__(self, job, *args, **kwargs):
         Job.__init__(self, cores=0.1, memory=100000000, preemptable=True)

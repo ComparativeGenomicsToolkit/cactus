@@ -12,6 +12,7 @@ from cactus.shared.common import cactus_cpu_count
 from sonLib.bioio import catFiles
 
 from cactus.shared.common import cactus_call
+from cactus.shared.common import cactus_call_kegalign
 from cactus.shared.common import RoundedJob
 from cactus.shared.common import cactus_walltime
 from toil.realtimeLogger import RealtimeLogger
@@ -119,33 +120,13 @@ class LastzRepeatMaskJob(RoundedJob):
              "--markend"]
         if self.repeatMaskOptions.gpu:
             lastz_cmd += ['--num_threads', str(self.cores)]
-        kegalign_messages = cactus_call(outfile=alignment,
-                                        work_dir=self.work_dir,
-                                        parameters=lastz_cmd,
-                                        job_memory=self.memory,
-                                        returnStdErr=self.repeatMaskOptions.gpu,
-                                        gpus=self.repeatMaskOptions.gpu)
         if self.repeatMaskOptions.gpu:
-            # run_kegalign can crash and still exit 0, so it's worth taking a moment to check the log for errors
-            kegalign_messages = kegalign_messages.lower()
-            for line in kegalign_messages.split("\n"):
-                if not line.startswith("signals delivered"):
-                    for keyword in ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']:
-                        if keyword in line and 'signals' not in line:
-                            fileStore.logToMaster("KegAlign offending line: " + line)  # Log the messages
-                            raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(lastz_cmd, keyword))
+            # run_kegalign can crash and still exit 0: this looks at more than how it exited
+            cactus_call_kegalign(lastz_cmd, alignment, self.work_dir, fileStore, gpus=self.repeatMaskOptions.gpu,
+                                 job_memory=self.memory)
+        else:
+            cactus_call(outfile=alignment, work_dir=self.work_dir, parameters=lastz_cmd, job_memory=self.memory)
 
-            # kegalign will write an invalid file if the output is empty.  correct it here!
-            empty_output = False
-            with open(alignment, 'r') as alignment_file:
-                first_line = alignment_file.readline()
-                if first_line.lower().startswith('no alignment'):
-                    empty_output = True
-                    assert os.path.getsize(alignment) < 32
-            if empty_output:
-                with open(alignment, 'w') as alignment_file:
-                    pass
-                
         return alignment
 
     def maskCoveredIntervals(self, fileStore, queryFile, alignment):
