@@ -1833,11 +1833,11 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         # but... in the full graph we'll leave the minigraph path fragments that are aligned to anything else in the vg's
         # since we'll need them to run the actual clipping
         clip_vg_cmd += ['-L']
-        # forwardize nodes no path visits forward.  this can rename nodes, which is only safe here:
-        # the full phase ends in `vg ids -s` and is followed by join_vg's `vg ids -j`, so the ids
-        # every later phase sees are assigned after this runs.  the clip phase must never pass -F --
-        # node ids have to mean the same thing in the full, clip and filter graphs, so clipping may
-        # drop an id but never change or add one
+        # forwardize nodes no path visits forward.  clip-vg flips each such node in place: it keeps
+        # its id but is stored reverse complemented, which is only safe here, since every later
+        # phase starts from the graph this one writes.  the clip phase must never pass -F -- a node
+        # has to mean the same thing (id and stored strand) in the full, clip and filter graphs, so
+        # clipping may drop a node but never change one
         clip_vg_cmd += ['-F']
 
     if phase == 'clip':
