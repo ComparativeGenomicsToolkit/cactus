@@ -283,11 +283,11 @@ class TestCase(unittest.TestCase):
         self.assertEqual(cactus_hspz.main([self.target, self.query, '--output=' + out_path,
                                            '--workDir=' + self.work_dir] + LASTZ_OPTIONS), 0)
         self.assertEqual(os.path.getsize(out_path), 0)
-        # in two halves, hspZ's leaves a directory with nothing in it
+        # in two halves, hspZ's leaves a directory with no segment files in it, and what a lastz would need
         segments_dir = os.path.join(self.work_dir, 'segments')
         common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
         self.assertEqual(cactus_hspz.main(common + ['--segmentsOut=' + segments_dir]), 0)
-        self.assertEqual(os.listdir(segments_dir), [])
+        self.assertEqual(os.listdir(segments_dir), [cactus_hspz.LASTZ_MEMORY_FILE])
         os.remove(out_path)
         self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + segments_dir, '--output=' + out_path]), 0)
         self.assertEqual(os.path.getsize(out_path), 0)
@@ -347,28 +347,239 @@ class TestCase(unittest.TestCase):
         self.assertEqual(get_hspz_cores(params), 4 * hspz_cpu)
 
     def test_hspz_lastz_memory(self):
-        """ The job that runs lastz after hspZ has the memory of hspZ's job, which goes by the size of the pair,
-        unless its lastz processes, one a core, need more between them: a small pair on many cores """
+        """ The job that runs lastz after hspZ has what its lastz processes, one a core, need between them, and what
+        cactus-hspz needs: by the longest sequences if cactus-hspz says they need more than a lastz has needed """
         from collections import namedtuple
-        from cactus.paf.local_alignment import get_hspz_lastz_memory, LASTZ_MEMORY_PER_CORE
+        from cactus.paf.local_alignment import get_hspz_lastz_memory, LASTZ_MEMORY_PER_CORE, CACTUS_HSPZ_MEMORY
         Genome = namedtuple('Genome', 'size')
         gib = 2**30
+        human, mouse = Genome(3130929248), Genome(2755506813)
         with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(2**50), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
             # two genomes of 0.6 Mbp: four lastz in what any job has
-            self.assertEqual(get_hspz_lastz_memory(2 * gib, 4, Genome(600000), Genome(600000)), 2 * gib)
-            # 1.35 Gbp on 32 cores, where 15 bytes a base is 19 GiB and the 32 lastz had 17.5
-            self.assertEqual(get_hspz_lastz_memory(19 * gib, 32, Genome(700000000), Genome(650000000)),
-                             32 * LASTZ_MEMORY_PER_CORE)
-            self.assertEqual(32 * LASTZ_MEMORY_PER_CORE, 48 * gib)
-            # human and mouse: the size of the pair has it
-            self.assertEqual(get_hspz_lastz_memory(82 * gib, 32, Genome(3100000000), Genome(2750000000)), 82 * gib)
-            # and on few cores
-            self.assertEqual(get_hspz_lastz_memory(19 * gib, 4, Genome(700000000), Genome(650000000)), 19 * gib)
+            self.assertEqual(get_hspz_lastz_memory(None, 4, Genome(600000), Genome(600000)), 2 * gib)
+            # human and mouse on 32 cores, which had 38.8 GiB by Slurm's samples, and cactus-hspz's first guess at
+            # what their longest sequences need, which is less than a lastz has needed
+            self.assertEqual(32 * LASTZ_MEMORY_PER_CORE + CACTUS_HSPZ_MEMORY, 50 * gib)
+            for per_lastz in None, int(1.1 * (500000000 + 248956422 + 248956422)) + 2**27:
+                self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse, per_lastz), 50 * gib)
+            # salamanders, whose chromosomes are of 2.1 Gbp
+            per_lastz = int(1.1 * (2146314909 + 2146314909)) + 2**27
+            self.assertEqual(get_hspz_lastz_memory(None, 32, Genome(24 * 10**9), Genome(23 * 10**9), per_lastz),
+                             32 * per_lastz + CACTUS_HSPZ_MEMORY)
+            # --lastzMemory, if it is more
+            self.assertEqual(get_hspz_lastz_memory(200 * gib, 32, human, mouse), 200 * gib)
+            self.assertEqual(get_hspz_lastz_memory(20 * gib, 32, human, mouse), 50 * gib)
             # without <blast cpu> the job has Toil's default cores: one lastz
-            self.assertEqual(get_hspz_lastz_memory(gib, None, Genome(700000000), Genome(650000000)), 2 * gib)
+            self.assertEqual(get_hspz_lastz_memory(None, None, human, mouse), LASTZ_MEMORY_PER_CORE + CACTUS_HSPZ_MEMORY)
         # never more than --maxMemory
         with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(32 * gib), 'CACTUS_DEFAULT_MEMORY': str(2 * gib)}):
-            self.assertEqual(get_hspz_lastz_memory(19 * gib, 32, Genome(700000000), Genome(650000000)), 32 * gib)
+            self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse), 32 * gib)
+
+    def test_hspz_memory(self):
+        """ hspZ's job has 6 bytes a base of the pair: it had 4.3 at the most on 16 whole-genome pairs """
+        from collections import namedtuple
+        from cactus.paf.local_alignment import get_hspz_memory
+        Genome = namedtuple('Genome', 'size')
+        gib = 2**30
+        with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(2**50), 'CACTUS_DEFAULT_MEMORY': str(gib)}):
+            self.assertEqual(get_hspz_memory(Genome(3130929248), Genome(2755506813)), 6 * (3130929248 + 2755506813))
+            self.assertEqual(get_hspz_memory(Genome(600000), Genome(600000)), 2 * gib)
+
+    def test_chunk_size(self):
+        """ hspZ takes whole genomes, which KegAlign cannot: each aligner's chunk size, and what depends on it """
+        from collections import namedtuple
+        from cactus.paf.local_alignment import get_chunk_size_attrib, get_lastz_walltime, chunked_alignment_memory
+        from cactus.shared.common import cactusRootPath
+        Genome = namedtuple('Genome', 'size')
+        params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        blast = params.find('blast')
+        self.assertEqual(get_chunk_size_attrib(params), 'chunkSize')
+        blast.set('mapper', 'fastga')
+        self.assertEqual(get_chunk_size_attrib(params), 'bigChunkSize')
+        blast.set('mapper', 'lastz')
+        blast.set('gpu', '1')
+        self.assertEqual(get_chunk_size_attrib(params), 'hspzChunkSize')
+        self.assertGreaterEqual(float(blast.attrib['hspzChunkSize']), 1e12)
+        # KegAlign has 6 Gbp chunks
+        blast.set('gpuAligner', 'kegalign')
+        self.assertEqual(get_chunk_size_attrib(params), 'bigChunkSize')
+        self.assertEqual(float(blast.attrib['bigChunkSize']), 6e9)
+        kegalign = [get_lastz_walltime(1.0, params, Genome(a), Genome(b))
+                    for a, b in ((1e9, 1e9), (3.1e9, 2.75e9), (6e9, 6e9), (6e9, 2e9))]
+        # as does hspZ in a configuration from before it had a chunk size of its own
+        blast.set('gpuAligner', 'hspz')
+        hspz_chunk_size = blast.attrib.pop('hspzChunkSize')
+        self.assertEqual(get_chunk_size_attrib(params), 'bigChunkSize')
+        blast.set('hspzChunkSize', hspz_chunk_size)
+
+        # the walltime of a pair is what it was for both, for genomes as big as KegAlign takes
+        default = float(blast.find('lastzWalltime').attrib['default'])
+        self.assertEqual([get_lastz_walltime(1.0, params, Genome(a), Genome(b))
+                          for a, b in ((1e9, 1e9), (3.1e9, 2.75e9), (6e9, 6e9), (6e9, 2e9))], kegalign)
+        self.assertAlmostEqual(kegalign[1], default * 5.85 / 12)
+        self.assertAlmostEqual(kegalign[2], default)
+        # and past that it grows with the product of the two sizes: as for the pairs of 6 Gbp chunks they would be
+        self.assertAlmostEqual(get_lastz_walltime(1.0, params, Genome(24e9), Genome(12e9)), 8 * default)
+        self.assertAlmostEqual(get_lastz_walltime(1.0, params, Genome(24e9), Genome(2e9)), default * 26 / 12)
+
+        # faffy chunk does not hold a chunk: the same memory for hspZ as for KegAlign, not hspZ's chunk size
+        hspz = chunked_alignment_memory(Genome(1e9), Genome(2e9), params)
+        blast.set('gpuAligner', 'kegalign')
+        self.assertEqual(hspz, chunked_alignment_memory(Genome(1e9), Genome(2e9), params))
+        self.assertLess(hspz, 1e10)
+
+    def test_two_bit(self):
+        """ The 2bit files lastz reads from a genome too big for one: files of version 0 with the records, byte for
+        byte, of a file of either version """
+        self._require()
+        short_dir, long_dir = os.path.join(self.work_dir, 'short'), os.path.join(self.work_dir, 'long')
+        os.mkdir(short_dir)
+        os.mkdir(long_dir)
+        short = cactus_hspz.TwoBit(cactus_hspz.make_two_bit(self.query, 'query.2bit', short_dir))
+        with unittest.mock.patch.object(cactus_hspz, 'TWO_BIT_LONG_FASTA_BYTES', 0):
+            long = cactus_hspz.TwoBit(cactus_hspz.make_two_bit(self.query, 'query.2bit', long_dir))
+        self.assertEqual((short.version, long.version), (0, 1))
+        self.assertEqual(short.names, long.names)
+        self.assertEqual(short.lengths, long.lengths)
+        self.assertEqual(sorted(short.lengths)[-1], 17000)
+        self.assertEqual(sum(short.lengths), os.path.getsize(self.query) - sum(
+            len(line) for line in open(self.query) if line.startswith('>')) - sum(1 for line in open(self.query) if not line.startswith('>')))
+
+        def records(two_bit):
+            with open(two_bit.path, 'rb') as two_bit_file:
+                data = two_bit_file.read()
+            return [data[offset:offset + size] for offset, size in zip(two_bit.offsets, two_bit.sizes)]
+        self.assertEqual(records(short), records(long))
+        # the records of a file of version 0 come one after the other to its end
+        self.assertEqual(short.offsets[-1] + short.sizes[-1], os.path.getsize(short.path))
+
+        # a file lastz reads is the genome's own; one of version 1 is made into files of version 0
+        self.assertEqual(cactus_hspz.LastzGenome(short, short_dir).files, ['query.2bit'])
+        lastz_genome = cactus_hspz.LastzGenome(long, long_dir)
+        self.assertEqual(lastz_genome.files, ['query.part0.2bit'])
+        # and so is one that is too big, into several
+        with unittest.mock.patch.object(cactus_hspz, 'TWO_BIT_PART_BYTES', 10000):
+            parts = cactus_hspz.LastzGenome(long, long_dir)
+        self.assertGreater(len(parts.files), 2)
+        part_records = []
+        for name in parts.files:
+            part = cactus_hspz.TwoBit(os.path.join(long_dir, name))
+            self.assertEqual(part.version, 0)
+            self.assertLessEqual(os.path.getsize(part.path), 10000)
+            part_records += records(part)
+            self.assertEqual([parts.sequences[sequence][1] for sequence in part.names], [parts.files.index(name)] * len(part.names))
+        self.assertEqual(part_records, records(short))
+        self.assertEqual([parts.sequences[name][0] for name in short.names], list(range(len(short.names))))
+        self.assertEqual([parts.sequences[name][2] for name in short.names], short.lengths)
+
+    def test_prepare_segments(self):
+        """ A segment file is extended a run of lastz for each 2bit file of each genome its sequences are in, and
+        each set of its targets that lastz takes at once """
+        from types import SimpleNamespace
+        # targets t0 to t3 of 10 bases in two files, queries q0 to q2 in two
+        target = SimpleNamespace(files=['target.part0.2bit', 'target.part1.2bit'],
+                                 sequences={'t{}'.format(i): (i, i // 2, 10) for i in range(4)})
+        query = SimpleNamespace(files=['query.part0.2bit', 'query.part1.2bit'],
+                                sequences={'q0': (0, 0, 10), 'q1': (1, 0, 10), 'q2': (2, 1, 10)})
+        segments = [('t1', 'q2'), ('t0', 'q1'), ('t0', 'q0'), ('t1', 'q0'), ('t3', 'q1'), ('t0', 'q1')]
+        segments_path = os.path.join(self.work_dir, 'tmp1.block0.r0.plus.segments')
+        with open(segments_path, 'w') as segments_file:
+            segments_file.write('#name1\tstrand1\tzstart1\tname2\tstrand2\tzstart2\tlength\tscore\n')
+            for i, (t, q) in enumerate(segments):
+                segments_file.write('{}\t+\t{}\t{}\t+\t{}\t5\t500\n'.format(t, i, q, i))
+        prefix = os.path.join(self.work_dir, 'job0')
+
+        def read(run):
+            files = {}
+            for suffix in 'targets', 'queries', 'segments':
+                with open('{}.{}'.format(run, suffix)) as run_file:
+                    files[suffix] = [line.split()[:4:3] if suffix == 'segments' else line.strip() for line in run_file]
+            return files
+        runs = cactus_hspz.prepare_segments(segments_path, target, query, prefix)
+        self.assertEqual([run[:2] for run in runs], [('target.part0.2bit', 'query.part0.2bit'), ('target.part0.2bit', 'query.part1.2bit'),
+                                                     ('target.part1.2bit', 'query.part0.2bit')])
+        self.assertEqual(read(runs[0][2]), {'targets': ['t0', 't1'], 'queries': ['q0', 'q1'],
+                                            'segments': [['t0', 'q0'], ['t1', 'q0'], ['t0', 'q1'], ['t0', 'q1']]})
+        self.assertEqual(read(runs[1][2]), {'targets': ['t1'], 'queries': ['q2'], 'segments': [['t1', 'q2']]})
+        self.assertEqual(read(runs[2][2]), {'targets': ['t3'], 'queries': ['q1'], 'segments': [['t3', 'q1']]})
+        # t0 and t1 are more than lastz takes at once (each counts a base more)
+        with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 21):
+            runs = cactus_hspz.prepare_segments(segments_path, target, query, prefix)
+        self.assertEqual([read(run[2])['targets'] for run in runs], [['t0'], ['t1'], ['t1'], ['t3']])
+        self.assertEqual([read(run[2])['queries'] for run in runs], [['q0', 'q1'], ['q0'], ['q2'], ['q1']])
+        with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 22):
+            self.assertEqual(len(cactus_hspz.prepare_segments(segments_path, target, query, prefix)), 3)
+        # all in one file each, as for any genome lastz takes whole: one run, as there has always been
+        for genome in target, query:
+            genome.files = genome.files[:1]
+            genome.sequences = {name: (order, 0, length) for name, (order, part, length) in genome.sequences.items()}
+        runs = cactus_hspz.prepare_segments(segments_path, target, query, prefix)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(read(runs[0][2])['queries'], ['q0', 'q1', 'q2'])
+
+    def test_big_genomes(self):
+        """ Genomes cut into several 2bit files for lastz, and segment files extended a part at a time, give the
+        alignments lastz gives """
+        self._require()
+        out_path = os.path.join(self.work_dir, 'out.paf')
+        prepared, prepare_segments = [], cactus_hspz.prepare_segments
+
+        def prepare(*args):
+            prepared.append(prepare_segments(*args))
+            return prepared[-1]
+        # files of two sequences, and no two of the targets, which are of 30000 bases, at once
+        with unittest.mock.patch.object(cactus_hspz, 'TWO_BIT_PART_BYTES', 20000), \
+             unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 40000), \
+             unittest.mock.patch.object(cactus_hspz, 'prepare_segments', prepare):
+            self.assertEqual(cactus_hspz.main([self.target, self.query, '--gpus=1', '--threads=2', '--output=' + out_path,
+                                               '--workDir=' + self.work_dir] + LASTZ_OPTIONS), 0)
+        self.assertEqual(len(set(run[0] for runs in prepared for run in runs)), 2)
+        self.assertGreater(len(set(run[1] for runs in prepared for run in runs)), 1)
+        self.assertGreater(max(len(runs) for runs in prepared), 1)
+        self.assertEqual(self._paf_lines(out_path), self._lastz(LASTZ_OPTIONS))
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'target.fa'])
+
+    def test_too_long(self):
+        """ A sequence longer than lastz takes is an error before hspZ runs """
+        self._require()
+        with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 25000), \
+             unittest.mock.patch.object(sys, 'stderr', new_callable=lambda: open(os.path.join(self.work_dir, 'err'), 'w+')) as err:
+            self.assertEqual(cactus_hspz.main([self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS), 1)
+            err.seek(0)
+            message = err.read()
+        self.assertIn('id=T|chr0 of the target is of 30000 bases, and lastz takes no sequence of more than 24999', message)
+        self.assertFalse(os.path.exists(self.hspz_log))
+
+    def test_lastz_memory(self):
+        """ hspZ's half says how much memory a lastz of the lastz half will need, by the longest sequences """
+        self._require()
+        segments_dir = os.path.join(self.work_dir, 'segments')
+        self.assertEqual(cactus_hspz.main([self.target, self.query, '--workDir=' + self.work_dir,
+                                           '--segmentsOut=' + segments_dir] + LASTZ_OPTIONS), 0)
+        with open(os.path.join(segments_dir, cactus_hspz.LASTZ_MEMORY_FILE)) as memory_file:
+            # all four targets of 30000 bases, which are fewer than a reference bin of hspZ's, and the longest query
+            self.assertEqual(int(memory_file.read()), int(1.1 * (120000 + 17000)) + 2**27)
+        target, query = (cactus_hspz.TwoBit(cactus_hspz.make_two_bit(genome, name, self.work_dir))
+                         for genome, name in ((self.target, 't.2bit'), (self.query, 'q.2bit')))
+        opts = cactus_hspz.parse_args(['t', 'q', '--hspz:seq-block-size=40000'])
+        self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(1.1 * (70000 + 17000)) + 2**27)
+        with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 50000):
+            self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(1.1 * (50000 + 17000)) + 2**27)
+
+    def test_docker_gpus(self):
+        """ A GPU job in Docker has the GPUs the batch system gave it """
+        from cactus.shared.common import dockerCommand
+        def gpus(**env):
+            with unittest.mock.patch.dict(os.environ, env):
+                for name in 'SLURM_JOB_GPUS', 'CUDA_VISIBLE_DEVICES':
+                    if name not in env:
+                        os.environ.pop(name, None)
+                call = dockerCommand(tool='cactus', work_dir=self.work_dir, parameters=['true'], dockstore='quay.io/x', gpus=1)[0]
+            return call[call.index('--gpus') + 1]
+        self.assertEqual(gpus(), '1')
+        # on a single machine, Toil's
+        self.assertEqual(gpus(CUDA_VISIBLE_DEVICES='3'), '"device=3"')
+        self.assertEqual(gpus(SLURM_JOB_GPUS='5,6', CUDA_VISIBLE_DEVICES='0,1'), '"device=5,6"')
 
     def test_kegalign_memory(self):
         """ KegAlign's job has kegalign and a lastz for each of its cores at once, which is more than the size of

@@ -14,6 +14,10 @@ The two halves can be run apart, which is how cactus runs them: hspZ alone where
 The options are lastz's, each given to the stage it belongs to (see usage()), so that a set of them reads
 like the one cactus gives lastz itself.
 
+The genomes can be of any size, as hspZ's can, but for their sequences, which must be no longer than lastz takes
+(LASTZ_MAX_SEQUENCE, about 2.1 Gbp).  lastz reads 2bit files of up to 4 GiB, so a bigger genome is cut into several
+for it, and a segment file whose targets come to more than it takes at once is extended a part at a time.
+
 Released under the MIT license, see LICENSE.txt
 """
 
@@ -50,6 +54,34 @@ MAX_HITS = 12 * 4194304
 # part if hspZ split it along the diagonal (--hspz:diagonal-partition)
 SEGMENT_FILE = re.compile(r'tmp(\d+)\.block(\d+)\.r(\d+)\.(plus|minus)(?:\.split(\d+))?\.segments$')
 
+# The first word of a 2bit file, in the file's byte order
+TWO_BIT_SIGNATURE = 0x1A412743
+
+# lastz reads 2bit files of version 0 only, whose offsets are of 32 bits, and keeps its place in one in 32 bits too:
+# 4 GiB of 2bit file, which is 16 Gbp of sequence.  A bigger genome is made into a 2bit file of version 1 (faToTwoBit
+# -long), which hspZ reads, and that is cut into files of version 0 of up to this many bytes for lastz
+TWO_BIT_PART_BYTES = 3 * 2**30
+
+# FASTA of more bytes than this, which has no more bases than bytes, could make more than 4 GiB of 2bit file
+TWO_BIT_LONG_FASTA_BYTES = 14 * 10**9
+
+# The most bases lastz takes as one sequence: Cactus builds it with 31-bit positions (lastz --version says
+# "sequence=31-bit"), of which it keeps a few for itself.  [multiple] has it put the targets it is given into one
+# sequence, with a base between each two, which is counted here as one more base of each.  The targets of a segment
+# file that come to more than this are extended a part at a time
+LASTZ_MAX_SEQUENCE = 2**31 - 16
+
+# hspZ run --seq-block-size: hspZ puts the reference's sequences into bins of about this many bases, but for one that
+# is longer, which it puts in a bin whole.  The targets of a segment file are of one bin
+HSPZ_SEQ_BLOCK_SIZE = 500000000
+
+# What a lastz holds besides its sequences, 80 MB of which is its traceback
+LASTZ_OVERHEAD = 2**27
+
+# The file --segmentsOut leaves beside hspZ's, with the most memory one lastz of --segmentsIn on them will need, in
+# bytes, for whoever has to give the lastz half its memory
+LASTZ_MEMORY_FILE = 'lastz-memory'
+
 
 def usage():
     return """usage: cactus-hspz <target> <query> [options]
@@ -61,7 +93,8 @@ and lastz for the gapped extension.
   --threads=<N>         threads, for hspZ's seeding and then as lastz jobs at once (default: all cores)
   --output=<file>       where to write the alignments (default: stdout)
   --segmentsOut=<dir>   run hspZ only, which is all that uses a GPU: leave its segment files in <dir>, which
-                        must not exist, and write no alignments
+                        must not exist, and write no alignments.  <dir>/{} has the most memory one lastz
+                        of --segmentsIn will need, in bytes
   --segmentsIn=<dir>    run lastz only, on the segment files --segmentsOut left for these two genomes and options
   --workDir=<dir>       where to make a temporary directory (default: the current directory)
 
@@ -74,7 +107,7 @@ lastz options, by where they go:
 
 hspZ is given --max-hits {}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
 otherwise (0: as much as the GPU allows).
-""".format(' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), MAX_HITS)
+""".format(LASTZ_MEMORY_FILE, ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), MAX_HITS)
 
 
 class HspzError(Exception):
@@ -136,37 +169,132 @@ def parse_args(argv):
     return opts
 
 
+def two_bit_byte_order(header):
+    """ The byte order of a 2bit file that starts with header, for struct: '<' or '>', or None if it is not one """
+    for byte_order in '<', '>':
+        if header[:4] == struct.pack(byte_order + 'I', TWO_BIT_SIGNATURE):
+            return byte_order
+    return None
+
+
 def is_two_bit(path):
     with open(path, 'rb') as two_bit_file:
-        return two_bit_file.read(4) in (b'\x43\x27\x41\x1a', b'\x1a\x41\x27\x43')
+        return two_bit_byte_order(two_bit_file.read(4)) is not None
+
+
+class TwoBit:
+    """ A 2bit file of either version: the names of its sequences in the order it holds them, and for each the
+    offset and size of its record and the sequence's length.  Version 1 (faToTwoBit -long) differs from version 0
+    in the offsets only, which are of 64 bits """
+    def __init__(self, path):
+        self.path = path
+        self.names, self.offsets, self.sizes, self.lengths = [], [], [], []
+        with open(path, 'rb') as two_bit_file:
+            header = two_bit_file.read(16)
+            self.byte_order = two_bit_byte_order(header)
+            if self.byte_order is None or len(header) < 16:
+                raise HspzError('{} is not a 2bit file'.format(path))
+            self.version, count = struct.unpack(self.byte_order + 'II', header[4:12])
+            if self.version not in (0, 1):
+                raise HspzError('{} is a 2bit file of version {}, and there are versions 0 and 1 only'.format(path, self.version))
+            offset_format = struct.Struct(self.byte_order + ('Q' if self.version else 'I'))
+            for i in range(count):
+                self.names.append(two_bit_file.read(two_bit_file.read(1)[0]).decode())
+                self.offsets.append(offset_format.unpack(two_bit_file.read(offset_format.size))[0])
+            # a record is the sequence's length, its runs of N and its runs of lower case (a count and two words a
+            # run for each), a word that is not used, and its bases, four to a byte
+            for offset in self.offsets:
+                two_bit_file.seek(offset)
+                length, n_runs = struct.unpack(self.byte_order + 'II', two_bit_file.read(8))
+                two_bit_file.seek(8 * n_runs, os.SEEK_CUR)
+                mask_runs = struct.unpack(self.byte_order + 'I', two_bit_file.read(4))[0]
+                self.lengths.append(length)
+                self.sizes.append(16 + 8 * (n_runs + mask_runs) + (length + 3) // 4)
+
+    def write(self, start, end, path):
+        """ The sequences start to end of this file, as a 2bit file of version 0 of their own at path """
+        names = [name.encode() for name in self.names[start:end]]
+        offset = 16 + sum(1 + len(name) + 4 for name in names)
+        with open(path, 'wb') as part_file, open(self.path, 'rb') as two_bit_file:
+            part_file.write(struct.pack(self.byte_order + 'IIII', TWO_BIT_SIGNATURE, 0, len(names), 0))
+            for name, size in zip(names, self.sizes[start:end]):
+                part_file.write(bytes([len(name)]) + name + struct.pack(self.byte_order + 'I', offset))
+                offset += size
+            if offset > 2**32:
+                raise HspzError('{} is too big for a 2bit file of version 0'.format(path))
+            for i in range(start, end):
+                two_bit_file.seek(self.offsets[i])
+                left = self.sizes[i]
+                while left:
+                    data = two_bit_file.read(min(left, 2**24))
+                    if not data:
+                        raise HspzError('{} ends in the record of {}'.format(self.path, self.names[i]))
+                    part_file.write(data)
+                    left -= len(data)
 
 
 def two_bit_names(path):
     """ The names of a 2bit file's sequences, in the order it holds them """
-    with open(path, 'rb') as two_bit_file:
-        header = two_bit_file.read(16)
-        byte_order = '<' if header[:4] == b'\x43\x27\x41\x1a' else '>'
-        version, sequence_count = struct.unpack(byte_order + 'II', header[4:12])
-        if version != 0:
-            # version 1 is faToTwoBit -long's, for more than 4Gb of 2bit, which is 16Gb of sequence
-            raise HspzError('{} is a version {} 2bit file, and lastz reads only version 0'.format(path, version))
-        names = []
-        for i in range(sequence_count):
-            name_size = two_bit_file.read(1)[0]
-            names.append(two_bit_file.read(name_size).decode())
-            two_bit_file.seek(4, os.SEEK_CUR)
-    return names
+    return TwoBit(path).names
+
+
+class LastzGenome:
+    """ A genome as lastz reads it: in 2bit files of version 0 of up to TWO_BIT_PART_BYTES each, which are its own
+    2bit file if that is one, or else parts of it, which this writes beside it.  sequences gives the place of each
+    of its sequences in the genome, the file it is in and its length """
+    def __init__(self, two_bit, work_dir):
+        if two_bit.version == 0 and os.path.getsize(two_bit.path) <= TWO_BIT_PART_BYTES:
+            self.files = [os.path.basename(two_bit.path)]
+            parts = [0] * len(two_bit.names)
+        else:
+            self.files, parts, start = [], [], 0
+            stem = os.path.splitext(os.path.basename(two_bit.path))[0]
+            while start < len(two_bit.names):
+                end, size = start, 16
+                while end < len(two_bit.names):
+                    entry = 1 + len(two_bit.names[end].encode()) + 4 + two_bit.sizes[end]
+                    if end > start and size + entry > TWO_BIT_PART_BYTES:
+                        break
+                    size += entry
+                    end += 1
+                self.files.append('{}.part{}.2bit'.format(stem, len(self.files)))
+                two_bit.write(start, end, os.path.join(work_dir, self.files[-1]))
+                parts += [len(self.files) - 1] * (end - start)
+                start = end
+        self.sequences = {name: (i, part, length)
+                          for i, (name, part, length) in enumerate(zip(two_bit.names, parts, two_bit.lengths))}
+
+
+def check_lengths(two_bit, genome):
+    """ hspZ finds HSPs on a sequence of any length, but lastz could extend none of them on one it does not take """
+    for name, length in zip(two_bit.names, two_bit.lengths):
+        if length + 1 > LASTZ_MAX_SEQUENCE:
+            raise HspzError('{} of the {} is of {} bases, and lastz takes no sequence of more than {}'.format(
+                name, genome, length, LASTZ_MAX_SEQUENCE - 1))
+
+
+def lastz_memory(target, query, opts):
+    """ The most memory one lastz of the lastz half on these genomes will need, in bytes, by their longest
+    sequences: a lastz holds its targets, which are of one of hspZ's reference bins, and one query at a time """
+    block = HSPZ_SEQ_BLOCK_SIZE
+    for i, arg in enumerate(opts['hspz'][:-1]):
+        if arg in ('--seq-block-size', '-B'):
+            block = int(opts['hspz'][i + 1]) or LASTZ_MAX_SEQUENCE
+    targets = min(sum(target.lengths), block + max(target.lengths, default=0), LASTZ_MAX_SEQUENCE)
+    return int(1.1 * (targets + max(query.lengths, default=0))) + LASTZ_OVERHEAD
 
 
 def make_two_bit(genome, name, work_dir):
     """ The genome as work_dir/name, a 2bit file: both hspZ and lastz read FASTA, but lastz reads the sequences
     a segment file names out of a 2bit file directly, where it would read through a whole FASTA file for them,
-    once for every segment file.  2bit holds no IUPAC code but N -- faToTwoBit makes T of the rest """
+    once for every segment file.  2bit holds no IUPAC code but N -- faToTwoBit makes T of the rest.  A big genome
+    is made into a 2bit file of version 1 (see TWO_BIT_PART_BYTES), which lastz cannot read """
     path = os.path.join(work_dir, name)
     if is_two_bit(genome):
         os.symlink(os.path.abspath(genome), path)
     else:
-        run_command(['faToTwoBit', os.path.abspath(genome), path], work_dir)
+        long_offsets = ['-long'] if os.path.getsize(genome) > TWO_BIT_LONG_FASTA_BYTES else []
+        run_command(['faToTwoBit'] + long_offsets + [os.path.abspath(genome), path], work_dir)
     return path
 
 
@@ -218,14 +346,16 @@ def segment_files(segments_dir):
     return [(path, strand) for key, path, strand in sorted(files)]
 
 
-def prepare_segments(segments_path, target_order, query_order, prefix):
-    """ What lastz needs in order to extend a segment file's HSPs: the names of the target and of the query
-    sequences in it, each in its genome's order, as <prefix>.targets and <prefix>.queries, and the segments by
-    query in that order too, as <prefix>.segments.  lastz reads the named sequences only, and must find the
-    segments' queries in the order it comes to them.  Returns the number of segments """
+def prepare_segments(segments_path, target, query, prefix):
+    """ What lastz needs in order to extend a segment file's HSPs (target and query are LastzGenomes): the names
+    of the target and of the query sequences in it, each in its genome's order, as <run>.targets and <run>.queries,
+    and the segments by query in that order too, as <run>.segments.  lastz reads the named sequences only, and must
+    find the segments' queries in the order it comes to them.  The file is extended in one run of lastz unless its
+    sequences are in more than one of a genome's 2bit files, or its targets are more than lastz takes at once
+    (LASTZ_MAX_SEQUENCE): a run for each file, and each set of targets lastz takes.  Returns the runs, each as the
+    target's and the query's 2bit file and <run>, which is prefix.<i> """
     by_query = {}
     targets = set()
-    count = 0
     with open(segments_path) as segments_file:
         for line in segments_file:
             fields = line.split()
@@ -234,62 +364,78 @@ def prepare_segments(segments_path, target_order, query_order, prefix):
             if len(fields) < 7:
                 raise HspzError('{}: not a segment: {}'.format(segments_path, line.rstrip()))
             targets.add(fields[0])
-            by_query.setdefault(fields[3], []).append(line)
-            count += 1
-    for names, order, genome in (targets, target_order, 'target'), (by_query, query_order, 'query'):
-        unknown = [name for name in names if name not in order]
+            by_query.setdefault(fields[3], []).append((fields[0], line))
+    for names, genome, what in (targets, target, 'target'), (by_query, query, 'query'):
+        unknown = [name for name in names if name not in genome.sequences]
         if unknown:
-            raise HspzError('{}: {} is not a sequence of the {}'.format(segments_path, unknown[0], genome))
-    queries = sorted(by_query, key=query_order.__getitem__)
-    with open(prefix + '.targets', 'w') as targets_file:
-        targets_file.writelines(name + '\n' for name in sorted(targets, key=target_order.__getitem__))
-    with open(prefix + '.queries', 'w') as queries_file:
-        queries_file.writelines(name + '\n' for name in queries)
-    with open(prefix + '.segments', 'w') as regrouped_file:
-        for query in queries:
-            regrouped_file.writelines(by_query[query])
-    return count
+            raise HspzError('{}: {} is not a sequence of the {}'.format(segments_path, unknown[0], what))
+    # the targets, in the genome's order, in sets of one file that lastz takes at once
+    target_set, target_sets, bases = {}, [], 0
+    for name in sorted(targets, key=lambda name: target.sequences[name][0]):
+        order, part, length = target.sequences[name]
+        if not target_sets or target_sets[-1] != part or bases + length + 1 > LASTZ_MAX_SEQUENCE:
+            target_sets.append(part)
+            bases = 0
+        bases += length + 1
+        target_set[name] = len(target_sets) - 1
+    # a run for each set of targets and each of the query's files: its targets, and its segments by query
+    runs = {}
+    for name in sorted(by_query, key=lambda name: query.sequences[name][0]):
+        query_part = query.sequences[name][1]
+        for target_name, line in by_query[name]:
+            run_targets, run_segments = runs.setdefault((target_set[target_name], query_part), (set(), {}))
+            run_targets.add(target_name)
+            run_segments.setdefault(name, []).append(line)
+    prepared = []
+    for i, (set_number, query_part) in enumerate(sorted(runs)):
+        run_targets, run_segments = runs[(set_number, query_part)]
+        run = '{}.{}'.format(prefix, i)
+        with open(run + '.targets', 'w') as targets_file:
+            targets_file.writelines(name + '\n' for name in sorted(run_targets, key=lambda name: target.sequences[name][0]))
+        with open(run + '.queries', 'w') as queries_file:
+            queries_file.writelines(name + '\n' for name in run_segments)
+        with open(run + '.segments', 'w') as regrouped_file:
+            for lines in run_segments.values():
+                regrouped_file.writelines(lines)
+        prepared.append((target.files[target_sets[set_number]], query.files[query_part], run))
+    return prepared
 
 
-def extend_segments(job, segments_path, strand, target_order, query_order, lastz_opts, work_dir):
+def extend_segments(job, segments_path, strand, target, query, lastz_opts, work_dir):
     """ Run lastz's gapped extension on one of hspZ's segment files, returning the path of its alignments """
     prefix = os.path.join(work_dir, 'job{}'.format(job))
-    count = prepare_segments(segments_path, target_order, query_order, prefix)
     alignments_path = prefix + '.out'
-    if count == 0:
-        open(alignments_path, 'w').close()
-    else:
-        # the names are of files in work_dir, where lastz runs: it takes the square brackets of a path for
-        # its own.  [multiple] on the target is what makes lastz go by the segments' target names
-        base = os.path.basename(prefix)
-        command = ['lastz',
-                   'target.2bit[multiple][subset={}.targets][nameparse=darkspace]'.format(base),
-                   'query.2bit[subset={}.queries][nameparse=darkspace]'.format(base),
-                   '--segments={}.segments'.format(base),
-                   '--strand=' + strand] + lastz_opts
-        with open(alignments_path, 'w') as alignments_file:
+    with open(alignments_path, 'w') as alignments_file:
+        for target_file, query_file, run in prepare_segments(segments_path, target, query, prefix):
+            # the names are of files in work_dir, where lastz runs: it takes the square brackets of a path for
+            # its own.  [multiple] on the target is what makes lastz go by the segments' target names
+            base = os.path.basename(run)
+            command = ['lastz',
+                       '{}[multiple][subset={}.targets][nameparse=darkspace]'.format(target_file, base),
+                       '{}[subset={}.queries][nameparse=darkspace]'.format(query_file, base),
+                       '--segments={}.segments'.format(base),
+                       '--strand=' + strand] + lastz_opts
+            # each run's lastz writes its alignments after the last's
             result = subprocess.run(command, cwd=work_dir, stdout=alignments_file, stderr=subprocess.PIPE,
                                     universal_newlines=True)
-        if result.returncode != 0:
-            raise HspzError('{} exited {} on {}:\n{}'.format(' '.join(command), result.returncode,
-                                                            os.path.basename(segments_path), result.stderr[-5000:]))
-        if result.stderr:
-            sys.stderr.write(result.stderr)
-    for suffix in '.targets', '.queries', '.segments':
-        os.remove(prefix + suffix)
+            if result.returncode != 0:
+                raise HspzError('{} exited {} on {}:\n{}'.format(' '.join(command), result.returncode,
+                                                                os.path.basename(segments_path), result.stderr[-5000:]))
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            for suffix in '.targets', '.queries', '.segments':
+                os.remove(run + suffix)
     return alignments_path
 
 
-def run_lastz(segments, target_two_bit, query_two_bit, opts, work_dir, output):
+def run_lastz(segments, target, query, opts, work_dir, output):
     """ Extend each of the segment files with lastz, opts['threads'] of them at a time, and write the
     alignments to output in the files' order """
-    target_order = {name: i for i, name in enumerate(two_bit_names(target_two_bit))}
-    query_order = {name: i for i, name in enumerate(two_bit_names(query_two_bit))}
     if shutil.which('lastz') is None:
         raise HspzError('lastz not found: it must be in the PATH')
     executor = ThreadPoolExecutor(max_workers=opts['threads'])
     try:
-        futures = [executor.submit(extend_segments, job, path, strand, target_order, query_order, opts['lastz'],
+        futures = [executor.submit(extend_segments, job, path, strand, target, query, opts['lastz'],
                                    work_dir) for job, (path, strand) in enumerate(segments)]
         for future in futures:
             alignments_path = future.result()
@@ -306,10 +452,12 @@ def align(opts, work_dir, output):
     one of the two alone, hspZ leaving its segment files in --segmentsOut for the lastz of --segmentsIn """
     start = time.time()
     with ThreadPoolExecutor(max_workers=2) as executor:
-        two_bits = list(executor.map(lambda genome: make_two_bit(genome[1], genome[0], work_dir),
+        two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
                                      zip(('target.2bit', 'query.2bit'), opts['genomes'])))
     target_two_bit, query_two_bit = two_bits
     log('made 2bit files in {:.0f}s'.format(time.time() - start))
+    check_lengths(target_two_bit, 'target')
+    check_lengths(query_two_bit, 'query')
 
     if opts['segments_in'] is not None:
         segments_dir = os.path.abspath(opts['segments_in'])
@@ -317,7 +465,7 @@ def align(opts, work_dir, output):
             raise HspzError('--segmentsIn {} is not a directory'.format(segments_dir))
     else:
         segments_dir = os.path.join(work_dir, 'segments')
-        log('hspZ took {:.0f}s'.format(run_hspz(target_two_bit, query_two_bit, segments_dir, opts, work_dir)))
+        log('hspZ took {:.0f}s'.format(run_hspz(target_two_bit.path, query_two_bit.path, segments_dir, opts, work_dir)))
 
     if opts['segments_out'] is not None:
         # an empty directory if hspZ found nothing, and so made none
@@ -325,14 +473,21 @@ def align(opts, work_dir, output):
             shutil.move(segments_dir, opts['segments_out'])
         else:
             os.mkdir(opts['segments_out'])
+        with open(os.path.join(opts['segments_out'], LASTZ_MEMORY_FILE), 'w') as memory_file:
+            memory_file.write('{}\n'.format(lastz_memory(target_two_bit, query_two_bit, opts)))
         log('left {} segment files in {}'.format(len(segment_files(opts['segments_out'])), opts['segments_out']))
         return
 
+    start = time.time()
+    target, query = LastzGenome(target_two_bit, work_dir), LastzGenome(query_two_bit, work_dir)
+    if len(target.files) + len(query.files) > 2:
+        log('cut the genomes into {} and {} 2bit files for lastz in {:.0f}s'.format(len(target.files), len(query.files),
+                                                                                    time.time() - start))
     segments = segment_files(segments_dir)
     start = time.time()
     log('running lastz {} on {} segment files, {} at a time'.format(' '.join(opts['lastz']), len(segments),
                                                                     opts['threads']))
-    run_lastz(segments, target_two_bit, query_two_bit, opts, work_dir, output)
+    run_lastz(segments, target, query, opts, work_dir, output)
     log('lastz took {:.0f}s'.format(time.time() - start))
 
 

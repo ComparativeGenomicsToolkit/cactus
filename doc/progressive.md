@@ -602,7 +602,7 @@ Cactus can use either of two GPU aligners, and the GPU-enabled Docker releases c
 * [hspZ](https://github.com/hillerlab/hspZ), from the Hiller lab, is the default. See [below](#hspz) for what it needs.
 * [KegAlign](https://github.com/galaxyproject/KegAlign), a GPU-accelerated version of lastz, was the default before hspZ, and is the one to use on GPUs that hspZ does not support. See [below](#kegalign) for how to select it.
 
-By default `--gpu` will give all available GPUs to each GPU job. This can be tuned by passing in a numeric value, ex `--gpu 8` to assign 8 GPUs to each GPU job.  In non-single-machine batch systems, it is mandatory to set an exact value with `--gpu`.  
+`--gpu` gives each GPU job one GPU. `--gpu N` gives each job N, ex `--gpu 8`, and on a single machine `--gpu all` gives each job all the GPUs of the machine. One GPU a job is usually the best use of several, since the jobs then run side by side: hspZ on human and mouse took 1,085 seconds on one RTX A5500, 558 on two and 306 on four, which is 13% more GPU time on four than on one. It finds the same HSPs whatever the number of GPUs.
 
 GPUs must
 * support CUDA
@@ -618,6 +618,8 @@ hspZ only finds the gap-free alignments (HSPs), and lastz then extends them into
 
 * the hspZ job asks for the GPUs (`--gpu`) and a few cores (`hspzCpu` in the configuration file, 8 by default, or `--lastzCores` if that is fewer)
 * the lastz job that follows asks for `--lastzCores` cores and no GPU, and runs that many lastz processes at a time. On a cluster it can run on a node without a GPU
+
+The genomes are not cut into chunks for hspZ, as they are for lastz and KegAlign (`hspzChunkSize` in the configuration file is big enough that they never are). Each pair of genomes is aligned in one hspZ job and one lastz job, however big the genomes. No sequence of them can be longer than lastz takes, about 2.1 Gbp (2,147,483,631 bases).
 
 `cactus-hspz target.fa query.fa > out.paf` does both steps outside of Cactus (`--segmentsOut` and `--segmentsIn` do one each); it needs `hspZ`, `lastz` and `faToTwoBit` in the `PATH`. The lastz options hspZ runs with are the `hspzArguments` in the configuration file.
 

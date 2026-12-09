@@ -45,7 +45,8 @@
 	<!-- chunkSize The size of sequences in a blast job (also used by FastGA's lastz fill step).  Increasing it reduces the number
 	     of blast jobs approximately quadratically.  The queryhspbest values in lastzArguments are set for this size, so change
 	     them together -->
-	<!-- bigChunkSize overrides chunkSize for KegAlign and FastGA, which work on whole-genome scale inputs -->
+	<!-- bigChunkSize overrides chunkSize for KegAlign and FastGA, which work on whole-genome scale inputs.  KegAlign takes no more than 6 Gbp -->
+	<!-- hspzChunkSize overrides chunkSize for hspZ (gpuAligner="hspz"), which takes genomes of any size: so big that genomes are not cut up.  Each sequence must be no longer than lastz takes, about 2.1 Gbp -->
 	<!-- overlapSize The amount of basepair overlap between chunks -->
 	<!-- mapper The local alignment program to use, currently either lastz or minimap2 or fastga -->
 	<!-- minimap2_params Parameters to use with minimap2 -->
@@ -106,6 +107,7 @@
 	<!-- leftAlign: move each indel in the lastz alignments along its repeat without changing the alignment's score (paffy left_align). "canonical" (default): to whichever end makes the repeat read smaller than its reverse complement, so that every pairwise alignment through a repeat places it the same way, whatever the pair or strand. "left": to the left on the target (only consistent when nothing aligns on the reverse strand). "none": leave them where lastz put them. lastz and KegAlign only -->
 	<blast chunkSize="90000000"
 	       bigChunkSize="6000000000"
+	       hspzChunkSize="1000000000000"
 		   overlapSize="10000"
 		   mapper="lastz"
 		   leftAlign="canonical"

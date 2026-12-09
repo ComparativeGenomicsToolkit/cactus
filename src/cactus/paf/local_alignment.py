@@ -21,6 +21,7 @@ import copy
 import tarfile
 from Bio import SeqIO
 from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances, multifurcation_pair_secondaries
+from cactus.paf.cactus_hspz import LASTZ_MEMORY_FILE
 from cactus.shared.common import cactus_call, cactus_call_kegalign, getOptionalAttrib, zip_gz, cactus_walltime
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
@@ -49,6 +50,18 @@ def get_gpu_aligner(params):
     if aligner not in ('kegalign', 'hspz'):
         raise RuntimeError('<blast gpuAligner> must be kegalign or hspz, not {}'.format(aligner))
     return aligner
+
+
+def get_chunk_size_attrib(params):
+    """ The <blast> attribute with the size of the chunks the genomes are cut into for the aligner the configuration
+    runs: hspzChunkSize for hspZ, whose cactus-hspz takes genomes of any size; bigChunkSize for KegAlign, which
+    takes no more than 6 Gbp, and FastGA; chunkSize for lastz and minimap2 """
+    blast_node = params.find("blast")
+    gpu = getOptionalAttrib(blast_node, 'gpu', typeFn=int, default=0)
+    fastga = getOptionalAttrib(blast_node, 'mapper', typeFn=str) == 'fastga'
+    if gpu and get_gpu_aligner(params) == 'hspz' and 'hspzChunkSize' in blast_node.attrib:
+        return 'hspzChunkSize'
+    return 'bigChunkSize' if gpu or fastga else 'chunkSize'
 
 
 def get_hspz_cores(params):
@@ -84,7 +97,15 @@ def get_lastz_walltime(distance, params, chunk_a, chunk_b):
     if chunk_size and chunk_size > 0:
         # the table was measured on a pair of full chunks; lastz time is roughly linear in the
         # sequence it is handed, so a pair that is half that size gets half the time
-        base *= (chunk_a.size + chunk_b.size) / (2.0 * chunk_size)
+        scale = (chunk_a.size + chunk_b.size) / (2.0 * chunk_size)
+        if gpu:
+            # with a GPU the table is for a pair of full bigChunkSize chunks, and hspZ's chunks can be bigger
+            # (hspzChunkSize): a pair of those takes what the pairs of bigChunkSize chunks they would have been cut
+            # into would, which past bigChunkSize grows with the product of the two sizes.  The hspZ jobs of a
+            # busco5 run (16 whole-genome pairs of 1.3 to 6.8 Gbp, every one of them in the default class) took 140
+            # s for each Gbp of one genome times Gbp of the other at the most, human and mouse 1,177 s
+            scale = max(scale, chunk_a.size * chunk_b.size / chunk_size**2)
+        base *= scale
     return base
 
 
@@ -103,22 +124,37 @@ def get_lastz_params(genome_A, genome_B, distance, params):
     return lastz_params
 
 
-# Memory for each lastz of a job that runs one a core (cactus-hspz --segmentsIn), for where that comes to more than
-# the job has by the size of its pair of genomes (15 bytes a base, as hspZ's job).  A lastz holds the sequences its
-# segments are in, so a job's worth of them on a small pair needs more than the pair's size says.  Measured in a
-# busco5 run (human, mouse, opossum, chicken, gar) with 32 cores: 1.2 GiB a lastz at most over 16 whole-genome
-# pairs, with chromosomes of up to 760 Mbp; and 18 to 20 GiB a job on pairs of 1.3 to 2.3 Gbp, which 15 bytes a
-# base gives 19 to 32
+# Memory for hspZ, for each byte of the pair of genomes it is given.  In a busco5 run (human, mouse, opossum, chicken,
+# gar: 16 whole-genome pairs of 1.3 to 6.8 Gbp) it had 4.3 at the most, by Slurm's samples, 19.7 GB on human and mouse
+HSPZ_MEMORY_PER_BASE = 6
+
+
+def get_hspz_memory(genome_A, genome_B):
+    """ The memory of hspZ's job (run_hspz), which has cactus-hspz make 2bit files of the pair and run hspZ on them """
+    return cactus_clamp_memory(max(2**31, HSPZ_MEMORY_PER_BASE * (genome_A.size + genome_B.size)))
+
+
+# Memory for each lastz of the job that runs one a core on hspZ's segments (cactus-hspz --segmentsIn), and at most
+# for cactus-hspz itself, which holds a segment file for each.  A lastz holds the sequences of its segments: its targets,
+# which are of one of hspZ's reference bins, and one query at a time.  Measured in the busco5 run, with 32 cores: 1.2
+# GiB a lastz at most, with chromosomes of up to 760 Mbp, and 38.8 GiB a job on human and mouse, by Slurm's samples.
+# Genomes whose sequences are longer need more for each, which cactus-hspz works out from them
 LASTZ_MEMORY_PER_CORE = 3 * 2**29
+CACTUS_HSPZ_MEMORY = 2**31
 
 
-def get_hspz_lastz_memory(memory, cores, genome_A, genome_B):
-    """ The memory of the job that runs lastz on hspZ's segments: that of hspZ's job (memory), which goes by the
-    size of the pair, or what its lastz processes, one for each of its cores, need between them if that is more """
+def get_hspz_lastz_memory(memory, cores, genome_A, genome_B, per_lastz=None):
+    """ The memory of the job that runs lastz on hspZ's segments: what its lastz processes, one for each of its cores,
+    need between them, each LASTZ_MEMORY_PER_CORE or, if more, what cactus-hspz says the genomes' longest sequences
+    need (per_lastz), and cactus-hspz's own; or memory (--lastzMemory), if that is more """
     # a lastz cannot hold more than both genomes, the query's a second time for its other strand, and what it
     # allocates whatever the sequences (80 MB for its traceback): the bound that matters for small genomes
-    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * (genome_A.size + genome_B.size))
-    return cactus_clamp_memory(max(memory, (cores if cores else 1) * per_core))
+    size = genome_A.size + genome_B.size
+    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * size)
+    if per_lastz:
+        per_core = max(per_core, per_lastz)
+    own = min(CACTUS_HSPZ_MEMORY, 2**27 + size)
+    return cactus_clamp_memory(max(memory if memory else 0, (cores if cores else 1) * per_core + own))
 
 
 # Memory for kegalign itself, for each byte of the pair of genomes it is given.  KegAlign's job runs kegalign and,
@@ -158,6 +194,14 @@ def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
         ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments']
     cactus_call(parameters=hspz_cmd, work_dir=work_dir, gpus=gpu, cpus=int(job.cores), job_memory=job.memory)
 
+    # what the longest sequences need, which cactus-hspz leaves with the segments (one older than Cactus does not)
+    per_lastz = None
+    memory_path = os.path.join(work_dir, 'segments', LASTZ_MEMORY_FILE)
+    if os.path.isfile(memory_path):
+        with open(memory_path) as memory_file:
+            per_lastz = int(memory_file.read())
+    lastz_memory = getOptionalAttrib(lastz_params_node, 'lastz_memory', typeFn=int, default=None)
+
     # a file for each query interval, reference bin and strand: one file for the job store
     segments_tar = os.path.join(work_dir, 'segments.tar')
     with tarfile.open(segments_tar, 'w') as tar:
@@ -171,7 +215,7 @@ def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
     # that would be lastz in the allocation with the GPUs
     return job.addFollowOnJobFn(run_lastz, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=segments_id,
                                 cores=cpu, disk=job.disk + 2 * os.path.getsize(segments_tar),
-                                memory=get_hspz_lastz_memory(job.memory, cpu, genome_A, genome_B),
+                                memory=get_hspz_lastz_memory(lastz_memory, cpu, genome_A, genome_B, per_lastz),
                                 walltime=cactus_walltime(get_lastz_walltime(distance, params, genome_A, genome_B))).rv()
 
 
@@ -567,11 +611,11 @@ def chunked_alignment_memory(genome_a, genome_b, params):
     failed one.
     """
     blast_node = params.find("blast")
-    gpu = getOptionalAttrib(blast_node, 'gpu', typeFn=int, default=0)
-    fastga = getOptionalAttrib(blast_node, 'mapper', typeFn=str) == 'fastga'
-    chunk_attr = 'bigChunkSize' if gpu or fastga else 'chunkSize'
-    return cactus_clamp_memory(max(1.2 * float(blast_node.attrib[chunk_attr]),
-                                   genome_a.size, genome_b.size))
+    chunk_size = float(blast_node.attrib[get_chunk_size_attrib(params)])
+    # faffy chunk writes a chunk as it goes, and does not hold it: hspZ's chunk size, which is there not to cut a
+    # genome at all, is no guide to what it holds
+    chunk_size = min(chunk_size, getOptionalAttrib(blast_node, 'bigChunkSize', typeFn=float, default=chunk_size))
+    return cactus_clamp_memory(max(1.2 * chunk_size, genome_a.size, genome_b.size))
 
 
 # Seconds of faffy chunk per GB of input fasta.  The 577-way blast logs have 8040 chunk calls
@@ -592,10 +636,9 @@ def chunked_alignment_walltime(genome_a, genome_b):
 def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance, params):
     lastz_params_node = params.find("blast")
     gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
-    fastga = getOptionalAttrib(lastz_params_node, 'mapper', typeFn=str) == 'fastga'        
     lastz_cores = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)
     lastz_memory = getOptionalAttrib(lastz_params_node, 'lastz_memory', typeFn=int, default=None)
-    chunk_attr = 'bigChunkSize' if gpu or fastga else 'chunkSize'    
+    chunk_attr = get_chunk_size_attrib(params)
     
     def make_chunks(genome):
         output_chunks_dir = job.fileStore.getLocalTempDir()
@@ -628,7 +671,12 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
                 # follow it, with lastz_cores and no GPU
                 mappingFn = run_hspz
                 cores = get_hspz_cores(params)
-            memory = lastz_memory if lastz_memory else max(200000000, 15*(chunk_a.size+chunk_b.size))
+            if lastz_memory:
+                memory = lastz_memory
+            elif mappingFn is run_hspz:
+                memory = get_hspz_memory(chunk_a, chunk_b)
+            else:
+                memory = max(200000000, 15*(chunk_a.size+chunk_b.size))
             disk = max(4*(chunk_a.size+chunk_b.size), memory)
             if mappingFn is run_lastz and gpu and not lastz_memory:
                 # KegAlign, which has a lastz on each of the job's cores at once
