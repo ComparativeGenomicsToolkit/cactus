@@ -928,6 +928,18 @@ class TestCase(unittest.TestCase):
         self.assertIn('id=T|chr0 of the target is of 30000 bases, and lastz takes no sequence of more than 24999', message)
         self.assertFalse(os.path.exists(self.hspz_log))
 
+    def test_missing_tool(self):
+        """ A tool that is not in the PATH is an error that says where to get it: faToTwoBit is one that the binary
+        release leaves for the user to download """
+        with unittest.mock.patch.object(shutil, 'which', lambda tool: None if tool == 'faToTwoBit' else '/bin/' + tool), \
+             unittest.mock.patch.object(sys, 'stderr', new_callable=lambda: open(os.path.join(self.work_dir, 'err'), 'w+')) as err:
+            self.assertEqual(cactus_hspz.main([self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS), 1)
+            err.seek(0)
+            message = err.read()
+        self.assertIn('faToTwoBit not found: it must be in the PATH.  It is one of the UCSC tools that the binary release '
+                      'of Cactus leaves for you to download (see its BIN-INSTALL.md)', message)
+        self.assertFalse(os.path.exists(self.hspz_log))
+
     def test_lastz_memory(self):
         """ hspZ's half says how much memory a lastz of a batch will need, by the bins of its runs """
         self._require()

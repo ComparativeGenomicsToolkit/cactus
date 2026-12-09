@@ -540,13 +540,25 @@ def make_two_bit(genome, name, work_dir):
     return path
 
 
+# where to get each of the tools that cactus-hspz runs, for when one is not in the PATH
+TOOL_SOURCES = {
+    'hspZ': 'It is in the binary release of Cactus and its GPU-enabled Docker image, and build-tools/downloadGpuTools '
+            'builds it into a source checkout',
+    'faToTwoBit': 'It is one of the UCSC tools that the binary release of Cactus leaves for you to download (see its '
+                  'BIN-INSTALL.md): http://hgdownload.cse.ucsc.edu/admin/exe/linux.x86_64/faToTwoBit',
+}
+
+
 def run_command(command, work_dir, watch=None):
     """ Run a command in work_dir, with what it prints, to either stream, going to our stderr as it prints it:
     our stdout is the alignments'.  Each line it prints is given to watch too, if there is one.  Returns the
     seconds it took """
     start = time.time()
     if shutil.which(command[0]) is None:
-        raise HspzError('{} not found: it must be in the PATH'.format(command[0]))
+        message = '{} not found: it must be in the PATH'.format(command[0])
+        if command[0] in TOOL_SOURCES:
+            message += '.  ' + TOOL_SOURCES[command[0]]
+        raise HspzError(message)
     sys.stderr.flush()
     if watch is None:
         returncode = subprocess.run(command, cwd=work_dir, stdout=sys.stderr, stderr=sys.stderr).returncode
@@ -563,7 +575,8 @@ def run_command(command, work_dir, watch=None):
         if command[0] == 'hspZ':
             # what it does not have is the likeliest reason, where it has never run
             message += ('.  hspZ needs an NVIDIA GPU of the Turing generation or later (T4, RTX 20xx: not a V100 or '
-                        'P100) and a driver of the 550 series or later.  KegAlign runs on older ones: '
+                        'P100) and a driver of the 550 series or later, and the hspZ of the binary release needs a C '
+                        'library (glibc) of version 2.28 or later.  KegAlign runs on older GPUs: '
                         '<blast gpuAligner="kegalign"> in the Cactus configuration')
         raise HspzError(message)
     return time.time() - start
