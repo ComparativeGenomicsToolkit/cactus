@@ -205,7 +205,8 @@ def cactus_graphmap_split(options):
 RGFA_SPLIT_SECS_PER_GB = 32
 
 def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_id, gfa_path, paf_id, paf_path, sanitize=True,
-                            pansn_gfa_input=True):
+                            pansn_gfa_input=True, kmer_bins=None):
+    """ kmer_bins is what kmer_bin_workflow() binned without the PAF, for split_gfa() to add to rgfa-split's bins """
 
     root_job = Job(walltime=cactus_walltime())
     job.addChild(root_job)
@@ -297,6 +298,7 @@ def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_
     # use rgfa-split to split the gfa and paf up by contig
     split_gfa_job = root_job.addFollowOnJobFn(split_gfa, config, gfa_id, [paf_id], ref_contigs,
                                               options.otherContig, options.reference, mask_bed_id,
+                                              kmer_bins=kmer_bins,
                                               disk=(gfa_size + paf_size) * 5,
                                               memory=cactus_clamp_memory((gfa_size + paf_size) * 3),
                                               walltime=cactus_walltime(120 + RGFA_SPLIT_SECS_PER_GB * (gfa_size + paf_size) / 1e9,
@@ -425,9 +427,10 @@ def get_split_specificity_opts(config):
     amb_name = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_split"), "ambiguousName", default="_AMBIGUOUS_")
     return coverage_opts, query_uniqueness, amb_name
 
-def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference_event, mask_bed_id):
+def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference_event, mask_bed_id, kmer_bins=None):
     """ Use rgfa-split to divide a GFA and PAF into chromosomes.  The GFA must be in minigraph RGFA output using
-    the desired reference. """
+    the desired reference.  kmer_bins (from kmer_bin_workflow()) are contigs binned without the PAF, which are
+    added to rgfa-split's bins (see add_kmer_bins()) """
 
     if not paf_ids:
         # we can bypass when, ex, doing second pass on ambiguous sequences but not are present
@@ -499,6 +502,9 @@ def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference
 
     cactus_call(parameters=cmd, work_dir=work_dir, job_memory=job.memory)
 
+    if kmer_bins:
+        add_kmer_bins(job, work_dir, os.path.basename(out_prefix), kmer_bins, log_path)
+
     output_id_map = {}
     for out_name in sorted(os.listdir(work_dir)):
         file_name, ext = os.path.splitext(out_name)
@@ -523,6 +529,144 @@ def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference
             output_id_map[name][ext[1:]] = job.fileStore.writeGlobalFile(os.path.join(work_dir, out_name))
             
     return output_id_map, job.fileStore.writeGlobalFile(log_path)
+
+# rgfa-bin, measured on the HPRC v1.1 and dec7 panels against CHM13 on 32 threads: building the
+# k-mer index of the reference takes 28 s (most of it reading the gzipped reference) and binning a
+# whole human haplotype 153 CPU-s, ie ~50 s per GB of query on each thread.  each thread reads one
+# query file at a time, so it is the files, not the bases, that are shared out
+KMER_BIN_INDEX_SECS = 60
+KMER_BIN_SECS_PER_GB = 50
+# the sequence binned per job.  every job builds the index again, so a group holds ~20 human
+# haplotypes, where the index is a few percent of the job.  it is counted in bytes, not genomes, so
+# that fragmented or one-chromosome inputs make groups of the same weight as whole genomes.  it is a
+# constant, not drawn from the cores, so that the groups are the same on every run.  the genomes are
+# capped too, as each is a path on the rgfa-bin command line: run through a shell (to log its memory)
+# the command is one argument, which Linux caps at 128 KiB
+KMER_BIN_GROUP_BYTES = 64e9
+KMER_BIN_GROUP_GENOMES = 1000
+
+def kmer_bin_workflow(job, config, seq_id_map, reference, permissive_contig_filter):
+    """ bin to a reference contig, by k-mers (rgfa-bin), every contig of seq_id_map that can be, so that
+    only the rest has to be mapped to the reference graph for rgfa-split to bin.  rgfa-bin takes the same
+    minQueryCoverages, minQueryCoverageThresholds and minQueryUniqueness as rgfa-split.  The reference
+    itself is left out: its alignment to its own graph comes from the graph's rGFA tags.
+
+    Returns (fallback, bins).  fallback names one fasta for each group of genomes that has contigs
+    rgfa-bin left for alignment, which holds them in input order; bins is a list, one entry per group
+    in input order, of (reference contig -> .fa_contigs id, log id), for split_gfa() """
+    apply_permissive_contig_filter(config, permissive_contig_filter)
+    mg_cores = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "cpu", typeFn=int, default=1)
+    ref_id = seq_id_map[reference]
+
+    groups = []
+    group_bytes = 0
+    for event, fa_id in seq_id_map.items():
+        if event == reference:
+            continue
+        if not groups or group_bytes + fa_id.size > KMER_BIN_GROUP_BYTES or len(groups[-1]) == KMER_BIN_GROUP_GENOMES:
+            groups.append({})
+            group_bytes = 0
+        groups[-1][event] = fa_id
+        group_bytes += fa_id.size
+
+    root_job = Job(walltime=cactus_walltime())
+    job.addChild(root_job)
+    group_results = []
+    for group in groups:
+        sizes = [fa_id.size for fa_id in group.values()]
+        cores = min(mg_cores, len(group))
+        # the index holds the reference and its sampled k-mers (6.8 GB measured for CHM13), and each
+        # thread the contig it is reading, which can be a whole chromosome
+        group_job = root_job.addChildJobFn(kmer_bin_group, config, ref_id, group, reference,
+                                           cores=cores,
+                                           memory=cactus_clamp_memory(3 * ref_id.size + cores * 2**30),
+                                           disk=ref_id.size + 2 * sum(sizes),
+                                           walltime=cactus_walltime(KMER_BIN_INDEX_SECS +
+                                                                    KMER_BIN_SECS_PER_GB * (sum(sizes) / cores + max(sizes)) / 1e9,
+                                                                    io_bytes=ref_id.size + 2 * sum(sizes)))
+        group_results.append(group_job.rv())
+    gather_job = root_job.addFollowOnJobFn(kmer_bin_gather, group_results, walltime=cactus_walltime())
+    return gather_job.rv(0), gather_job.rv(1)
+
+def check_kmer_bin_tool():
+    """ make sure the cactus-gfa-tools in use has rgfa-bin, rather than finding out once the reference
+    graph is built.  It prints its usage, and exits 1, when run without arguments """
+    usage = cactus_call(parameters=['bash', '-c', 'rgfa-bin 2>&1 || true'], check_output=True)
+    if '--unassigned-fasta' not in usage:
+        raise RuntimeError('<graphmap_split kmerBinning="1"> needs rgfa-bin, which the installed cactus-gfa-tools does not '
+                           'have: the commit pinned in build-tools/downloadPangenomeTools must be at or after the one adding '
+                           'it (or set kmerBinning="0" to map every contig, as before)')
+
+def kmer_bin_group(job, config, ref_id, fa_id_map, reference):
+    """ run rgfa-bin on a group of genomes: returns (reference contig -> .fa_contigs id, log id,
+    id of the fasta of the contigs it left for alignment, or None if there are none) """
+    # the paths are given relative to work_dir, to keep the command short (see KMER_BIN_GROUP_GENOMES)
+    work_dir = job.fileStore.getLocalTempDir()
+    ref_path = '{}.fa'.format(reference)
+    job.fileStore.readGlobalFile(ref_id, os.path.join(work_dir, ref_path))
+    os.makedirs(os.path.join(work_dir, 'q'))
+    query_paths = []
+    for event, fa_id in fa_id_map.items():
+        query_paths.append(os.path.join('q', '{}.fa'.format(event)))
+        job.fileStore.readGlobalFile(fa_id, os.path.join(work_dir, query_paths[-1]))
+    os.makedirs(os.path.join(work_dir, 'bins'))
+    log_path = 'kmer_bin.log'
+    left_path = 'kmer_bin.left.fa'
+
+    coverage_opts, query_uniqueness, _amb_name = get_split_specificity_opts(config)
+    cmd = ['rgfa-bin', '-f', ref_path, '-Q', query_uniqueness, '-t', str(int(job.cores)),
+           '-b', 'bins/', '-L', log_path, '-U', left_path] + coverage_opts + query_paths
+    cactus_call(parameters=cmd, work_dir=work_dir, job_memory=job.memory)
+
+    bin_ids = {}
+    for list_name in sorted(os.listdir(os.path.join(work_dir, 'bins'))):
+        if list_name.endswith('.fa_contigs'):
+            bin_ids[list_name[:-len('.fa_contigs')]] = job.fileStore.writeGlobalFile(os.path.join(work_dir, 'bins', list_name))
+    left_path = os.path.join(work_dir, left_path)
+    left_id = job.fileStore.writeGlobalFile(left_path) if os.path.getsize(left_path) > 0 else None
+    return bin_ids, job.fileStore.writeGlobalFile(os.path.join(work_dir, log_path)), left_id
+
+def kmer_bin_gather(job, group_results):
+    """ split kmer_bin_group()'s results into what kmer_bin_workflow() returns """
+    fallback = {}
+    bins = []
+    for i, (bin_ids, log_id, left_id) in enumerate(group_results):
+        if left_id:
+            fallback['kmer-bin-group-{}'.format(i)] = left_id
+        bins.append((bin_ids, log_id))
+    return fallback, bins
+
+def add_kmer_bins(job, work_dir, out_prefix, kmer_bins, log_path):
+    """ add the contigs of kmer_bins (from kmer_bin_workflow()) to the .fa_contigs lists rgfa-split
+    wrote with out_prefix in work_dir, and their logs to the front of rgfa-split's log at log_path.
+    A bin rgfa-split wrote no list for is one it does not visit (--refContigs without --otherContig),
+    and the contigs binned to it are dropped, as rgfa-split drops those it bins there """
+    # rgfa-split names its lists after the reference contigs as the graph names them, which can carry
+    # the reference's id=EVENT| prefix; rgfa-bin's never do
+    split_lists = {}
+    for out_name in sorted(os.listdir(work_dir)):
+        if out_name.startswith(out_prefix) and out_name.endswith('.fa_contigs'):
+            split_lists[strip_event_prefix(out_name[len(out_prefix):-len('.fa_contigs')])] = os.path.join(work_dir, out_name)
+
+    dropped = defaultdict(int)
+    merged_log_path = log_path + '.merged'
+    with open(merged_log_path, 'w') as merged_log:
+        for bin_ids, log_id in kmer_bins:
+            for bin_name, list_id in bin_ids.items():
+                list_path = job.fileStore.readGlobalFile(list_id)
+                if bin_name in split_lists:
+                    with open(list_path, 'r') as list_file, open(split_lists[bin_name], 'a') as split_file:
+                        shutil.copyfileobj(list_file, split_file)
+                else:
+                    with open(list_path, 'r') as list_file:
+                        dropped[bin_name] += sum(1 for line in list_file if line.strip())
+            with open(job.fileStore.readGlobalFile(log_id), 'r') as kmer_log:
+                shutil.copyfileobj(kmer_log, merged_log)
+        with open(log_path, 'r') as split_log:
+            shutil.copyfileobj(split_log, merged_log)
+    os.replace(merged_log_path, log_path)
+    for bin_name in sorted(dropped):
+        RealtimeLogger.info('Dropped {} contig(s) binned by k-mers to {}, which is not split out'.format(dropped[bin_name], bin_name))
 
 def ref_contig_names(gfa_path):
     """ the distinct reference contigs in a minigraph GFA, ie its rank-0 (SR:i:0) sources """

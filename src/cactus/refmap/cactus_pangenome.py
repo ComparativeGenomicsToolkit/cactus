@@ -50,7 +50,8 @@ from cactus.refmap.cactus_graphmap import minigraph_workflow, minigraph_batch_wo
 from cactus.refmap.cactus_graphmap import apply_mgsplit_filter_overrides, add_separate_ref_contigs_job
 from cactus.refmap.cactus_graphmap import check_overlap_filter_config, check_overlap_filter_tools
 from cactus.refmap.telomere_anchors import config_motifs
-from cactus.refmap.cactus_graphmap_split import graphmap_split_workflow, export_split_data
+from cactus.refmap.cactus_graphmap_split import graphmap_split_workflow, export_split_data, kmer_bin_workflow
+from cactus.refmap.cactus_graphmap_split import check_kmer_bin_tool
 from cactus.setup.cactus_align import make_batch_align_jobs, batch_align_jobs
 from cactus.refmap.cactus_graphmap_join import graphmap_join_workflow, export_join_data, graphmap_join_options, graphmap_join_validate_options, graphmap_join_config_overrides, vcflib_checks
 from cactus.refmap.cactus_graphmap_join import graphmap_join_resolve_references
@@ -284,6 +285,10 @@ def pangenome_config_overrides(options, config_node):
     # reference unless <graphmap_split wholeGenomeRef="0">; the workflow reads the result
     options.mgSplitWholeGenomeRef = getattr(options, 'mgSplit', False) and getOptionalAttrib(
         findRequiredNode(config_node, "graphmap_split"), "wholeGenomeRef", typeFn=bool, default=True)
+    # and its first pass bins contigs by k-mers, mapping only those that leaves, unless
+    # <graphmap_split kmerBinning="0">
+    options.mgSplitKmerBin = getattr(options, 'mgSplit', False) and getOptionalAttrib(
+        findRequiredNode(config_node, "graphmap_split"), "kmerBinning", typeFn=bool, default=True)
 
     # written here, before the --mgSplit deep-copy below, so that the one flag reaches all three
     # consumers: gaffilter -i in cactus-graphmap, and the filter_paf line filter in both
@@ -668,6 +673,8 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     # a cactus-gfa-tools without the exact overlap filter would otherwise only fail once construction
     # is done and the mapping starts
     check_overlap_filter_tools(config_node)
+    if options.mgSplitKmerBin:
+        check_kmer_bin_tool()
 
     # Every file this pipeline exports -- the GFA, the PAF, the seqfile, the whole join output --
     # is produced by a job further down and reaches its export site as a promise, which has no
@@ -727,6 +734,11 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     if options.mgSplit:
         split_config_node = copy.deepcopy(config_node)
         apply_mgsplit_filter_overrides(split_config_node)
+        if options.mgSplitKmerBin:
+            # what this pass maps is then pools of the contigs k-mer binning left, which there is no sense in
+            # self-aligning.  its self-alignments only ever reach its own split, which the second pass does
+            # not read
+            findRequiredNode(split_config_node, "graphmap").attrib["collapse"] = "none"
         split_config_wrapper = ConfigWrapper(split_config_node)
     else:
         split_config_node = config_node
@@ -755,9 +767,22 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     gm_options = copy.deepcopy(options)
     if options.mgSplit:
         gm_options.collapse = False
+    # with k-mer binning, only the contigs it leaves are mapped.  it needs nothing but the sequences, so it
+    # runs alongside the construction of the graph they are mapped to
+    map_seq_id_map = seq_id_map
+    kmer_bin_job = None
+    kmer_bins = None
+    if options.mgSplitKmerBin:
+        kmer_bin_job = prev_job.addFollowOnJobFn(kmer_bin_workflow, split_config_wrapper, seq_id_map, options.reference[0],
+                                                 options.permissiveContigFilter, walltime=cactus_walltime())
+        map_seq_id_map, kmer_bins = kmer_bin_job.rv(0), kmer_bin_job.rv(1)
     # with --mgSplit this is the reference-only splitting pass, which trains no model: it only gets one from --scoresFile
-    graphmap_job = minigraph_wrapper_job.addFollowOnJobFn(minigraph_workflow, gm_options, split_config_wrapper, seq_id_map, sv_gfa_id, graph_event, False, ref_collapse_paf_id, pansn_gfa_input=False,
-                                                          in_gaf_id=in_gaf_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    graphmap_job = Job.wrapJobFn(minigraph_workflow, gm_options, split_config_wrapper, map_seq_id_map, sv_gfa_id, graph_event, False,
+                                 None if options.mgSplitKmerBin else ref_collapse_paf_id, pansn_gfa_input=False,
+                                 in_gaf_id=in_gaf_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    minigraph_wrapper_job.addFollowOn(graphmap_job)
+    if kmer_bin_job:
+        kmer_bin_job.addFollowOn(graphmap_job)
     paf_id, gfa_fa_id, gaf_id, unfiltered_paf_id, paf_filter_log = graphmap_job.rv(0), graphmap_job.rv(1), graphmap_job.rv(2), graphmap_job.rv(3), graphmap_job.rv(4)
     graphmap_export_job = graphmap_job.addFollowOnJobFn(export_graphmap_wrapper, options, paf_id, paf_path, gaf_id, unfiltered_paf_id, paf_filter_log,
                                                         junctions_id=graphmap_job.rv(6),
@@ -779,7 +804,8 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     else:
         # cactus_graphmap_split
         split_job = update_seqfile_job.addFollowOnJobFn(graphmap_split_workflow, options, split_config_wrapper, seq_id_map, seq_name_map, sv_gfa_id,
-                                                        sv_gfa_path, paf_id, paf_path, sanitize=False, pansn_gfa_input=False, walltime=cactus_walltime())
+                                                        sv_gfa_path, paf_id, paf_path, sanitize=False, pansn_gfa_input=False,
+                                                        kmer_bins=kmer_bins, walltime=cactus_walltime())
         wf_output = split_job.rv()
         split_log_id = split_job.rv(2)
         split_out_path = os.path.join(options.outDir, 'chrom-subproblems')
@@ -798,7 +824,11 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         split_export_job = split_ref_job
 
     # clean out some jobstore files we no longer need
-    clean_jobstore_job = split_export_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[clean_seq_id_map] if not options.noSplit else None,
+    clean_id_maps = [clean_seq_id_map] if not options.noSplit else []
+    if options.mgSplitKmerBin:
+        # the fastas of the contigs k-mer binning left for mapping
+        clean_id_maps.append(map_seq_id_map)
+    clean_jobstore_job = split_export_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=clean_id_maps if clean_id_maps else None,
                                                            file_ids=[sv_gfa_id, paf_id], walltime=cactus_walltime())
 
     options.batch = True
