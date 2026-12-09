@@ -1297,7 +1297,8 @@ def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
             cactus_call(parameters=['samtools', 'faidx', fa_path, '--region-file', faidx_input_path],
                         outfile=raw_fasta_path)
             if is_gz:
-                contig_fa_dict[out_bin] = write_fasta_bgzip(job, raw_fasta_path, contig_fasta_path)
+                contig_fa_dict[out_bin] = write_fasta_bgzip(job.fileStore, raw_fasta_path, contig_fasta_path,
+                                                            threads=job.cores)
             else:
                 contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path),
                                                                     os.path.getsize(contig_fasta_path))

@@ -19,6 +19,7 @@ from cactus.shared.common import makeURL
 from cactus.shared.common import get_faidx_subpath_rename_cmd
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from cactus.preprocessor.maskingCommon import prefilter_cmd, masked_base_count
 from cactus.preprocessor.maskingCommon import soft_mask_intervals, log_masking_delta
 from cactus.preprocessor.redMasking import RED_SECS_PER_GB, RED_SPEEDUP
@@ -38,11 +39,13 @@ FASTAN_SECS_PER_GB = RED_SECS_PER_GB * RED_SPEEDUP
 
 class FasTANMaskJob(RoundedJob):
     def __init__(self, fastaID, fastanOpts, fastanPrefilterOpts, eventName=None, unmask=False):
-        memory = cactus_clamp_memory(12*fastaID.size)
-        disk = 5*(fastaID.size)
+        # uncompressed: the whole genomes are kept bgzipped
+        fasta_size = fasta_raw_size(fastaID)
+        memory = cactus_clamp_memory(12*fasta_size)
+        disk = 5*(fasta_size)
         RoundedJob.__init__(self, memory=memory, disk=disk, preemptable=True,
-                            walltime=cactus_walltime(FASTAN_SECS_PER_GB * fastaID.size / 1e9,
-                                                     io_bytes=2 * fastaID.size))
+                            walltime=cactus_walltime(FASTAN_SECS_PER_GB * fasta_size / 1e9 + fasta_gzip_secs(fastaID),
+                                                     io_bytes=2 * fasta_size))
         self.fastaID = fastaID
         self.fastanOpts = fastanOpts
         self.fastanPrefilterOpts = fastanPrefilterOpts
@@ -59,7 +62,7 @@ class FasTANMaskJob(RoundedJob):
         raw_fa_path = os.path.join(work_dir, '{}.fa'.format(self.eventName))
         in_fa_path = os.path.join(work_dir, '{}.filter.fa'.format(self.eventName))
         out_1aln_path = os.path.join(work_dir, '{}.mask.1aln'.format(self.eventName))
-        fileStore.readGlobalFile(self.fastaID, raw_fa_path)
+        gzipped = read_fasta_plain(fileStore, self.fastaID, raw_fa_path)
 
         # get rid of small or single-base contigs that might crash FasTAN
         filter_cmd = prefilter_cmd(raw_fa_path, self.fastanPrefilterOpts)
@@ -89,4 +92,4 @@ class FasTANMaskJob(RoundedJob):
             RealtimeLogger.info('Skipping FasTAN for {} because contigs are too small'.format(self.eventName))
             mask_fa_path = raw_fa_path
 
-        return fileStore.writeGlobalFile(mask_fa_path)
+        return write_fasta_like(fileStore, mask_fa_path, gzipped)

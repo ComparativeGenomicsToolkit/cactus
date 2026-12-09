@@ -26,6 +26,7 @@ for no practical gain here.  Swap _checksum for hashlib.md5 if that tradeoff
 ever needs revisiting.
 """
 
+import gzip
 import re
 import zlib
 from collections import Counter
@@ -75,8 +76,19 @@ def fasta_digest(path, fold_ambiguity=False):
     removed, so both are invariant to soft-masking and to line wrapping.  With
     fold_ambiguity the IUPAC codes are additionally folded to N.
     """
-    with open(path, 'rb') as f:
+    with open_fasta_binary(path) as f:
         return digest_stream(f, path, fold_ambiguity=fold_ambiguity)
+
+
+def open_fasta_binary(path):
+    """Open a fasta for binary reading, un-gzipping it if it is gzipped: cactus
+    keeps the whole genomes bgzipped in the jobstore."""
+    f = open(path, 'rb')
+    if f.read(2) == b'\x1f\x8b':
+        f.close()
+        return gzip.open(path, 'rb')
+    f.seek(0)
+    return f
 
 
 def digest_stream(f, source, fold_ambiguity=False):
@@ -145,7 +157,7 @@ def iter_fasta(path, fold_ambiguity=False):
     Used by the hard-masking path and by the subpath check in the HAL
     validator, both of which need the bases themselves.
     """
-    with open(path, 'rb') as f:
+    with open_fasta_binary(path) as f:
         for record in iter_fasta_stream(f, fold_ambiguity=fold_ambiguity):
             yield record
 

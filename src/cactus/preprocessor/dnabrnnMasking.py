@@ -18,6 +18,7 @@ from cactus.shared.common import getOptionalAttrib
 from cactus.shared.common import makeURL
 from cactus.shared.common import get_faidx_subpath_rename_cmd
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 
 from toil.realtimeLogger import RealtimeLogger
 
@@ -45,12 +46,14 @@ def loadDnaBrnnModel(toil, configNode, maskAlpha = False):
 
 class DnabrnnMaskJob(RoundedJob):
     def __init__(self, fastaID, dnabrnnOpts, cpu, minLength=None, action=None, inputBedID=None, eventName=None):
+        # uncompressed: the whole genomes are kept bgzipped
+        fasta_size = fasta_raw_size(fastaID)
         memory = 4*1024*1024*1024
-        disk = 2*(fastaID.size)
+        disk = 2*(fasta_size)
         cores = min(cactus_cpu_count(), cpu)
         RoundedJob.__init__(self, memory=memory, disk=disk, cores=cores, preemptable=True,
-                            walltime=cactus_walltime(DNABRNN_SECS_PER_GB * fastaID.size / 1e9,
-                                                     io_bytes=3 * fastaID.size))
+                            walltime=cactus_walltime(DNABRNN_SECS_PER_GB * fasta_size / 1e9 + fasta_gzip_secs(fastaID, cores),
+                                                     io_bytes=3 * fasta_size))
         self.fastaID = fastaID
         self.minLength = minLength
         self.action = action
@@ -66,7 +69,7 @@ class DnabrnnMaskJob(RoundedJob):
         """
         work_dir = fileStore.getLocalTempDir()
         fastaFile = os.path.join(work_dir, 'seq.fa')
-        fileStore.readGlobalFile(self.fastaID, fastaFile)
+        gzipped = read_fasta_plain(fileStore, self.fastaID, fastaFile)
 
         # download the model
         modelFile = os.path.join(work_dir, 'model.knm')
@@ -188,7 +191,7 @@ class DnabrnnMaskJob(RoundedJob):
             cmd.append(get_faidx_subpath_rename_cmd())
             cactus_call(outfile=maskedFile, parameters=cmd)
         
-        return fileStore.writeGlobalFile(maskedFile), fileStore.writeGlobalFile(bedFile), fileStore.writeGlobalFile(mergedBedFile)
+        return write_fasta_like(fileStore, maskedFile, gzipped, threads=self.cores), fileStore.writeGlobalFile(bedFile), fileStore.writeGlobalFile(mergedBedFile)
 
 
 def computePAFCoverage(job, config_node, paf_id):

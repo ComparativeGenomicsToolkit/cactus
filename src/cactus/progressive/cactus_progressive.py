@@ -18,6 +18,7 @@ from argparse import ArgumentParser
 from base64 import b64encode
 
 from cactus.shared.common import cactus_cpu_count, cactus_walltime
+from cactus.shared.common import fasta_raw_size
 from toil.statsAndLogging import logger
 from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
@@ -294,7 +295,7 @@ def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=Non
         if validate:
             # the check works through one genome at a time, holding its input fasta
             # and the copy extracted back out of the hal on disk together
-            seq_sizes = [preprocessed_fasta_id(file_id).size for file_id in seq_id_map.values() if file_id]
+            seq_sizes = [fasta_raw_size(preprocessed_fasta_id(file_id)) for file_id in seq_id_map.values() if file_id]
             disk += 2 * max(seq_sizes) if seq_sizes else 0
         # 2x the largest subtree's inputs: halAppendCactusSubtree peaked at 1.15x of that across
         # 576 VGP alignments, and never used more than 23% of the old 5x.  --doubleMem covers a
@@ -346,8 +347,9 @@ def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=Non
 def progressive_workflow(job, options, config_node, mc_tree, og_map, input_seq_id_map):
     ''' run the entire progressive workflow '''
 
-    # run the usual unzip / rename, even before preprocessing
-    sanitize_job = job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, walltime=cactus_walltime())
+    # run the usual unzip / rename, even before preprocessing.  the genomes are kept bgzipped in the jobstore from
+    # here on, which every step reads (the ancestors cactus_consolidated writes are not)
+    sanitize_job = job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, bgzip=True, walltime=cactus_walltime())
     
     # start with the preprocessor
     if not options.skipPreprocessor:
