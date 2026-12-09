@@ -394,6 +394,26 @@ def fasta_raw_size(file_id):
     """ the size of a fasta file id uncompressed: what a FastaFileID carries, or the size of any other """
     return getattr(file_id, 'raw_size', file_id.size)
 
+# The bgzip level of the fastas the pangenome pipeline keeps in the jobstore (sanitize_fasta_header with bgzip,
+# split_fa_into_contigs).  Extracting a 3.08 GB HPRC haplotype on one core of a cluster node and compressing it:
+#   level            1      2      3      4      default (6)
+#   seconds         61     73     98    132    250
+#   MB             965    939    856    809    804
+FASTA_BGZIP_LEVEL = 3
+# bytes of uncompressed fasta per second that bgzip compresses at FASTA_BGZIP_LEVEL on one core, from the same test
+FASTA_BGZIP_BYTES_PER_SEC = 31e6
+
+def write_fasta_bgzip(job, raw_path, out_path=None):
+    """ write the fasta at raw_path to the jobstore bgzipped (at out_path, raw_path + '.gz' by default), removing
+    raw_path.  Returns a FastaFileID, carrying the size it has uncompressed.  The pipeline's C tools read gzip, as
+    do minigraph, minimap2, mash and samtools faidx (which needs it to be bgzip) """
+    raw_size = os.path.getsize(raw_path)
+    out_path = out_path or raw_path + '.gz'
+    cactus_call(parameters=['bgzip', '-l', str(FASTA_BGZIP_LEVEL), '--threads', str(max(1, int(job.cores))), '-c',
+                            raw_path], outfile=out_path)
+    os.remove(raw_path)
+    return FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(out_path), raw_size)
+
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser
     (Job.Runner.getDefaultArgumentParser).  Call this right after creating the parser. """

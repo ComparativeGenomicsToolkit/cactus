@@ -504,8 +504,11 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
         score_dict = parse_train_file(scores_path)
         apply_scores_to_config(score_dict, config_wrapper.xmlRoot, label=chrom_name)
 
-    # unzip the input sequences and enforce unique header prefixes
-    sanitize_job = head_job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, pangenome=doVG or doGFA or do_filter_paf, walltime=cactus_walltime())
+    # enforce unique header prefixes.  for a pangenome, the sequences are kept bgzipped (and cactus_consolidated
+    # reads them so): otherwise they are unzipped
+    is_pangenome = doVG or doGFA or do_filter_paf
+    sanitize_job = head_job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, pangenome=is_pangenome, bgzip=is_pangenome,
+                                          walltime=cactus_walltime())
     new_seq_id_map = sanitize_job.rv()
 
     # run pangenome-specific paf filter.  this also runs in cactus-graphmap-split, but that stage is

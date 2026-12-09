@@ -557,7 +557,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
         if construct_seq_id_map:
             construct_seq_id_map = {seq: construct_seq_id_map[seq] for seq in refonly_seq_order}
     if sanitize:
-        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         sanitized_seq_id_map = sanitize_job.rv()
     else:
         sanitized_seq_id_map = seq_id_map
@@ -657,7 +657,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
             if seed_only and sanitize:
                 # a child of construction, so it is done before construction's follow-ons, which
                 # lead to the zip
-                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True,
+                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True, bgzip=True,
                                                                 walltime=cactus_walltime())
                 gaf_seq_id_maps.append(seed_sanitize_job.rv())
             elif seed_only:

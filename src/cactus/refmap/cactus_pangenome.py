@@ -674,7 +674,7 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     root_job = vcflib_checks(root_job, options, config_node)
     
     # sanitize headers (once here, skip in all workflows below)
-    sanitize_job = root_job.addFollowOnJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+    sanitize_job = root_job.addFollowOnJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
     seq_id_map = sanitize_job.rv()
 
     # snapshot the input contig sizes while the sanitized fastas still exist: they are the baseline

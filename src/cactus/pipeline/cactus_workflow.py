@@ -15,7 +15,7 @@ from toil.realtimeLogger import RealtimeLogger
 from toil.lib.conversions import bytes2human
 from sonLib.nxnewick import NXNewick
 from cactus.shared.common import makeURL
-from cactus.shared.common import cactus_call
+from cactus.shared.common import cactus_call, fasta_raw_size
 from cactus.shared.common import system, getLogLevelString
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import findRequiredNode, getOptionalAttrib
@@ -101,7 +101,8 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # compute resource requirements
     total_sequence_size = 0
     for seq_name, seq_id in seq_id_map.items():
-        seq_size = seq_id.size
+        # uncompressed: a pangenome's are bgzipped (FastaFileID)
+        seq_size = fasta_raw_size(seq_id)
         if seq_name in outgroups:
             seq_size = int(seq_size * (og_size_scale / 100.))
         total_sequence_size += seq_size
@@ -159,7 +160,7 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     big_window = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenome', typeFn=int, default=0) if poa_node is not None else 0
     big_threshold = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenomeThreshold', typeFn=float, default=0) if poa_node is not None else 0
     if big_window > 0 and big_threshold > 0:
-        biggest_genome = max([seq_id.size for seq_id in seq_id_map.values()] or [0])
+        biggest_genome = max([fasta_raw_size(seq_id) for seq_id in seq_id_map.values()] or [0])
         if biggest_genome >= big_threshold and big_window < poa_window:
             RealtimeLogger.info('cactus_consolidated({}): largest genome is {}, at or above the {} threshold, so the poa window drops from {} to {}'.format(
                 name, bytes2human(biggest_genome), bytes2human(int(big_threshold)), poa_window, big_window))

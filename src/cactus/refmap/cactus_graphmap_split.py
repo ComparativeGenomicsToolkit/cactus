@@ -18,6 +18,7 @@ from operator import itemgetter
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, FastaFileID
+from cactus.shared.common import fasta_raw_size, write_fasta_bgzip
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, catFiles, pangenome_file_name, pangenome_seqfile_name
@@ -226,7 +227,7 @@ def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_
 
     # fix up the headers
     if sanitize:
-        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         seq_id_map = sanitize_job.rv()
     else:
         sanitize_job = Job(walltime=cactus_walltime())
@@ -315,7 +316,7 @@ def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_
 def detect_ref_contigs(job, config, options, seq_id_map):
     """ automatically determine --refContigs from the data """
     work_dir = job.fileStore.getLocalTempDir()
-    # it will be unzipped since we're after sanitize
+    # bgzipped, as sanitize writes it, which samtools faidx reads
     fa_path = os.path.join(work_dir, options.reference + '.fa')
     job.fileStore.readGlobalFile(seq_id_map[options.reference], fa_path)
     cactus_call(parameters=['samtools', 'faidx', fa_path])
@@ -668,13 +669,11 @@ def prune_other_contigs_memory(longest_ref_contig):
     return max(PRUNE_MIN_MEMORY, PRUNE_MEMORY_PER_CONTIG_BYTE * int(longest_ref_contig or 0))
 
 def fasta_longest_record(job, fa_id):
-    """ the size in bytes of the longest record of a fasta (uncompressed, as sanitize_fasta_headers
-    writes them), headers and newlines included: an upper bound on its longest sequence """
+    """ the size in bytes of the longest record of a fasta (plain, or bgzipped as sanitize_fasta_headers
+    writes them for a pangenome, and measured uncompressed), headers and newlines included: an upper bound
+    on its longest sequence """
     fa_path = os.path.join(job.fileStore.getLocalTempDir(), 'reference.fa')
     job.fileStore.readGlobalFile(fa_id, fa_path)
-    with open(fa_path, 'rb') as fa_file:
-        if fa_file.read(2) == b'\x1f\x8b':
-            raise RuntimeError('{} is compressed, where a sanitized fasta is expected'.format(fa_id))
     longest = longest_record_size(fa_path)
     RealtimeLogger.info('The longest reference contig is at most {} bytes: each whole-reference graph prune '
                         '(<graphmap_split pruneOtherContigs>) gets {}'.format(
@@ -1212,18 +1211,11 @@ def separate_ref_contigs(job, config, chrom, gfa_id, gm_result, reference_event,
     return (job.fileStore.writeGlobalFile(separated_paf_path), out_fa_id) + tuple(gm_result[2:]) + \
         (job.fileStore.writeGlobalFile(log_path),) + ((pansn_gfa_id,) if whole_genome_ref else ())
 
-# The bgzip level of the per-chromosome fastas split_fa_into_contigs writes when the input was compressed.  They
-# are read once, by the next step, and are compressed for the copies exported to chrom-subproblems in between.
-# Extracting a 3.08 GB HPRC haplotype on one core of a cluster node:
-#   level            1      2      3      4      default (6)
-#   seconds         61     73     98    132    250
-#   MB             965    939    856    809    804
-SPLIT_FA_BGZIP_LEVEL = 3
 
 # Seconds per GB of fasta for split_fa_into_contigs, which indexes the fasta and writes each bin's contigs out.
-# The cost is the compression, so it scales with the fasta rather than the bins.  On the node above, indexing
-# took 14 s, and the nodes of the HPRC v2.1 runs ran the default level 2.1x slower (~520 s per haplotype), so
-# ~235 s, or 75 s/GB
+# The cost is the compression, so it scales with the fasta rather than the bins.  On the node of FASTA_BGZIP_LEVEL's
+# test (common.py), indexing took 14 s, and the nodes of the HPRC v2.1 runs ran the default level 2.1x slower (~520 s
+# per haplotype), so ~235 s, or 75 s/GB
 SPLIT_FA_SECS_PER_GB = 75
 
 def split_fas(job, seq_id_map, seq_name_map, split_id_map, event_contigs):
@@ -1247,11 +1239,14 @@ def split_fas(job, seq_id_map, seq_name_map, split_id_map, event_contigs):
     for event, fa_id in seq_id_map.items():
         fa_path = seq_name_map[event]
         if fa_id.size:
+            # by its size uncompressed: the sanitized fasta is bgzipped, and the job writes each bin's slice of it
+            # out uncompressed before compressing it
+            raw_size = fasta_raw_size(fa_id)
             split_job = root_job.addChildJobFn(split_fa_into_contigs, event, fa_id, fa_path, out_bins,
                                                event_contigs.get(event, []),
-                                               disk=fa_id.size * 3,
-                                               walltime=cactus_walltime(60 + SPLIT_FA_SECS_PER_GB * fa_id.size / 1e9,
-                                                                        io_bytes=2*fa_id.size))
+                                               disk=raw_size * 3,
+                                               walltime=cactus_walltime(60 + SPLIT_FA_SECS_PER_GB * raw_size / 1e9,
+                                                                        io_bytes=2*raw_size))
             fa_contigs[event] = split_job.rv(0)
             fa_contig_sizes[event] = split_job.rv(1)
 
@@ -1297,22 +1292,20 @@ def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
                 for contig in bin_contigs[out_bin]:
                     clean_file.write('{}\n'.format(contig))
             # written out uncompressed first, if only to measure it: the --mgSplit second pass reads these as they
-            # are, without the sanitize_fasta_headers pass that would have decompressed them, and sizes its jobs
-            # and choices by the size they have uncompressed
+            # are, without sanitizing them again, and sizes its jobs and choices by the size they have uncompressed
             raw_fasta_path = contig_fasta_path + '.raw' if is_gz else contig_fasta_path
             cactus_call(parameters=['samtools', 'faidx', fa_path, '--region-file', faidx_input_path],
                         outfile=raw_fasta_path)
-            raw_size = os.path.getsize(raw_fasta_path)
             if is_gz:
-                cactus_call(parameters=['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores), '-c',
-                                        raw_fasta_path], outfile=contig_fasta_path)
-                os.remove(raw_fasta_path)
+                contig_fa_dict[out_bin] = write_fasta_bgzip(job, raw_fasta_path, contig_fasta_path)
+            else:
+                contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path),
+                                                                    os.path.getsize(contig_fasta_path))
         else:
             # TODO: review how cases like this are handled
             with open(contig_fasta_path, 'w') as empty_file:
                 empty_file.write("")
-            raw_size = 0
-        contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path), raw_size)
+            contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path), 0)
 
     return contig_fa_dict, contig_size_dict
 
