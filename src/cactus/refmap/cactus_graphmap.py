@@ -18,7 +18,7 @@ import shutil
 from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, fasta_raw_size
 from cactus.shared.common import GZIP_COMPRESS_BYTES_PER_SEC
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
@@ -853,11 +853,11 @@ def rehome_batches(seq_id_map, max_bytes=PAF_UNALIGN_REHOME_BATCH_BYTES):
     batches = [{}]
     batch_bytes = 0
     for event, fa_id in sorted((e, f) for e, f in seq_id_map.items() if f):
-        if batches[-1] and batch_bytes + fa_id.size > max_bytes:
+        if batches[-1] and batch_bytes + fasta_raw_size(fa_id) > max_bytes:
             batches.append({})
             batch_bytes = 0
         batches[-1][event] = fa_id
-        batch_bytes += fa_id.size
+        batch_bytes += fasta_raw_size(fa_id)
     return batches
 
 def split_paf_lines_by_event(paf_path, out_paths, batch_of):
@@ -951,7 +951,7 @@ def filter_paf_unalign_sized(job, paf_id, opts, rehome_inputs=None, rehome_cores
     gfa_id, seq_id_map = rehome_inputs
     batches = rehome_batches(seq_id_map)
     if len(batches) == 1:
-        rehome_bytes = gfa_id.size + sum(fa_id.size for fa_id in batches[0].values())
+        rehome_bytes = gfa_id.size + sum(fasta_raw_size(fa_id) for fa_id in batches[0].values())
         return job.addChildJobFn(filter_paf_unalign, paf_id, opts, (gfa_id, batches[0]),
                                  **filter_paf_unalign_resources(paf_id.size, rehome_bytes, rehome_cores)).rv()
     split_job = job.addChildJobFn(split_paf_by_event, paf_id, [sorted(batch) for batch in batches],
@@ -966,7 +966,7 @@ def filter_paf_unalign_batches(job, batch_paf_ids, opts, gfa_id, batches, rehome
     then the outputs concatenated in batch order """
     out_paf_ids = {}
     for i, (batch_paf_id, batch) in enumerate(zip(batch_paf_ids, batches)):
-        rehome_bytes = gfa_id.size + sum(fa_id.size for fa_id in batch.values())
+        rehome_bytes = gfa_id.size + sum(fasta_raw_size(fa_id) for fa_id in batch.values())
         out_paf_ids[i] = job.addChildJobFn(filter_paf_unalign, batch_paf_id, opts, (gfa_id, batch),
                                            log_prefix='batch {} of {}: '.format(i + 1, len(batches)),
                                            **filter_paf_unalign_resources(batch_paf_id.size, rehome_bytes, rehome_cores)).rv()
@@ -1106,7 +1106,9 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         reference = options.reference if type(options.reference) is str else options.reference[0]
         genome_names.add(reference)
     for event, fa_id in fa_id_map.items():
-        mem = 72*fa_id.size + gfa_coefficient*gfa_id.size
+        # the fasta's size uncompressed (it is decompressed locally if it isn't: read_fasta_uncompressed)
+        fa_size = fasta_raw_size(fa_id)
+        mem = 72*fa_size + gfa_coefficient*gfa_id.size
         event_name = event
         if options.batch:
             # the memory heuristc seems to drastically underestimate some chromosomes in batch mode...
@@ -1118,7 +1120,7 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
             # only fetched when left-aligning, which needs it to produce what mapping would
             gaf_shard_id = in_gaf_map[event]
             la_fa_id = fa_id if left_align else None
-            la_bytes = fa_id.size + gfa_id.size if left_align else 0
+            la_bytes = fa_size + gfa_id.size if left_align else 0
             map_job = top_job.addChildJobFn(translate_gaf_one, config, event_name, gaf_shard_id, gfa_id, genome_names,
                                             fa_file_id=la_fa_id, reference=reference,
                                             disk=12*gaf_shard_id.size + 2*gfa_id.size + la_bytes,
@@ -1128,10 +1130,10 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         else:
             map_job = top_job.addChildJobFn(minigraph_map_one, config, event_name, fa_id, gfa_id, scores_id=scores_id,
                                             gaf_only=gaf_only, reference=reference,
-                                            cores=mg_cores, disk=5*fa_id.size + (2 if left_align and not gaf_only else 1)*gfa_id.size,
+                                            cores=mg_cores, disk=5*fa_size + (2 if left_align and not gaf_only else 1)*gfa_id.size,
                                             memory=cactus_clamp_memory(mem),
-                                            walltime=cactus_walltime(MINIGRAPH_MAP_SECS + MINIGRAPH_MAP_SECS_PER_GB * fa_id.size / 1e9,
-                                                                     io_bytes=2*fa_id.size + gfa_id.size))
+                                            walltime=cactus_walltime(MINIGRAPH_MAP_SECS + MINIGRAPH_MAP_SECS_PER_GB * fa_size / 1e9,
+                                                                     io_bytes=2*fa_size + gfa_id.size))
         gaf_id_map[event] = map_job.rv(0)
         paf_id_map[event] = map_job.rv(1)
         if exact_filter:
@@ -1310,6 +1312,19 @@ def gaf_to_pansn(gaf_path, out_path):
         for line in in_file:
             out_file.write(gaf_pansn_re.sub(lambda m: m.group(1) + event_to_pansn_prefix(m.group(2)) + '#', line))
 
+def read_fasta_uncompressed(job, fa_id, fa_path):
+    """ read fa_id, a fasta, to fa_path, and return the path of it uncompressed: fa_path, or beside it if it
+    was gzipped.  a fasta that has been through sanitize_fasta_headers is not, but the per-chromosome
+    fastas of the --mgSplit second pass skip it, and are as the split wrote them.  for the steps that read
+    fasta as plain text: paffy left_align and cactus_softmask2hardmask """
+    job.fileStore.readGlobalFile(fa_id, fa_path)
+    with open(fa_path, 'rb') as fa_file:
+        if fa_file.read(2) != b'\x1f\x8b':
+            return fa_path
+    raw_fa_path = fa_path + '.raw.fa'
+    cactus_call(parameters=['gzip', '-dc', fa_path], outfile=raw_fa_path)
+    return raw_fa_path
+
 def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_id=None, gaf_only=False, reference=None):
     """ Run minigraph to map a Fasta file to a GFA graph, producing a GAF output.  scores_id is a
     trained scoring model to derive minigraph's base-alignment penalties from.  gaf_only returns
@@ -1324,7 +1339,7 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
     gaf_path = os.path.join(work_dir, "{}.gaf".format(event_name))
     
     job.fileStore.readGlobalFile(gfa_file_id, gfa_path)
-    job.fileStore.readGlobalFile(fa_file_id, fa_path)
+    fa_path = read_fasta_uncompressed(job, fa_file_id, fa_path)
 
     # parse options from the config
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
@@ -1450,8 +1465,7 @@ def translate_gaf_one(job, config, event_name, gaf_file_id, gfa_file_id, genome_
 
     fa_path = None
     if fa_file_id:
-        fa_path = os.path.join(work_dir, "{}.fa".format(event_name))
-        job.fileStore.readGlobalFile(fa_file_id, fa_path)
+        fa_path = read_fasta_uncompressed(job, fa_file_id, os.path.join(work_dir, "{}.fa".format(event_name)))
 
     # the reused GAF is published back (PanSN in, PanSN out, unchanged), so a run that extends a
     # pangenome can itself be extended
@@ -1737,11 +1751,11 @@ def self_align_all(job, config, seq_id_map, reference, collapse_mode):
     paf_dict = {}
     for event in events:
         collapse_job = root_job.addChildJobFn(self_align, config, event, seq_id_map[event],
-                                              disk=4*seq_id_map[event].size,
-                                              memory=4*seq_id_map[event].size,
+                                              disk=4*fasta_raw_size(seq_id_map[event]),
+                                              memory=4*fasta_raw_size(seq_id_map[event]),
                                               cores=mg_cores,
-                                              walltime=cactus_walltime(600 + SELF_ALIGN_SECS_PER_GB * seq_id_map[event].size / 1e9,
-                                                                       io_bytes=2*seq_id_map[event].size))
+                                              walltime=cactus_walltime(600 + SELF_ALIGN_SECS_PER_GB * fasta_raw_size(seq_id_map[event]) / 1e9,
+                                                                       io_bytes=2*fasta_raw_size(seq_id_map[event])))
         paf_dict[event] = collapse_job.rv()
 
     # every input here is a promise, so the merge is sized the same way the mapping merges are: by

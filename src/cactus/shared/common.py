@@ -37,6 +37,7 @@ from datetime import datetime
 from toil.statsAndLogging import logger
 from toil.common import Toil
 from toil.job import Job
+from toil.fileStores import FileID
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.humanize import bytes2human, human2bytes
 from toil.lib.threading import cpu_count
@@ -374,6 +375,24 @@ def batch_by_size(names, sizes, max_bytes):
         batches[-1].append(name)
         batch_bytes += size
     return batches
+
+class FastaFileID(FileID):
+    """ the FileID of a fasta stored compressed, carrying the size it has uncompressed (raw_size) as well as the size
+    it is stored at (size, which is what Toil goes by).  the pipeline's resource estimates, and the choices it makes
+    by size (which genomes to train a scoring model on, for one), were set on uncompressed fasta, which the size of a
+    compressed one can't tell them.  like any FileID, it survives the pickling of job arguments and promises """
+    def __init__(self, fileStoreID, size, executable=False, raw_size=None):
+        super().__init__(fileStoreID, size, executable)
+        self.raw_size = size if raw_size is None else raw_size
+
+    @classmethod
+    def with_raw_size(cls, file_id, raw_size):
+        """ file_id, carrying raw_size """
+        return cls(str(file_id), file_id.size, file_id.executable, raw_size)
+
+def fasta_raw_size(file_id):
+    """ the size of a fasta file id uncompressed: what a FastaFileID carries, or the size of any other """
+    return getattr(file_id, 'raw_size', file_id.size)
 
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser

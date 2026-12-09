@@ -17,7 +17,7 @@ from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, FastaFileID
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, catFiles, pangenome_file_name, pangenome_seqfile_name
@@ -1260,7 +1260,8 @@ def split_fas(job, seq_id_map, seq_name_map, split_id_map, event_contigs):
 def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
     """ Use samtools turn on fasta into one for each bin in out_bins.  contigs is this event's (contig, bin,
     size bin) list from split_gfa(), in the order each bin is to be written.  Returns each bin's fasta (empty if
-    the event has nothing in it) and the bases in each size bin the event has contigs in """
+    the event has nothing in it), as a FastaFileID that carries its size uncompressed, and the bases in each size
+    bin the event has contigs in """
 
     # download the fasta
     work_dir = job.fileStore.getLocalTempDir()
@@ -1295,15 +1296,23 @@ def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
             with open(faidx_input_path, 'w') as clean_file:
                 for contig in bin_contigs[out_bin]:
                     clean_file.write('{}\n'.format(contig))
-            cmd = [['samtools', 'faidx', fa_path, '--region-file', faidx_input_path]]
+            # written out uncompressed first, if only to measure it: the --mgSplit second pass reads these as they
+            # are, without the sanitize_fasta_headers pass that would have decompressed them, and sizes its jobs
+            # and choices by the size they have uncompressed
+            raw_fasta_path = contig_fasta_path + '.raw' if is_gz else contig_fasta_path
+            cactus_call(parameters=['samtools', 'faidx', fa_path, '--region-file', faidx_input_path],
+                        outfile=raw_fasta_path)
+            raw_size = os.path.getsize(raw_fasta_path)
             if is_gz:
-                cmd.append(['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores)])
-            cactus_call(parameters=cmd, outfile=contig_fasta_path)
+                cactus_call(parameters=['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores), '-c',
+                                        raw_fasta_path], outfile=contig_fasta_path)
+                os.remove(raw_fasta_path)
         else:
             # TODO: review how cases like this are handled
             with open(contig_fasta_path, 'w') as empty_file:
                 empty_file.write("")
-        contig_fa_dict[out_bin] = job.fileStore.writeGlobalFile(contig_fasta_path)
+            raw_size = 0
+        contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path), raw_size)
 
     return contig_fa_dict, contig_size_dict
 
