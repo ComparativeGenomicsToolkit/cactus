@@ -566,6 +566,35 @@ class TestCase(unittest.TestCase):
         with unittest.mock.patch.object(cactus_hspz, 'LASTZ_MAX_SEQUENCE', 50000):
             self.assertEqual(cactus_hspz.lastz_memory(target, query, opts), int(1.1 * (50000 + 17000)) + 2**27)
 
+    def test_lastz_cores(self):
+        """ Without --lastzCores, hspZ's lastz jobs get 16 cores, or fewer if --maxCores or the machine has fewer;
+        KegAlign still needs it on a cluster, and takes a whole single machine without it """
+        from argparse import Namespace
+        from cactus.shared.common import cactusRootPath
+        from cactus.shared.configWrapper import ConfigWrapper, HSPZ_LASTZ_CORES
+        def cores(aligner='hspz', batch='slurm', lastz_cores=None, max_cores=None, cpus=64):
+            config = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+            config.find('blast').attrib['gpuAligner'] = aligner
+            options = Namespace(gpu='1', fastga=False, batchSystem=batch, lastzCores=lastz_cores, lastzMemory=None,
+                                maxCores=max_cores)
+            with unittest.mock.patch('cactus.shared.configWrapper.cactus_cpu_count', return_value=cpus):
+                ConfigWrapper(config).initLastz(options)
+            masker = [n for n in config.findall('preprocessor') if n.attrib.get('preprocessJob') == 'lastzRepeatMask'][0]
+            return config.find('blast').attrib.get('cpu'), masker.attrib.get('cpu')
+        self.assertEqual(HSPZ_LASTZ_CORES, 16)
+        # the masker, which runs KegAlign, gets nothing it did not before
+        self.assertEqual(cores(), ('16', None))
+        self.assertEqual(cores(max_cores=8), ('8', None))
+        self.assertEqual(cores(max_cores=sys.maxsize), ('16', None))
+        self.assertEqual(cores(lastz_cores=32), ('32', '32'))
+        self.assertEqual(cores(batch='single_machine'), ('16', '64'))
+        self.assertEqual(cores(batch='single_machine', cpus=6), ('6', '6'))
+        self.assertEqual(cores(batch='single_machine', max_cores=12), ('12', '12'))
+        self.assertEqual(cores(aligner='kegalign', batch='single_machine'), ('64', '64'))
+        self.assertEqual(cores(aligner='kegalign', lastz_cores=32), ('32', '32'))
+        with self.assertRaisesRegex(RuntimeError, '--lastzCores must be used with --gpu and KegAlign'):
+            cores(aligner='kegalign')
+
     def test_docker_gpus(self):
         """ A GPU job in Docker has the GPUs the batch system gave it """
         from cactus.shared.common import dockerCommand
