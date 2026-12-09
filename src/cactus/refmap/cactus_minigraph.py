@@ -18,7 +18,7 @@ from operator import itemgetter
 import gzip
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, batch_by_size
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
 from cactus.shared.common import cactusRootPath
 from cactus.shared.common import normalize_pangenome_name, resolve_pangenome_name, pangenome_name_sample
@@ -1199,6 +1199,11 @@ MASH_SKETCH_BYTES_PER_SEC = 1e7
 # Budgeting those two at ~2e7 and ~2e8 B/s respectively lands the whole job here.
 MASH_DIST_BYTES_PER_SEC = 3e6
 
+# The most query fasta, in bytes, one mash_dist job takes on.  A whole-genome sample is bigger than this on
+# its own, so each still gets a job, while the haplotypes of a per-chromosome graph (~1.3e8 bytes each, in
+# HPRC) go ~15 to a job.  HPRC v2.1 ran those as 10,920 jobs of ~11 s, which took 68 min on Slurm.
+MASH_DIST_BATCH_BYTES = 2e9
+
 def match_gfa_compression(job, gfa_id, pansn_gfa_id, in_path, out_path):
     """ re-emit an unchanged seed graph at the compression its output path asks for.
 
@@ -1265,12 +1270,15 @@ def sort_minigraph_input_with_mash(job, options, config_node, seq_id_map, seq_or
 
     # list of dictionary (promises) that map genome name to mash distance output
     dist_maps = []
-    for sample, names in seq_by_sample.items():
-        sample_bytes = sum(seq_id_map[x].size for x in names)
-        dist_map = dist_root_job.addChildJobFn(mash_dist, names, seq_order[0], seq_id_map, ref_sketch_id,
-                                               disk = 2 * sample_bytes + ref_bytes,
-                                               walltime=cactus_walltime(sample_bytes / MASH_DIST_BYTES_PER_SEC,
-                                                                        io_bytes=sample_bytes)).rv()
+    samples = list(seq_by_sample.values())
+    sample_bytes = [sum(seq_id_map[x].size for x in names) for names in samples]
+    for batch in batch_by_size(range(len(samples)), sample_bytes, MASH_DIST_BATCH_BYTES):
+        batch_bytes = sum(sample_bytes[i] for i in batch)
+        dist_map = dist_root_job.addChildJobFn(mash_dist, [samples[i] for i in batch], seq_order[0], seq_id_map,
+                                               ref_sketch_id,
+                                               disk = 2 * batch_bytes + ref_bytes,
+                                               walltime=cactus_walltime(batch_bytes / MASH_DIST_BYTES_PER_SEC,
+                                                                        io_bytes=batch_bytes)).rv()
         dist_maps.append(dist_map)
             
     return dist_root_job.addFollowOnJobFn(mash_distance_order, options, config_node, seq_order, dist_maps, trim_ref,
@@ -1286,45 +1294,47 @@ def mash_sketch(job, ref_seq, seq_id_map):
 
     return job.fileStore.writeGlobalFile(ref_path + '.msh')
     
-def mash_dist(job, query_seqs, ref_seq, seq_id_map, ref_sketch_id):
-    """ get the mash distance
+def mash_dist(job, samples, ref_seq, seq_id_map, ref_sketch_id):
+    """ get the mash distances of a batch of samples, each a list of genome names
     returns a map from genome name to -> (sample distance, distance, size)
     where sample_distance is the concatentation of all sequences from the same sample (ie HG002#1 and HG002#2)
     """
     work_dir = job.fileStore.getLocalTempDir()
     ref_sketch_path = os.path.join(ref_seq + '.fa.msh')
-    query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
     job.fileStore.readGlobalFile(ref_sketch_id, ref_sketch_path)
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
 
     def parse_mash_output(mash_output):
         return float(mash_output.strip().split()[2])
 
     output_dist_map = {}
-    
-    # make the concatenated distance
-    cat_mash_dist = None
-    if len(query_seqs) > 1:        
-        cat_path = query_paths[0] + '.cat'
-        catFiles(query_paths, cat_path)
-        cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
-        cat_mash_dist = parse_mash_output(cat_mash_output)
-        # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
-        cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
 
-    # make the individual distance
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
-        dist = parse_mash_output(mash_output)
-        sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
-        size = sum([len(r.seq) for r in SeqIO.parse(query_path, 'fasta')])
-        output_dist_map[query_seq] = (sample_dist, dist, size)
-        log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
-        if cat_mash_dist is not None:
-            log_msg += ' sample distance = {}'.format(cat_mash_dist)
-        RealtimeLogger.info(log_msg)
-        
+    for query_seqs in samples:
+        query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
+
+        # make the concatenated distance
+        cat_mash_dist = None
+        if len(query_seqs) > 1:
+            cat_path = query_paths[0] + '.cat'
+            catFiles(query_paths, cat_path)
+            cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
+            cat_mash_dist = parse_mash_output(cat_mash_output)
+            # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
+            cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
+
+        # make the individual distance
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
+            dist = parse_mash_output(mash_output)
+            sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
+            size = sum([len(r.seq) for r in SeqIO.parse(query_path, 'fasta')])
+            output_dist_map[query_seq] = (sample_dist, dist, size)
+            log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
+            if cat_mash_dist is not None:
+                log_msg += ' sample distance = {}'.format(cat_mash_dist)
+            RealtimeLogger.info(log_msg)
+
     return output_dist_map
     
 def mash_distance_order(job, options, config_node, seq_order, mash_output_maps, trim_ref=False):

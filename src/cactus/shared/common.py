@@ -357,6 +357,24 @@ def cactus_walltime(seconds=WALLTIME_COORDINATION, io_bytes=0):
         estimate = min(estimate, max_walltime)
     return int(math.ceil(estimate))
 
+def batch_by_size(names, sizes, max_bytes):
+    """ split names, in order, into consecutive batches whose sizes add up to at most max_bytes.  a name
+    bigger than max_bytes gets a batch to itself.
+
+    for handing many small inputs to a few jobs rather than one job each.  every job is a trip through the
+    batch system, so a fan-out of jobs that each do a few seconds of work is paced by how fast they can be
+    scheduled rather than by the work: in the HPRC v2.1 run (Slurm, 465 haplotypes), sanitizing every
+    chromosome of every haplotype took 89 min as ~11k jobs of 9 s each """
+    batches = []
+    batch_bytes = 0
+    for name, size in zip(names, sizes):
+        if not batches or batch_bytes + size > max_bytes:
+            batches.append([])
+            batch_bytes = 0
+        batches[-1].append(name)
+        batch_bytes += size
+    return batches
+
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser
     (Job.Runner.getDefaultArgumentParser).  Call this right after creating the parser. """

@@ -481,14 +481,17 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
         in_gaf_map = split_gaf_job.rv()
 
     zipped_gfa = options.minigraphGFA.endswith('.gz')
+    fa_job = None
     if options.outputFasta:
-        # convert GFA to fasta
+        # convert GFA to fasta.  nothing in this workflow reads it, so it runs alongside the mapping (it is
+        # made a child of paf_job below) rather than holding it up as a child of root_job would: on the
+        # HPRC v2.1 reference-only graph it took 9 min to the 47 s of the unzip the mapping does wait on
         scale = 5 if zipped_gfa else 1
         # gfatools barely scales with GFA size -- 199s on the whole-panel GFA against a 239s worst
         # case per chromosome -- so a flat compute term plus the staging is the honest shape
-        fa_job = root_job.addChildJobFn(make_minigraph_fasta, gfa_id, options.outputFasta, graph_event,
-                                        disk=scale*2*gfa_id_size, memory=cactus_clamp_memory(2*scale*gfa_id_size),
-                                        walltime=cactus_walltime(300, io_bytes=2*gfa_id_size))
+        fa_job = Job.wrapJobFn(make_minigraph_fasta, gfa_id, options.outputFasta, graph_event,
+                               disk=scale*2*gfa_id_size, memory=cactus_clamp_memory(2*scale*gfa_id_size),
+                               walltime=cactus_walltime(300, io_bytes=2*gfa_id_size))
         fa_id = fa_job.rv()
 
     if zipped_gfa:
@@ -519,6 +522,8 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
     paf_job = Job.wrapJobFn(minigraph_map_all, options, config, gfa_id, seq_id_map, graph_event, in_gaf_map,
                             scores_id=scores_id, walltime=cactus_walltime())
     root_job.addFollowOn(paf_job)
+    if fa_job:
+        paf_job.addChild(fa_job)
 
     collapse_paf_id = ref_collapse_paf_id
     if options.reference:
