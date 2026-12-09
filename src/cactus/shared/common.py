@@ -1020,6 +1020,18 @@ def prepareWorkDir(work_dir, parameters):
         parameters = [adjustPath(par, work_dir) for par in parameters]
     return work_dir, parameters
 
+# shlex.quote's safe set leaves out '#', so every PanSN file name (HG02257#2.fa) got quoted, and
+# with CACTUS_LOG_MEMORY the whole bash -c script is quoted again around it, which logs each one as
+# '"'"'HG02257#2.fa'"'"'.  '#' only starts a comment at the beginning of a word, so leave it bare
+# anywhere else
+_shell_unsafe = re.compile(r'[^\w@%+=:,./#-]', re.ASCII)
+
+def shell_quote(s):
+    """ shlex.quote, but without quoting a '#' that is not the first character """
+    if s and not s.startswith('#') and _shell_unsafe.search(s) is None:
+        return s
+    return shlex.quote(s)
+
 def cactus_call(tool=None,
                 work_dir=None,
                 parameters=None,
@@ -1056,7 +1068,7 @@ def cactus_call(tool=None,
     if (len(parameters) > 0) and isinstance(parameters[0], list):
         # We have a list of lists, which is the convention for commands piped into one another.
         flattened = [i for sublist in parameters for i in sublist]
-        chain_params = [' '.join(p) for p in [list(map(shlex.quote, q)) for q in parameters]]
+        chain_params = [' '.join(map(shell_quote, q)) for q in parameters]
         parameters = ['bash', '-c', 'set -eo pipefail && ' + ' | '.join(chain_params)]
         if mode == "docker":
             # We want to shell into bash directly rather than going
@@ -1134,7 +1146,7 @@ def cactus_call(tool=None,
     if time_v:
         if not shell:
             shell = True
-            call = ' '.join(shlex.quote(t) for t in call)
+            call = ' '.join(shell_quote(t) for t in call)
         call = '/usr/bin/time -f "CACTUS-LOGGED-MEMORY-IN-KB: %M" {}'.format(call)
 
     # optionally pipe stderr (but only if realtime logging enabled)

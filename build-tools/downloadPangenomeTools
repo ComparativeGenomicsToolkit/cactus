@@ -350,7 +350,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/hal2vg.git
 cd hal2vg
-git checkout 5793ee87a4bc7d3124c50cac7f3b859c016707b6
+git checkout 00bf56b9d8a2fbbf13f8c3c4ce8441861f262f9a
 git submodule update --init --recursive
 # makeBinRelease and the Dockerfile set ENABLE_PHYLOP, ENABLE_UDC and KENTSRC for cactus's own
 # hal, whose phast and kent sit beside it.  hal2vg builds a second hal with neither, so those
@@ -420,7 +420,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout e9e6cb1cac4b43c20e8c5cc68159cf521a2f0490
+git checkout 1b5b200c2d59bcc33c61afe03b4643289f6f1437
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then

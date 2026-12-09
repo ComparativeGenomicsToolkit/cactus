@@ -26,7 +26,6 @@ from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_o
 from cactus.shared.common import cactus_call
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
 from cactus.shared.common import unzip_gz, write_s3
-from cactus.shared.common import get_faidx_subpath_rename_cmd
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import clean_jobstore_files
 from cactus.shared.version import cactus_commit
@@ -199,9 +198,9 @@ def cactus_graphmap_split(options):
         export_split_data(toil, wf_output[0], wf_output[1], wf_output[2], wf_output[3], options.outDir, config)
 
 # Seconds per GB of GFA-plus-PAF for rgfa-split: 1220s to split the 8.3 GiB GFA and 34.4 GiB PAF
-# of the HPRC v2.0 whole panel, ie ~27 s/GB, with the per-chromosome sed renames that follow adding
-# ~130s more.  This is the heaviest job in cactus-graphmap-split, and separate_ref_contigs runs the
-# same binary on the same kind of input.
+# of the HPRC v2.0 whole panel, ie ~27 s/GB, with a pass over the per-chromosome PAFs that followed it
+# (since dropped) adding ~130s more.  This is the heaviest job in cactus-graphmap-split, and
+# separate_ref_contigs runs the same binary on the same kind of input.
 RGFA_SPLIT_SECS_PER_GB = 32
 
 def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_id, gfa_path, paf_id, paf_path, sanitize=True,
@@ -305,18 +304,15 @@ def graphmap_split_workflow(job, options, config, seq_id_map, seq_name_map, gfa_
                                                                        io_bytes=2 * (gfa_size + paf_size)))
 
     # use the output of the above splitting to do the fasta splitting
-    split_fas_job = split_gfa_job.addFollowOnJobFn(split_fas, seq_id_map, seq_name_map, split_gfa_job.rv(0), walltime=cactus_walltime())
+    split_fas_job = split_gfa_job.addFollowOnJobFn(split_fas, seq_id_map, seq_name_map, split_gfa_job.rv(0), split_gfa_job.rv(2),
+                                                   walltime=cactus_walltime())
 
     # gather everythign up into a table
-    gather_fas_job = split_fas_job.addFollowOnJobFn(gather_fas, split_gfa_job.rv(0), split_fas_job.rv(0), split_fas_job.rv(1), walltime=cactus_walltime())
-
-    # lump "other" contigs together into one file (to make fewer align jobs downstream)
-    bin_other_job = gather_fas_job.addFollowOnJobFn(bin_other_contigs, config, ref_contigs, options.otherContig, gather_fas_job.rv(0),
-                                                    disk=(gfa_size + paf_size) * 2,
-                                                    walltime=cactus_walltime(0, io_bytes=(gfa_size + paf_size) * 2))
+    gather_fas_job = split_fas_job.addFollowOnJobFn(gather_fas, split_gfa_job.rv(0), split_fas_job.rv(0), split_fas_job.rv(1),
+                                                    split_gfa_job.rv(3), walltime=cactus_walltime())
 
     # return all the files, as well as the 2 split logs
-    return (seq_name_map, bin_other_job.rv(), split_gfa_job.rv(1), gather_fas_job.rv(1))
+    return (seq_name_map, gather_fas_job.rv(0), split_gfa_job.rv(1), gather_fas_job.rv(1))
 
 def detect_ref_contigs(job, config, options, seq_id_map):
     """ automatically determine --refContigs from the data """
@@ -429,16 +425,22 @@ def get_split_specificity_opts(config):
 
 def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference_event, mask_bed_id, kmer_bins=None):
     """ Use rgfa-split to divide a GFA and PAF into chromosomes.  The GFA must be in minigraph RGFA output using
-    the desired reference.  kmer_bins (from kmer_bin_workflow()) are contigs binned without the PAF, which are
-    added to rgfa-split's bins (see add_kmer_bins()) """
+    the desired reference.  With ref_contigs and other_contig, the bins of the reference contigs not in ref_contigs
+    are lumped into one named other_contig.  kmer_bins (from kmer_bin_workflow()) are contigs binned without the
+    PAF, which are added to rgfa-split's bins (see add_kmer_bins())
+
+    Returns (bin -> {'gfa', 'paf'} ids, log id, event -> [(contig, bin, size bin)], size bins), where each event's
+    list is the contigs it has in each bin, in the order they are to be written, and a contig's size bin is the
+    rgfa-split bin it came from, which is the bin it goes to unless that was lumped into other_contig.  The size
+    bins are all of rgfa-split's, in order: the rows of the contig size table """
 
     if not paf_ids:
         # we can bypass when, ex, doing second pass on ambiguous sequences but not are present
-        return [None, None]
+        return [None, None, None, None]
 
     if not gfa_id and not getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_split"), "remap", typeFn=bool, default=False):
         # also bypass if remapping is off in the config (we know it's the second pass because gfa_id is None)
-        return [None, None]
+        return [None, None, None, None]
     
     work_dir = job.fileStore.getLocalTempDir()
     gfa_path = os.path.join(work_dir, "mg.gfa")
@@ -490,7 +492,7 @@ def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference
             cmd += remap_opts.split(' ')
     if not other_contig:
         # we use this option only when subsetting to given ref contigs *without* using the "other"
-        # option.  otherwise, we rely on bin_other_contigs here in python to do the job
+        # option.  otherwise, the bins of the other contigs are lumped together below, in python
         for contig in ref_contigs:
             cmd += ['-c', contig]
             # hack in to make sure we deal with gfas with/without prexixes
@@ -505,30 +507,58 @@ def split_gfa(job, config, gfa_id, paf_ids, ref_contigs, other_contig, reference
     if kmer_bins:
         add_kmer_bins(job, work_dir, os.path.basename(out_prefix), kmer_bins, log_path)
 
-    output_id_map = {}
+    # the files of each bin rgfa-split wrote, in the order of their names.  rgfa-split writes tabs, so its PAFs
+    # go out as they are
+    bin_paths = {}
     for out_name in sorted(os.listdir(work_dir)):
         file_name, ext = os.path.splitext(out_name)
         if file_name.startswith(os.path.basename(out_prefix)) and ext in [".gfa", ".paf", ".fa_contigs"] and \
            os.path.isfile(os.path.join(work_dir, file_name + ".fa_contigs")):
-            name = file_name[len(os.path.basename(out_prefix)):]
-
             # don't leave unique identifier in names
-            if name.startswith('id=') and name.find('|') > 3:
-                name=name[name.find('|') + 1:]
+            name = strip_event_prefix(file_name[len(os.path.basename(out_prefix)):])
+            if name not in bin_paths:
+                bin_paths[name] = {}
+            bin_paths[name][ext[1:]] = os.path.join(work_dir, out_name)
+    size_bins = list(bin_paths.keys())
 
-            if name not in output_id_map:
-                output_id_map[name] = {}
-            if ext == '.paf':
-                # spaces become tabs.  This used to be sed -i, with the subpath rename of
-                # get_faidx_subpath_rename_cmd(), which never matched; GNU sed's -i and \t do not work on Mac.
-                paf_path = os.path.join(work_dir, out_name)
-                with open(paf_path, 'r') as paf_file, open(paf_path + '.tabs', 'w') as tab_file:
-                    for line in paf_file:
-                        tab_file.write(line.replace(' ', '\t'))
-                os.replace(paf_path + '.tabs', paf_path)
-            output_id_map[name][ext[1:]] = job.fileStore.writeGlobalFile(os.path.join(work_dir, out_name))
-            
-    return output_id_map, job.fileStore.writeGlobalFile(log_path)
+    # the rgfa-split bins that make up each output bin: their own, but for the other contigs, which are lumped
+    # into one, after the rest, to make fewer align jobs downstream.  That is done here rather than with rgfa-split's
+    # -o, so that these contigs don't glom together into components: the output is the same as if they were kept
+    # in separate files
+    bin_members = {name : [name] for name in bin_paths}
+    if ref_contigs and other_contig:
+        ref_contig_set = set(ref_contigs)
+        other_bins = [name for name in bin_paths if name not in ref_contig_set and name != amb_name]
+        if other_bins:
+            for name in other_bins:
+                del bin_members[name]
+            bin_members[other_contig] = other_bins
+
+    output_id_map = {}
+    for out_bin, members in bin_members.items():
+        output_id_map[out_bin] = {}
+        for ext in ['gfa', 'paf']:
+            paths = [bin_paths[name][ext] for name in members if ext in bin_paths[name]]
+            if not paths:
+                continue
+            if members != [out_bin]:
+                out_path = os.path.join(work_dir, 'lumped_{}.{}'.format(len(output_id_map), ext))
+                cat_paths(paths, out_path)
+                paths = [out_path]
+            output_id_map[out_bin][ext] = job.fileStore.writeGlobalFile(paths[0])
+
+    # each event's contigs, in the order rgfa-split listed them, for split_fa_into_contigs(): it gets only its own,
+    # rather than reading every list, which would be every contig of every genome for each genome
+    event_contigs = {}
+    for out_bin, members in bin_members.items():
+        for name in members:
+            with open(bin_paths[name]['fa_contigs'], 'r') as list_file:
+                for line in list_file:
+                    contig = line.strip()
+                    if contig.startswith('id=') and contig.find('|') > 3:
+                        event_contigs.setdefault(contig[3:contig.find('|')], []).append((contig, out_bin, name))
+
+    return output_id_map, job.fileStore.writeGlobalFile(log_path), event_contigs, size_bins
 
 # rgfa-bin, measured on the HPRC v1.1 and dec7 panels against CHM13 on 32 threads: building the
 # k-mer index of the reference takes 28 s (most of it reading the gzipped reference) and binning a
@@ -1326,23 +1356,23 @@ def separate_ref_contigs(job, config, chrom, gfa_id, gm_result, reference_event,
     return (job.fileStore.writeGlobalFile(separated_paf_path), out_fa_id) + tuple(gm_result[2:]) + \
         (job.fileStore.writeGlobalFile(log_path),) + ((pansn_gfa_id,) if whole_genome_ref else ())
 
-# Seconds per reference contig for split_fa_into_contigs.  The contig count is the driver rather
-# than the fasta size because each contig costs its own faidx and bgzip, and <graphmap_split
-# maxRefContigs> defaults to 128 -- five times the human case.
-#
-# Re-measured by grouping every timed command in the two HPRC v2.1 runs by the job work directory
-# it ran in: 459 jobs per run, ~50 commands each, summing to a p99 of 646 s (sep16) and 604 s
-# (sep17) against a worst of 654 s, over a 196-contig GRCh38 split.  That is 3 s/contig at the
-# p99, which is the convention WALLTIME_FACTOR's comment sets for these constants.  The earlier
-# 13 s/contig came from grouping by a 23-26 contig split, where the per-job fixed cost is spread
-# over a fifth as many contigs and so lands in the slope.
-#
-# The difference is worth the re-fit because of how many of these there are: at 15 all 459 asked
-# 2.1 h each, and at 3 they ask 37 min, which is the side of the one-hour partition they belong on.
-SPLIT_FA_SECS_PER_REF_CONTIG = 3
+# The bgzip level of the per-chromosome fastas split_fa_into_contigs writes when the input was compressed.  They
+# are read once, by the next step, and are compressed for the copies exported to chrom-subproblems in between.
+# Extracting a 3.08 GB HPRC haplotype on one core of a cluster node:
+#   level            1      2      3      4      default (6)
+#   seconds         61     73     98    132    250
+#   MB             965    939    856    809    804
+SPLIT_FA_BGZIP_LEVEL = 3
 
-def split_fas(job, seq_id_map, seq_name_map, split_id_map):
-    """ Use samtools to split a bunch of fasta files into reference contigs, using the output of rgfa-split as a guide"""
+# Seconds per GB of fasta for split_fa_into_contigs, which indexes the fasta and writes each bin's contigs out.
+# The cost is the compression, so it scales with the fasta rather than the bins.  On the node above, indexing
+# took 14 s, and the nodes of the HPRC v2.1 runs ran the default level 2.1x slower (~520 s per haplotype), so
+# ~235 s, or 75 s/GB
+SPLIT_FA_SECS_PER_GB = 75
+
+def split_fas(job, seq_id_map, seq_name_map, split_id_map, event_contigs):
+    """ Use samtools to split a bunch of fasta files into reference contigs, using the output of rgfa-split as a
+    guide: event_contigs, from split_gfa() """
 
     if (seq_id_map, split_id_map) == (None, None):
         return None
@@ -1355,24 +1385,26 @@ def split_fas(job, seq_id_map, seq_name_map, split_id_map):
     # map event name to dict of contig sizes ex fa_contigs["CHM13"]["chr13"] = N
     # where N is total number of fasta bases
     fa_contig_sizes = {}
-    
+
     # we do each fasta in parallel
+    out_bins = list(split_id_map.keys())
     for event, fa_id in seq_id_map.items():
         fa_path = seq_name_map[event]
         if fa_id.size:
-            split_job = root_job.addChildJobFn(split_fa_into_contigs, event, fa_id, fa_path, split_id_map,
-                                               strip_prefix=False, 
+            split_job = root_job.addChildJobFn(split_fa_into_contigs, event, fa_id, fa_path, out_bins,
+                                               event_contigs.get(event, []),
                                                disk=fa_id.size * 3,
-                                               walltime=cactus_walltime(60 + SPLIT_FA_SECS_PER_REF_CONTIG * len(split_id_map),
+                                               walltime=cactus_walltime(60 + SPLIT_FA_SECS_PER_GB * fa_id.size / 1e9,
                                                                         io_bytes=2*fa_id.size))
             fa_contigs[event] = split_job.rv(0)
             fa_contig_sizes[event] = split_job.rv(1)
 
     return fa_contigs, fa_contig_sizes
 
-def split_fa_into_contigs(job, event, fa_id, fa_name, split_id_map, strip_prefix=False):
-    """ Use samtools turn on fasta into one for each contig. this relies on the informatino in .fa_contigs
-    files made by rgfa-split """
+def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
+    """ Use samtools turn on fasta into one for each bin in out_bins.  contigs is this event's (contig, bin,
+    size bin) list from split_gfa(), in the order each bin is to be written.  Returns each bin's fasta (empty if
+    the event has nothing in it) and the bases in each size bin the event has contigs in """
 
     # download the fasta
     work_dir = job.fileStore.getLocalTempDir()
@@ -1380,55 +1412,49 @@ def split_fa_into_contigs(job, event, fa_id, fa_name, split_id_map, strip_prefix
     is_gz = fa_name.endswith(".gz")
     job.fileStore.readGlobalFile(fa_id, fa_path)
 
-    unique_id = 'id={}|'.format(event)
-                        
     contig_fa_dict = {}
     contig_size_dict = {}
 
-    for ref_contig in split_id_map.keys():
-        query_contig_list_id = split_id_map[ref_contig]['fa_contigs']
-        list_path = os.path.join(work_dir, '{}.fa_contigs'.format(ref_contig))
-        job.fileStore.readGlobalFile(query_contig_list_id, list_path)
-        faidx_input_path = os.path.join(work_dir, '{}.fa_contigs.clean'.format(ref_contig))
-        contig_count = 0
-        with open(list_path, 'r') as list_file, open(faidx_input_path, 'w') as clean_file:
-            for line in list_file:
-                query_contig = line.strip()
-                if query_contig.startswith(unique_id):
-                    if strip_prefix:
-                        query_contig = query_contig[len(unique_id):]                        
-                    clean_file.write('{}\n'.format(query_contig))
-                    contig_count += 1
-        contig_fasta_path = os.path.join(work_dir, '{}_{}.fa'.format(event, ref_contig))
-        if contig_count > 0:
-            cmd = [['samtools', 'faidx', fa_path, '--region-file', faidx_input_path]]
-            # transform chr1:10-15 (1-based inclusive) into chr1_sub_9_15 (0-based end open)
-            # this is a format that contains no special characters in order to make assembly hubs
-            # happy.  But it does require conversion going into vg which wants chr[9-15] and
-            # hal2vg is updated to do this autmatically
-            cmd.append(get_faidx_subpath_rename_cmd())
-            if is_gz:
-                cmd.append(['bgzip', '--threads', str(job.cores)])
-            cactus_call(parameters=cmd, outfile=contig_fasta_path)
+    bin_contigs = defaultdict(list)
+    for contig, out_bin, size_bin in contigs:
+        bin_contigs[out_bin].append(contig)
 
-            # now get the total sequence size
-            size_cmd = [['cat', contig_fasta_path], ['grep', '-v', '>'], ['wc'], ['awk', '{printf \"%f\", $3-$1}']]
+    if contigs:
+        # the index gives the sizes, without reading back what is written
+        cactus_call(parameters=['samtools', 'faidx', fa_path])
+        contig_lengths = {}
+        with open(fa_path + '.fai', 'r') as fai_file:
+            for line in fai_file:
+                toks = line.split('\t')
+                contig_lengths[toks[0]] = int(toks[1])
+        for contig, out_bin, size_bin in contigs:
+            if contig not in contig_lengths:
+                raise RuntimeError('Contig {} split into {} is not in the fasta of {}'.format(contig, out_bin, event))
+            contig_size_dict[size_bin] = contig_size_dict.get(size_bin, 0) + contig_lengths[contig]
+
+    for out_bin in out_bins:
+        contig_fasta_path = os.path.join(work_dir, '{}_{}.fa'.format(event, out_bin))
+        if bin_contigs[out_bin]:
+            faidx_input_path = os.path.join(work_dir, '{}.fa_contigs.clean'.format(out_bin))
+            with open(faidx_input_path, 'w') as clean_file:
+                for contig in bin_contigs[out_bin]:
+                    clean_file.write('{}\n'.format(contig))
+            cmd = [['samtools', 'faidx', fa_path, '--region-file', faidx_input_path]]
             if is_gz:
-                size_cmd[0] = ['bgzip', '-dc', contig_fasta_path, '--threads', str(job.cores)]
-            num_bases = int(float(cactus_call(parameters=size_cmd, check_output=True).strip()))
+                cmd.append(['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores)])
+            cactus_call(parameters=cmd, outfile=contig_fasta_path)
         else:
             # TODO: review how cases like this are handled
             with open(contig_fasta_path, 'w') as empty_file:
                 empty_file.write("")
-            num_bases = 0
-        contig_fa_dict[ref_contig] = job.fileStore.writeGlobalFile(contig_fasta_path)
-        contig_size_dict[ref_contig] = num_bases
-        
+        contig_fa_dict[out_bin] = job.fileStore.writeGlobalFile(contig_fasta_path)
+
     return contig_fa_dict, contig_size_dict
 
-def gather_fas(job, output_id_map, contig_fa_map, contig_size_map):
+def gather_fas(job, output_id_map, contig_fa_map, contig_size_map, size_bins):
     """ take the split_fas output which has everything sorted by event, and move into the ref-contig-based table
-    from split_gfa.  return the updated table, which can then be exported into the chromosome projects """
+    from split_gfa.  return the updated table, which can then be exported into the chromosome projects.  The size
+    table has a row for each of size_bins """
 
     if not contig_fa_map:
         return None
@@ -1449,8 +1475,8 @@ def gather_fas(job, output_id_map, contig_fa_map, contig_size_map):
     with open(size_table_path, 'w') as size_table_file:
         #write the header
         size_table_file.write("Contig\t" + '\t'.join(events) + '\tmin\tmax\tavg\n')
-        for ref_contig in output_id_map.keys():
-            sizes = [contig_size_map[event][ref_contig] for event in events]
+        for ref_contig in size_bins:
+            sizes = [contig_size_map[event].get(ref_contig, 0) for event in events]
             #total size for each event
             size_table_file.write(ref_contig + '\t' + '\t'.join([str(s) for s in sizes]))
             #tack on 3 basic stats
@@ -1459,79 +1485,17 @@ def gather_fas(job, output_id_map, contig_fa_map, contig_size_map):
 
     return output_id_map, contig_size_table_id
 
-def bin_other_contigs(job, config, ref_contigs, other_contig, output_id_map):
-    """ take all the other (ie non ref) contigs (in practice, unplaced bits of grch38) and merge them
-    all up into a single "other" contig.  this avoids a 1000 align jobs getting created downstream. 
-    Note we've moved this to the ned here (it used to be done usinc -c -o in rgfa-split) so as to
-    avoid letting these contigs glom together into componenets: the final output will be identital
-    to if they were kept in separate files. """
-    work_dir = job.fileStore.getLocalTempDir()
-    if not ref_contigs or not other_contig or not output_id_map:
-        return output_id_map
+def export_split_files(job, exports):
+    """ export (file id, url) pairs """
+    for file_id, url in exports:
+        job.fileStore.exportFile(file_id, url)
 
-    amb_name = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_split"), "ambiguousName", default="_AMBIGUOUS_")
-    
-    ref_contigs = set(ref_contigs)
-    other_contigs = set()
-    merged_output_path_map = {} # map[TYPE][EVENT] = local file path
-
-    for ref_contig in output_id_map.keys():
-        if ref_contig not in ref_contigs and ref_contig != amb_name:
-            other_contigs.add(ref_contig)
-            for type_key in output_id_map[ref_contig].keys():
-                if type_key == 'fa':
-                    for event in output_id_map[ref_contig][type_key].keys():
-                        # we read the existing id
-                        local_path = os.path.join(work_dir, '{}_{}.{}'.format(ref_contig, event, type_key))
-                        job.fileStore.readGlobalFile(output_id_map[ref_contig][type_key][event], local_path)
-
-                        # find its new home
-                        other_path = os.path.join(work_dir, '{}_{}.{}'.format(other_contig, event, type_key))
-
-                        # update the map
-                        if type_key not in merged_output_path_map:
-                            merged_output_path_map[type_key] = {}
-                        if event not in merged_output_path_map[type_key]:
-                            merged_output_path_map[type_key][event] = other_path
-
-                        # append the file
-                        with open(local_path, 'rb') as local_file, open(other_path, 'ab') as other_file:
-                            shutil.copyfileobj(local_file, other_file)
-                else:
-                    # we read the existing id
-                    local_path = os.path.join(work_dir, '{}.{}'.format(ref_contig, type_key))
-                    job.fileStore.readGlobalFile(output_id_map[ref_contig][type_key], local_path)
-
-                    # find its new home
-                    other_path = os.path.join(work_dir, '{}.{}'.format(other_contig, type_key))
-
-                    # update the map
-                    if type_key not in merged_output_path_map:
-                        merged_output_path_map[type_key] = other_path
-
-                    # append the file
-                    with open(local_path, 'rb') as local_file, open(other_path, 'ab') as other_file:
-                        shutil.copyfileobj(local_file, other_file)
-                    
-    # and convert to ids
-    for type_key in merged_output_path_map.keys():
-        if type_key == 'fa':
-            for event in merged_output_path_map[type_key].keys():
-                merged_output_path_map[type_key][event] = job.fileStore.writeGlobalFile(merged_output_path_map[type_key][event])
-        else:
-            merged_output_path_map[type_key] = job.fileStore.writeGlobalFile(merged_output_path_map[type_key])
-
-    # remove the other contigs from the map
-    for contig in other_contigs:
-        del output_id_map[contig]
-
-    # drop in the other contig
-    output_id_map[other_contig] = merged_output_path_map
-
-    return output_id_map
-
-def export_split_data(toil, input_name_map, output_id_map, split_log_id, contig_size_table_id, output_dir, config):
-    """ download all the split data locally """
+def export_split_data(toil, input_name_map, output_id_map, split_log_id, contig_size_table_id, output_dir, config,
+                      export_job=None):
+    """ download all the split data locally.  Given export_job, the Toil job calling this (with its fileStore as
+    toil), each reference contig's files are exported by a child job of it, so that the contigs go out side by
+    side rather than one after another (at HPRC scale, that is some 380 GB of fasta).  Its follow-ons, which read
+    the files, still wait for them """
 
     amb_name = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_split"), "ambiguousName", default="_AMBIGUOUS_")
     
@@ -1557,17 +1521,18 @@ def export_split_data(toil, input_name_map, output_id_map, split_log_id, contig_
         ref_contig_path = os.path.join(output_dir, ref_contig)
         if not os.path.isdir(ref_contig_path) and not ref_contig_path.startswith('s3://'):
             os.makedirs(ref_contig_path)
+        exports = []
 
         # GFA: <output_dir>/<contig>/<contig>.gfa
         if 'gfa' in output_id_map[ref_contig]:
             # we do this check because no gfa made for ambiguous sequences "contig"
-            toil.exportFile(output_id_map[ref_contig]['gfa'], makeURL(os.path.join(ref_contig_path, '{}.gfa'.format(ref_contig))))
+            exports.append((output_id_map[ref_contig]['gfa'], makeURL(os.path.join(ref_contig_path, '{}.gfa'.format(ref_contig)))))
 
         # PAF: <output_dir>/<contig>/<contig>.paf
         paf_path = os.path.join(ref_contig_path, '{}.paf'.format(ref_contig))
         if 'paf' in output_id_map[ref_contig]:
             # rgfa-split doesn't write empty pafs: todo: should it?
-            toil.exportFile(output_id_map[ref_contig]['paf'], makeURL(paf_path))
+            exports.append((output_id_map[ref_contig]['paf'], makeURL(paf_path)))
 
         # Fasta: <output_dir>/<contig>/fasta/<event>_<contig>.fa ..
         seq_file_map = {}
@@ -1579,7 +1544,14 @@ def export_split_data(toil, input_name_map, output_id_map, split_log_id, contig_
             if input_name_map[event].endswith('.gz'):
                 fa_path += '.gz'
             seq_file_map[event] = fa_path
-            toil.exportFile(ref_contig_fa_id, fa_path)
+            exports.append((ref_contig_fa_id, fa_path))
+
+        if export_job and exports:
+            export_job.addChildJobFn(export_split_files, exports,
+                                     walltime=cactus_walltime(0, io_bytes=2 * sum(file_id.size for file_id, _ in exports)))
+        else:
+            for file_id, url in exports:
+                toil.exportFile(file_id, url)
 
         seq_file_map_size = 0
         for event, fa_path in seq_file_map.items():
