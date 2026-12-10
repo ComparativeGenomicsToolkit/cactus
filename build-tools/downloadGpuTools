@@ -1,0 +1,240 @@
+#!/bin/bash
+# Build the GPU aligners that cactus --gpu runs in place of lastz into bin/, for using them without the
+# GPU-enabled Docker image: hspZ and KegAlign, and faToTwoBit, which both are run with.
+#
+#   build-tools/downloadGpuTools            hspZ, and KegAlign too where there is a CUDA compiler to build it
+#   build-tools/downloadGpuTools hspz       hspZ alone
+#   build-tools/downloadGpuTools kegalign   KegAlign alone
+#
+# Run it from the root of cactus, like the other download scripts.  It needs Linux on x86_64, and neither root
+# nor a GPU.  Everything it downloads is in build-gpu-tools/, which it removes when it is done, and it leaves
+# the Rust and conda installations of whoever runs it alone.
+#
+# hspZ (the commit in build-tools/hspZ.commit) is built with the Rust toolchain it pins and with CUDA headers
+# from NVIDIA's redistributable archives, both downloaded.  From the system it needs a C compiler, git, curl,
+# python3, xz, pkg-config, strings, and clang with the headers of libclang and libffi:
+#
+#   apt-get install build-essential git curl python3 xz-utils pkg-config binutils clang libclang-dev libffi-dev
+#
+# The binary runs wherever the C library is not older than the one it was built with, and needs nothing else
+# but an NVIDIA driver (550 or later) and a GPU of the architecture it is built for or a later one: HSPZ_ARCH,
+# sm_75 by default (Turing: T4, RTX 20xx).  Dockerfile.kegalign builds the hspZ of the Docker image with this
+# script.  hspZ's license (the GPL, version 3) and a note of the source it was built from go into lib/hspZ/, for
+# whoever passes the binary on, as the Docker image does.
+#
+# KegAlign (build-tools/KegAlign.commit) is built as Dockerfile.kegalign builds it: in the conda environment
+# that its own script sets up (downloaded), with the CUDA compiler of an installed CUDA toolkit: nvcc, in the
+# PATH or in $CUDA_HOME/bin.  It also needs git, curl, jq and openssl.  KegAlign goes into lib/kegalign/ with
+# its scripts and the libraries it is linked to, and bin/ gets a kegalign and a run_kegalign that run them.
+# run_kegalign needs mbuffer when it runs (apt-get install mbuffer).
+
+set -beEu -o pipefail
+
+CWD=$(pwd)
+binDir=${CWD}/bin
+libDir=${CWD}/lib
+buildDir=${CWD}/build-gpu-tools
+
+if [ -z ${numcpu+x} ]; then
+    numcpu=$(getconf _NPROCESSORS_ONLN)
+fi
+
+if [ ! -f "${CWD}/build-tools/hspZ.commit" ]; then
+    echo "ERROR: run this from the root of cactus: build-tools/downloadGpuTools" >&2
+    exit 1
+fi
+if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+    echo "ERROR: hspZ and KegAlign are built for NVIDIA GPUs on Linux x86_64, not $(uname -s) $(uname -m)" >&2
+    exit 1
+fi
+
+tools="$*"
+for tool in ${tools}; do
+    if [[ "${tool}" != "hspz" && "${tool}" != "kegalign" ]]; then
+        echo "usage: build-tools/downloadGpuTools [hspz] [kegalign]" >&2
+        exit 1
+    fi
+done
+
+# nvcc may be outside the PATH
+for cudaBin in "${CUDA_HOME:-}/bin" /usr/local/cuda/bin; do
+    if ! command -v nvcc > /dev/null && [ -x "${cudaBin}/nvcc" ]; then
+        export PATH="${cudaBin}:${PATH}"
+    fi
+done
+
+skipped=""
+if [ -z "${tools}" ]; then
+    tools="hspz"
+    if command -v nvcc > /dev/null; then
+        tools="hspz kegalign"
+    else
+        skipped="KegAlign was not built: it needs the CUDA compiler (nvcc) of a CUDA toolkit, in the PATH or in \$CUDA_HOME/bin"
+    fi
+fi
+
+# stop with what to install if any of the commands is missing: <what for> <packages> <command>...
+function requireCommands {
+    local what=$1 packages=$2 missing=""
+    shift 2
+    for command in "$@"; do
+        command -v ${command} > /dev/null || missing="${missing} ${command}"
+    done
+    if [ -n "${missing}" ]; then
+        echo "ERROR: building ${what} needs${missing}.  On Ubuntu: apt-get install ${packages}" >&2
+        exit 1
+    fi
+}
+
+function buildHspz {
+    requireCommands hspZ "build-essential git curl python3 xz-utils pkg-config binutils clang libclang-dev libffi-dev" \
+                    cc git curl python3 xz pkg-config strings clang
+    # sm_75 is what hspZ's own release image builds: newer cards compile its PTX for themselves, and older ones
+    # (V100, P100), which KegAlign still runs on, cannot run it.  The CUDA headers are those of 12.4 for the
+    # reason they are there: built against 12.8's or later, the binary needs symbols that drivers before 570
+    # do not have.
+    local arch=${HSPZ_ARCH:-sm_75}
+    local cudaRedistVer=${CUDA_REDIST_VER:-12.4.1}
+    local dir=${buildDir}/hspz
+    mkdir -p ${dir}/archives
+
+    # CUDA headers, libNVVM, libdevice and the libcuda stub to link against
+    export CUDA_HOME=${dir}/cuda
+    export CUDA_TOOLKIT_PATH=${CUDA_HOME}
+    local redist=https://developer.download.nvidia.com/compute/cuda/redist
+    curl -fsSL ${redist}/redistrib_${cudaRedistVer}.json -o ${dir}/redist.json
+    local package archive
+    for package in cuda_cudart cuda_nvcc; do
+        archive=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]['linux-x86_64']['relative_path'])" \
+                          ${dir}/redist.json ${package})
+        curl -fsSL ${redist}/${archive} | tar -xJ -C ${dir}/archives
+    done
+    mkdir -p ${CUDA_HOME}
+    for archive in ${dir}/archives/*-archive; do
+        cp -r ${archive}/. ${CUDA_HOME}/
+    done
+    test -f ${CUDA_HOME}/include/cuda.h
+    test -f ${CUDA_HOME}/lib/stubs/libcuda.so || test -f ${CUDA_HOME}/lib64/stubs/libcuda.so
+
+    git clone https://github.com/hillerlab/hspZ.git ${dir}/hspZ
+    cd ${dir}/hspZ
+    git checkout $(cat ${CWD}/build-tools/hspZ.commit)
+
+    # the Rust nightly that hspZ pins in its rust-toolchain.toml, in the build directory
+    export CARGO_HOME=${dir}/cargo
+    export RUSTUP_HOME=${dir}/rustup
+    export PATH=${CARGO_HOME}/bin:${CUDA_HOME}/bin:${PATH}
+    export LIBRARY_PATH=${CUDA_HOME}/lib/stubs:${CUDA_HOME}/lib64/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}
+    export LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${CUDA_HOME}/nvvm/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+    local channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+    test -n "${channel}"
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | RUSTUP_INIT_SKIP_PATH_CHECK=yes \
+        sh -s -- -y --no-modify-path --default-toolchain "${channel}" --profile minimal -c rust-src -c rustc-dev -c llvm-tools
+    rustc --version
+
+    # cargo-oxide, and the codegen backend that it would otherwise clone from upstream's HEAD on its first build,
+    # both at the cuda-oxide revision that hspZ's Cargo.lock pins
+    local oxide=$(grep -m1 -o 'cuda-oxide\.git#[0-9a-f]\{40\}' Cargo.lock | cut -d'#' -f2)
+    test -n "${oxide}"
+    cargo install cargo-oxide --git https://github.com/NVlabs/cuda-oxide.git --rev "${oxide}" --locked
+    git init -q ${CARGO_HOME}/cuda-oxide/src
+    git -C ${CARGO_HOME}/cuda-oxide/src fetch -q --depth 1 https://github.com/NVlabs/cuda-oxide.git "${oxide}"
+    git -C ${CARGO_HOME}/cuda-oxide/src checkout -q --detach FETCH_HEAD
+
+    # build hspZ, and check that its kernels are in it, for the architecture asked for
+    cargo oxide build --arch "${arch}" -- --release --locked
+    # (not grep -q, which leaves strings writing to a closed pipe, and that is a failure with pipefail)
+    test "$(strings -n 6 target/release/hspZ | grep -c "\.target ${arch}")" -gt 0
+    ldd target/release/hspZ || true
+    cp target/release/hspZ ${binDir}/hspZ
+    # hspZ is under the GPL (version 3), which has whoever passes its binary on pass on its license too, and say
+    # where the source that it was built from is: the Docker image does.  Cargo.lock has the crates linked into it
+    rm -rf ${libDir}/hspZ
+    mkdir -p ${libDir}/hspZ
+    cp LICENSE Cargo.lock ${libDir}/hspZ/
+    cat > ${libDir}/hspZ/SOURCE <<EOS
+The hspZ binary that comes with this file was built by build-tools/downloadGpuTools of Cactus
+(https://github.com/ComparativeGenomicsToolkit/cactus) for ${arch} from the source of
+https://github.com/hillerlab/hspZ at commit $(git rev-parse HEAD)
+with the Rust crates of the Cargo.lock beside this file.  hspZ is licensed under the GNU General Public
+License, version 3: see the LICENSE beside this file.
+EOS
+    cd ${CWD}
+}
+
+function buildKegalign {
+    requireCommands KegAlign "build-essential git curl jq openssl, and a CUDA toolkit (nvcc)" cc git curl jq openssl nvcc
+    local dir=${buildDir}/KegAlign
+    git clone https://github.com/galaxyproject/KegAlign.git ${dir}
+    cd ${dir}
+    git checkout $(cat ${CWD}/build-tools/KegAlign.commit)
+    git submodule update --init --recursive
+    # the scripts have DOS line endings
+    sed -i 's/\r$//' scripts/*.bash scripts/*.py scripts/run_kegalign
+
+    # its conda environment, for the compiler and the libraries, then KegAlign itself in it
+    ./scripts/make-conda-env.bash -dev
+    mkdir build
+    bash -c "source ./conda-env-dev.bash && cd build && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j ${numcpu}"
+
+    # KegAlign with its scripts and the libraries of the environment that it is linked to, away from the
+    # libraries of everything else
+    local dest=${libDir}/kegalign
+    local envLib=${dir}/.conda/miniforge3/envs/kegalign-dev/lib
+    rm -rf ${dest}
+    mkdir -p ${dest}/bin ${dest}/lib
+    cp build/kegalign ${dest}/bin/
+    cp -r scripts ${dest}/scripts
+    LD_LIBRARY_PATH=${envLib} ldd build/kegalign | awk '{print $3}' | grep "^${envLib}/" | xargs cp -L -t ${dest}/lib
+    cat > ${binDir}/kegalign <<'EOF'
+#!/bin/bash
+# KegAlign as build-tools/downloadGpuTools built it, with the libraries it is linked to
+kegalignDir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/kegalign
+export LD_LIBRARY_PATH="${kegalignDir}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${kegalignDir}/bin/kegalign" "$@"
+EOF
+    cat > ${binDir}/run_kegalign <<'EOF'
+#!/bin/bash
+# KegAlign's run_kegalign as build-tools/downloadGpuTools installed it, with the scripts it runs and this
+# directory's kegalign, lastz and faToTwoBit in the PATH
+binDir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+export PATH="${binDir}/../lib/kegalign/scripts:${binDir}:${PATH}"
+exec "${binDir}/../lib/kegalign/scripts/run_kegalign" "$@"
+EOF
+    chmod +x ${binDir}/kegalign ${binDir}/run_kegalign
+    # every library found, with those copied
+    if LD_LIBRARY_PATH=${dest}/lib ldd ${dest}/bin/kegalign | grep "not found"; then
+        echo "ERROR: kegalign is linked to libraries that were not found" >&2
+        exit 1
+    fi
+    command -v mbuffer > /dev/null || skipped="${skipped:+${skipped}
+}run_kegalign needs mbuffer, which is not installed here (apt-get install mbuffer)"
+    cd ${CWD}
+}
+
+set -x
+rm -rf ${buildDir}
+mkdir -p ${buildDir} ${binDir} ${libDir}
+
+# cactus-hspz and run_kegalign both give lastz the genomes as 2bit files
+if [ ! -x ${binDir}/faToTwoBit ]; then
+    curl -fsSL http://hgdownload.cse.ucsc.edu/admin/exe/linux.x86_64/faToTwoBit -o ${binDir}/faToTwoBit
+    chmod +x ${binDir}/faToTwoBit
+fi
+
+for tool in ${tools}; do
+    if [ "${tool}" == "hspz" ]; then
+        buildHspz
+    else
+        buildKegalign
+    fi
+done
+
+cd ${CWD}
+rm -rf ${buildDir}
+set +x
+
+echo "Built in ${binDir}: ${tools}"
+if [ -n "${skipped}" ]; then
+    echo "NOTE: ${skipped}" >&2
+fi

@@ -59,7 +59,17 @@
      Let IJC(L) be the inverse of the Jukes Cantor distance, expressed as the fraction of bases substituted. We filter all alignments
       with identity lower than 1 - IJC(L). -->
 	<!-- minimumDistance A minimum for L (see above), so we don't filter out alignments with high identity. -->
-	<!-- gpu Toggle on kegalign instead of lastz and set the number of gpus for each kegalign job. 0: disable kegalign, 'all': use all availabled GPUs-->
+	<!-- gpu Toggle on the GPU aligner (gpuAligner) instead of lastz and set the number of gpus for each of its jobs. 0: disable it, 'all': use all available GPUs-->
+	<!-- gpuAligner What gpu toggles on in place of lastz: "hspz" for hspZ (https://github.com/hillerlab/hspZ), a
+	     reimplementation of KegAlign's GPU seeding and gap-free extension, whose HSPs cactus-hspz has lastz extend, or "kegalign"
+	     for KegAlign, which a configuration without gpuAligner (one from before hspZ) also gets.  hspZ takes its options from
+	     hspzArguments below, and needs a Turing or later GPU (T4, RTX 20xx) and a driver of the 550 series or later: set
+	     "kegalign" for a V100 or P100.  The lastzRepeatMask preprocessor's own gpu uses KegAlign either way.  Where a KegAlign
+	     job keeps its GPUs while it runs lastz, hspZ has them in a job of its own, and lastz extends what it found in a job
+	     that asks for none -->
+	<!-- hspzCpu The most cores hspZ's job asks for (fewer if a lastz job's are, which is the lastzCores option): beside one GPU,
+	     hspZ has up to six threads make seeds and two more sort HSPs and ready the next block of the reference.  It took as long
+	     on 4 cores as on 16 for a pair of chromosomes, and four times as long on 1.  The lastz job that follows has lastzCores -->
 	<!-- lastzMemory The memory to allocate for each blast job -->
 	<!-- chainContigGroupSize Minimum combined target sequence size (bp) for a paffy split_file partition; contigs below
 	     this threshold are grouped together -->
@@ -110,6 +120,8 @@
 		   identityRatio="3"
 		   minimumDistance="0.01"
 		   gpu="0"
+		   gpuAligner="hspz"
+		   hspzCpu="8"
 		   lastzMemory="littleMemory"
 	       chainContigGroupSize="10000000"
 	       chainSplitMinSize="1000000000"
@@ -158,6 +170,24 @@
 		/>
 		<!-- KegAlign doesn't seem to work properly with queryhspbest -->
 		<kegalignArguments
+				one="--step=2 --ambiguous=iupac,100,100 --ydrop=3000 --notransition"
+				two="--step=5 --ambiguous=iupac,100,100 --ydrop=3000"
+				three="--step=4 --ambiguous=iupac,100,100 --ydrop=3500 --hspthresh=2800"
+				four="--step=3 --ambiguous=iupac,100,100 --ydrop=3500 --hspthresh=2600 --gappedthresh=2800"
+				five="--step=2 --ambiguous=iupac,100,100 --ydrop=4000 --hspthresh=2400 --gappedthresh=2600"
+				default="--step=1 --ambiguous=iupac,100,100 --ydrop=4000 --hspthresh=2200 --gappedthresh=2400"
+		/>
+		<!-- The lastz options of each divergence class with gpuAligner="hspz", which cactus-hspz gives to the stage they are for:
+		     step, notransition and hspthresh (also seed, xdrop, noentropy) to hspZ, and ydrop, gappedthresh and ambiguous (also
+		     inner, gap) to the lastz that extends hspZ's HSPs.  It gives either one anything else as hspz:<option>[=<value>] or
+		     lastz:<option>[=<value>], e.g. hspz:diagonal-runs, which saves hspZ work on close genomes.  ambiguous is
+		     for lastz alone, which stops at an IUPAC code without it.  hspZ can take it too (hspz:ambiguous=iupac,100,100, which is
+		     what KegAlign gets above) and then lets an HSP run through an N, but it turns off hspZ's score-gate sieve, which hspZ's
+		     documentation credits with most of its speed.  cactus-hspz also gives hspZ a fixed max-hits (the hits of one chunk), which
+		     hspZ would take from the memory of the GPU and which the HSPs depend on: hspz:max-hits=0 leaves it to hspZ, for what may
+		     be more speed on a large GPU and alignments that differ a little from one model of GPU to another.  These are
+		     otherwise KegAlign's -->
+		<hspzArguments
 				one="--step=2 --ambiguous=iupac,100,100 --ydrop=3000 --notransition"
 				two="--step=5 --ambiguous=iupac,100,100 --ydrop=3000"
 				three="--step=4 --ambiguous=iupac,100,100 --ydrop=3500 --hspthresh=2800"
