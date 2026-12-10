@@ -175,12 +175,6 @@ def get_kegalign_memory(memory, cores, genome_A, genome_B):
     return cactus_clamp_memory(max(memory, KEGALIGN_MEMORY_PER_BASE * size + (cores if cores else 1) * per_core))
 
 
-# The seconds a lastz job after hspZ's is to take, by cactus-hspz's estimate of its work (which is of the slowest pairs
-# measured: most take less), for its cores, without <blast hspzBatchSeconds>: hspZ's segment files are dealt out to as
-# many lastz jobs as that takes.  On the salamanders, whose lastz half was 850 to 900 hours of one core with a lastz on
-# each segment file, and should be a third of that with a lastz on each run of them, it makes about 40 jobs of 16 cores
-HSPZ_BATCH_SECONDS = 2 * 3600
-
 # Seconds for the job that puts the lastz jobs' alignments together and moves their indels (paffy left_align, which
 # reads both genomes): for each byte of the genomes, of the alignments, and beside those
 HSPZ_MERGE_SECONDS_PER_GENOME_BYTE = 30e-9
@@ -206,9 +200,11 @@ def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
     # cactus-hspz takes the options of both halves, and gives hspZ its own
     hspz_cmd = ['cactus-hspz', os.path.basename(genome_a_file), os.path.basename(genome_b_file)] + \
         get_lastz_params(genome_A, genome_B, distance, params).split(' ') + \
-        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments',
-         '--batchWork={}'.format(getOptionalAttrib(lastz_params_node, 'hspzBatchSeconds', typeFn=float,
-                                                   default=HSPZ_BATCH_SECONDS) * (cpu or 1))]
+        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments']
+    # the bytes of segment files for each lastz job: all in one without <blast hspzBatchSize>
+    batch_size = getOptionalAttrib(lastz_params_node, 'hspzBatchSize', typeFn=int, default=0)
+    if batch_size:
+        hspz_cmd.append('--batchSize={}'.format(batch_size))
     cactus_call(parameters=hspz_cmd, work_dir=work_dir, gpus=gpu, cpus=int(job.cores), job_memory=job.memory)
 
     # the batches, in order, and nothing else

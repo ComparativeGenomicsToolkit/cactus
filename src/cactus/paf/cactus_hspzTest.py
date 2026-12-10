@@ -266,7 +266,7 @@ class TestCase(unittest.TestCase):
         common = ['--workDir=' + self.work_dir] + LASTZ_OPTIONS
         self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--gpus=1', '--threads=2',
                                                                                 '--segmentsOut=' + segments_dir]), 0)
-        # hspZ's files and nothing else: no alignments yet, and one batch without --batchWork
+        # hspZ's files and nothing else: no alignments yet, and one batch without --batchSize
         self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'query.fa', 'segments', 'target.fa'])
         self.assertEqual(os.listdir(segments_dir), [cactus_hspz.BATCH_DIR.format(0)])
         self.assertGreater(len(cactus_hspz.segment_files(batch_dir)), 2)
@@ -298,19 +298,23 @@ class TestCase(unittest.TestCase):
                 together = out_file.read()
             self.assertEqual(sorted(together.splitlines()), self._lastz(LASTZ_OPTIONS))
             counts = set()
-            for batch_work in 0, 0.6, 0.05:
+            # runs of 5,840 to 7,975 bytes: one batch, four, and one for each run
+            for batch_size in 0, 13000, 1:
                 segments_dir = os.path.join(self.work_dir, 'segments')
                 self.assertEqual(cactus_hspz.main([self.target, self.query, '--segmentsOut=' + segments_dir] + common +
-                                                  (['--batchWork={}'.format(batch_work)] if batch_work else [])), 0)
+                                                  (['--batchSize={}'.format(batch_size)] if batch_size else [])), 0)
                 batches = sorted(os.listdir(segments_dir), key=lambda name: int(name[len('batch'):]))
                 self.assertEqual(batches, [cactus_hspz.BATCH_DIR.format(i) for i in range(len(batches))])
                 counts.add(len(batches))
                 alignments = ''
                 for batch in batches:
                     batch_dir = os.path.join(segments_dir, batch)
+                    runs = cactus_hspz.read_runs(batch_dir)
+                    self.assertTrue(len(runs) == 1 or batch_size == 0 or
+                                    sum(os.path.getsize(path) for strand, paths in runs for path in paths) <= batch_size)
+                    # its work, for its walltime: of reading the sequences of each run, and extending its segments
                     with open(os.path.join(batch_dir, cactus_hspz.LASTZ_WORK_FILE)) as work_file:
-                        work = int(work_file.read())
-                    self.assertTrue(0 < work <= (batch_work or 1000) + 1, work)
+                        self.assertGreater(int(work_file.read()), 0)
                     self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + batch_dir, '--output=' + out_path]), 0)
                     with open(out_path) as out_file:
                         alignments += out_file.read()
@@ -340,21 +344,22 @@ class TestCase(unittest.TestCase):
         # one file that is more than a run takes is a run alone
         with unittest.mock.patch.object(cactus_hspz, 'RUN_SEGMENT_BYTES', 2):
             self.assertEqual(len(cactus_hspz.plan_runs(segments_dir, sizes)), 7)
-        # batches of consecutive runs
+        # batches of consecutive runs, by their bytes (9, 5, 1, 1, 1)
+        batches = cactus_hspz.plan_batches(runs, sizes, 6)
+        self.assertEqual([[run[1][0] for run in batch] for batch in batches],
+                         [['tmp1.block0.r0.plus.segments'], ['tmp3.block0.r0.plus.segments', 'tmp1.block0.r0.minus.segments'],
+                          ['tmp1.block0.r1.plus.segments', 'tmp10.block1.r0.plus.segments']])
+        self.assertEqual(len(cactus_hspz.plan_batches(runs, sizes, 0)), 1)
+        self.assertEqual(len(cactus_hspz.plan_batches(runs, sizes, 1)), 5)
+        self.assertEqual(cactus_hspz.plan_batches([], sizes, 6), [[]])
+        # the work of a run, for the walltime of its batch: reading the sequences of a bin of each genome, and
+        # extending its segments
         from types import SimpleNamespace
         genome = SimpleNamespace(lengths=[10**9])
         opts = cactus_hspz.parse_args(['t', 'q'])
-        load = cactus_hspz.run_work(0, genome, genome, opts)
-        self.assertAlmostEqual(load, 8)
-        opts['batch_work'] = 2 * load + 9 * cactus_hspz.LASTZ_SECONDS_PER_SEGMENT_BYTE
-        batches = cactus_hspz.plan_batches(runs, sizes, genome, genome, opts)
-        self.assertEqual([[run[1][0] for run in batch] for batch, work in batches],
-                         [['tmp1.block0.r0.plus.segments'], ['tmp3.block0.r0.plus.segments', 'tmp1.block0.r0.minus.segments'],
-                          ['tmp1.block0.r1.plus.segments', 'tmp10.block1.r0.plus.segments']])
-        self.assertAlmostEqual(batches[1][1], 2 * load + 6 * cactus_hspz.LASTZ_SECONDS_PER_SEGMENT_BYTE)
-        opts['batch_work'] = 0
-        self.assertEqual(len(cactus_hspz.plan_batches(runs, sizes, genome, genome, opts)), 1)
-        self.assertEqual(cactus_hspz.plan_batches([], sizes, genome, genome, opts), [([], 0.0)])
+        self.assertAlmostEqual(cactus_hspz.run_work(0, genome, genome, opts), 8)
+        self.assertAlmostEqual(cactus_hspz.run_work(10**6, genome, genome, opts),
+                               8 + 10**6 * cactus_hspz.LASTZ_SECONDS_PER_SEGMENT_BYTE)
 
         def write_runs(lines):
             with open(os.path.join(segments_dir, cactus_hspz.RUNS_FILE), 'w') as runs_file:
@@ -919,7 +924,7 @@ class TestCase(unittest.TestCase):
                 blast.set('cpu', '2')
                 if aligner == 'hspz-batches':
                     # a lastz job for each run of hspZ's files
-                    blast.set('hspzBatchSeconds', '0.001')
+                    blast.set('hspzBatchSize', '1')
             else:
                 blast.set('gpuAligner', 'kegalign')
             out_path = os.path.join(self.work_dir, aligner + '.paf')
