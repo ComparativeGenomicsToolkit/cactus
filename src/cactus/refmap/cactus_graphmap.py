@@ -1106,6 +1106,15 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # HPRC), so nothing changes there.  Batch is left as it was: its graph is the chromosome's own,
     # or a whole-genome one that gets the 6x above
     min_unbatched_gfa_coefficient = 8
+    # the mgSplit first pass maps to a graph of the reference alone, where the query anchor does not hold
+    # either.  against the CHM13-only graph (3.13 GB), on 10 threads, a whole human haplotype (3.05 GB)
+    # peaked at 69.0 GB, where 72x the query asks for 220, and the 0.25 GB of contigs k-mer binning left
+    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query, given a margin here.  8x the graph
+    # already meets the floor above
+    fa_coefficient = 72
+    if getattr(options, 'mgSplit', False) and not options.batch:
+        gfa_coefficient = 8
+        fa_coefficient = 20
 
     # every genome whose contigs can name a step in the GAF's paths, which is more than the
     # genomes being mapped: --refFromGFA takes the reference out of the sequence map
@@ -1116,7 +1125,7 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         reference = options.reference if type(options.reference) is str else options.reference[0]
         genome_names.add(reference)
     for event, fa_id in fa_id_map.items():
-        mem = 72*fa_id.size + gfa_coefficient*gfa_id.size
+        mem = fa_coefficient*fa_id.size + gfa_coefficient*gfa_id.size
         if not options.batch:
             mem = max(mem, min_unbatched_gfa_coefficient*gfa_id.size)
         event_name = event
