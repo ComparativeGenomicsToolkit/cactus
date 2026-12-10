@@ -529,6 +529,11 @@ class TestCase(unittest.TestCase):
             for ext in ['.paf', '.gaf.gz', '.sv.gfa.fa.gz']:
                 self.assertTrue(os.path.exists(os.path.join(out_dir, out_name + '.refonly' + ext)),
                                 'first-pass {} not published under the .refonly prefix'.format(ext))
+            # the first pass bins by k-mers what it can (<graphmap_split kmerBinning>, on by default), and
+            # logs those decisions with rgfa-split's
+            with open(os.path.join(out_dir, 'chrom-subproblems', 'minigraph.split.log')) as split_log:
+                self.assertTrue(any(' by k-mers: ' in line for line in split_log),
+                                'the --mgSplit first pass binned nothing by k-mers')
             # the second pass built each chromosome's graph on the whole reference, zipped it and
             # cut it back to the chromosome in the separation pass
             self._check_pruned_chrom_minigraphs(out_dir)
