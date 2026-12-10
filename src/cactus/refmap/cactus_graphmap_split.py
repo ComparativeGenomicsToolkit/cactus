@@ -181,10 +181,6 @@ def cactus_graphmap_split(options):
                         
             for genome, seq in seqFile.pathMap.items():
                 if genome in leaves:
-                    if os.path.isdir(seq):
-                        tmpSeq = getTempFile()
-                        catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                        seq = tmpSeq
                     seq = makeURL(seq)
                     input_seq_id_map[genome] = toil.importFile(seq)
                     input_name_map[genome] = os.path.basename(seq)

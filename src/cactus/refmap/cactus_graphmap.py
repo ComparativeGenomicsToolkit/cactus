@@ -258,10 +258,6 @@ def graph_map(options):
                 fa_id_map = {}
                 for (genome, seq) in input_seq_map.items():
                     if genome != graph_event:
-                        if os.path.isdir(seq):
-                            tmpSeq = getTempFile()
-                            catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                            seq = tmpSeq
                         seq = makeURL(seq)
                         seq_id_map[genome] = toil.importFile(seq)
                         fa_id_map[genome] = seq
