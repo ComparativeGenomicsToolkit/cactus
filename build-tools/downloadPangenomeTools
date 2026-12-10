@@ -266,7 +266,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools.git
 cd cactus-gfa-tools
-git checkout abf2e16f5a51a3601d4ca995f850f6ff77cba584
+git checkout 56cc9a41613323b633e79a816f731637c41ba128
 make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd paf2lastz | grep so | wc -l) -eq 0 ]]
 then
@@ -309,6 +309,13 @@ fi
 if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-split | grep so | wc -l) -eq 0 ]]
 then
 	 mv rgfa-split ${binDir}
+else
+	 exit 1
+fi
+# rgfa-bin (<graphmap_split kmerBinning>): bins contigs by k-mers for --mgSplit
+if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-bin | grep so | wc -l) -eq 0 ]]
+then
+	 mv rgfa-bin ${binDir}
 else
 	 exit 1
 fi
@@ -413,7 +420,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout 1b5b200c2d59bcc33c61afe03b4643289f6f1437
+git checkout 30b42433b602f6cbeabf2a160c8fca1dd6de8f54
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then
