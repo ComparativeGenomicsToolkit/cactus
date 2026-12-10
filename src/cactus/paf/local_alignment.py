@@ -21,7 +21,7 @@ import copy
 import tarfile
 from Bio import SeqIO
 from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances, multifurcation_pair_secondaries
-from cactus.paf.cactus_hspz import LASTZ_MEMORY_FILE
+from cactus.paf.cactus_hspz import LASTZ_MEMORY_FILE, LASTZ_WORK_FILE, BATCH_DIR, TWO_BIT_FILES
 from cactus.shared.common import cactus_call, cactus_call_kegalign, getOptionalAttrib, zip_gz, cactus_walltime
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
@@ -175,11 +175,25 @@ def get_kegalign_memory(memory, cores, genome_A, genome_B):
     return cactus_clamp_memory(max(memory, KEGALIGN_MEMORY_PER_BASE * size + (cores if cores else 1) * per_core))
 
 
+# The seconds a lastz job after hspZ's is to take, by cactus-hspz's estimate of its work (which is of the slowest pairs
+# measured: most take less), for its cores, without <blast hspzBatchSeconds>: hspZ's segment files are dealt out to as
+# many lastz jobs as that takes.  On the salamanders, whose lastz half was 850 to 900 hours of one core with a lastz on
+# each segment file, and should be a third of that with a lastz on each run of them, it makes about 40 jobs of 16 cores
+HSPZ_BATCH_SECONDS = 2 * 3600
+
+# Seconds for the job that puts the lastz jobs' alignments together and moves their indels (paffy left_align, which
+# reads both genomes): for each byte of the genomes, of the alignments, and beside those
+HSPZ_MERGE_SECONDS_PER_GENOME_BYTE = 30e-9
+HSPZ_MERGE_SECONDS_PER_PAF_BYTE = 100e-9
+HSPZ_MERGE_SECONDS = 600
+
+
 def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
     """ The GPU half of an alignment with hspZ (<blast gpuAligner="hspz">): its seeding and gap-free extension,
     which leave the HSPs they find as lastz segment files.  lastz's gapped extension of them is most of the
-    work, and uses no GPU, so it is not done here, where it would keep the GPUs from the next pair: run_lastz
-    follows this job with the cores of a lastz job and no GPU, and its alignments are this job's """
+    work, and uses no GPU, so it is not done here, where it would keep the GPUs from the next pair: cactus-hspz
+    leaves the segment files in batches, run_hspz_lastz extends each in a job with the cores of a lastz job and no
+    GPU, and merge_hspz_batches puts their alignments together, in order, which are this job's """
     work_dir = job.fileStore.getLocalTempDir()
     genome_a_file = os.path.join(work_dir, '{}.fa'.format(name_A))
     genome_b_file = os.path.join(work_dir, '{}.fa'.format(name_B))
@@ -192,35 +206,112 @@ def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
     # cactus-hspz takes the options of both halves, and gives hspZ its own
     hspz_cmd = ['cactus-hspz', os.path.basename(genome_a_file), os.path.basename(genome_b_file)] + \
         get_lastz_params(genome_A, genome_B, distance, params).split(' ') + \
-        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments']
+        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments',
+         '--batchWork={}'.format(getOptionalAttrib(lastz_params_node, 'hspzBatchSeconds', typeFn=float,
+                                                   default=HSPZ_BATCH_SECONDS) * (cpu or 1))]
     cactus_call(parameters=hspz_cmd, work_dir=work_dir, gpus=gpu, cpus=int(job.cores), job_memory=job.memory)
 
-    # what the longest sequences need, which cactus-hspz leaves with the segments (one older than Cactus does not)
-    per_lastz = None
-    memory_path = os.path.join(work_dir, 'segments', LASTZ_MEMORY_FILE)
-    if os.path.isfile(memory_path):
-        with open(memory_path) as memory_file:
-            per_lastz = int(memory_file.read())
+    # the batches, in order, and nothing else
+    segments_dir = os.path.join(work_dir, 'segments')
+    batch_dirs = []
+    while os.path.isdir(os.path.join(segments_dir, BATCH_DIR.format(len(batch_dirs)))):
+        batch_dirs.append(os.path.join(segments_dir, BATCH_DIR.format(len(batch_dirs))))
+    if not batch_dirs or len(batch_dirs) != len(os.listdir(segments_dir)):
+        raise RuntimeError('cactus-hspz did not leave batches {} to {} only in {}'.format(
+            BATCH_DIR.format(0), BATCH_DIR.format('<n>'), segments_dir))
     lastz_memory = getOptionalAttrib(lastz_params_node, 'lastz_memory', typeFn=int, default=None)
 
-    # a file for each query interval, reference bin and strand: one file for the job store
-    segments_tar = os.path.join(work_dir, 'segments.tar')
-    with tarfile.open(segments_tar, 'w') as tar:
-        tar.add(os.path.join(work_dir, 'segments'), arcname='segments')
-    segments_id = job.fileStore.writeGlobalFile(segments_tar, cleanup=True)
+    # the genomes as lastz reads them are in every batch (links to the same files), and go to the job store once
+    two_bit_ids = [job.fileStore.writeGlobalFile(os.path.join(batch_dirs[0], name), cleanup=True)
+                   for name in TWO_BIT_FILES]
+    two_bit_bytes = sum(os.path.getsize(os.path.join(batch_dirs[0], name)) for name in TWO_BIT_FILES)
+    batch_pafs = []
+    for i, batch_dir in enumerate(batch_dirs):
+        with open(os.path.join(batch_dir, LASTZ_MEMORY_FILE)) as memory_file:
+            per_lastz = int(memory_file.read())
+        with open(os.path.join(batch_dir, LASTZ_WORK_FILE)) as work_file:
+            work = float(work_file.read())
+        # the batch's files as one file for the job store, but the genomes
+        segments_tar = os.path.join(work_dir, 'batch{}.tar'.format(i))
+        with tarfile.open(segments_tar, 'w') as tar:
+            tar.add(batch_dir, arcname='segments',
+                    filter=lambda info: None if os.path.basename(info.name) in TWO_BIT_FILES else info)
+        tar_bytes = os.path.getsize(segments_tar)
+        segments_id = job.fileStore.writeGlobalFile(segments_tar, cleanup=True)
+        # the batch is in its tar: the segments need not be on disk twice (those of a pair of salamanders are 100 to
+        # 160 GB), but the genomes, which went to the job store from batch0, stay where they were read from
+        for name in os.listdir(batch_dir):
+            if i > 0 or name not in TWO_BIT_FILES:
+                os.remove(os.path.join(batch_dir, name))
+        # a lastz job has the genomes on disk, twice where they are cut into parts for lastz, the segments, packed
+        # and not, and the alignments.  A batch that is the only one asks for more than this job has, in disk at
+        # least: Toil runs a job's only successor in the job's own allocation whenever its cores, memory and disk are
+        # no more than the job's (it does not look at accelerators, up to Toil 9.6 at least:
+        # https://github.com/DataBiosphere/toil/pull/5740 has it do so), and that would be lastz in the allocation with
+        # the GPUs
+        disk = (job.disk if len(batch_dirs) == 1 else 2 * two_bit_bytes) + 4 * tar_bytes
+        batch_pafs.append(job.addChildJobFn(run_hspz_lastz, name_A, name_B, distance, params,
+                                            segments_id, two_bit_ids,
+                                            cores=cpu, disk=disk,
+                                            memory=get_hspz_lastz_memory(lastz_memory, cpu, genome_A, genome_B, per_lastz),
+                                            walltime=cactus_walltime(work / (cpu or 1),
+                                                                     io_bytes=2 * tar_bytes + two_bit_bytes)).rv())
 
-    # lastz's job has what this one has on disk and the segments again, unpacked.  That it asks for more than this
-    # job, in anything, is also what has Toil start it as a job at all: Toil runs a job's only successor in the
-    # job's own allocation whenever its cores, memory and disk are no more than the job's (it does not look at
-    # accelerators, up to Toil 9.6 at least: https://github.com/DataBiosphere/toil/pull/5740 has it do so), and
-    # that would be lastz in the allocation with the GPUs
-    return job.addFollowOnJobFn(run_lastz, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=segments_id,
-                                cores=cpu, disk=job.disk + 2 * os.path.getsize(segments_tar),
-                                memory=get_hspz_lastz_memory(lastz_memory, cpu, genome_A, genome_B, per_lastz),
-                                walltime=cactus_walltime(get_lastz_walltime(distance, params, genome_A, genome_B))).rv()
+    # the merge's disk and walltime are by the size of the alignments, which is known when the lastz jobs are done
+    return job.addFollowOnJobFn(merge_hspz_batches, name_A, genome_A, name_B, genome_B, params, batch_pafs,
+                                walltime=cactus_walltime()).rv()
 
 
-def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=None):
+def run_hspz_lastz(job, name_A, name_B, distance, params, segments_id, two_bit_ids):
+    """ lastz's half of an alignment with hspZ, on a batch of the segment files run_hspz left (segments_id, a tar),
+    with the genomes as cactus-hspz made them for lastz (two_bit_ids): their alignments """
+    work_dir = job.fileStore.getLocalTempDir()
+    alignment_file = os.path.join(work_dir, '{}_{}.paf'.format(name_A, name_B))
+    with tarfile.open(job.fileStore.readGlobalFile(segments_id)) as tar:
+        tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+    for name, two_bit_id in zip(TWO_BIT_FILES, two_bit_ids):
+        job.fileStore.readGlobalFile(two_bit_id, os.path.join(work_dir, 'segments', name))
+    lastz_params_node = params.find("blast")
+    cpu = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)
+    # the batch has the genomes, which its manifest covers as it does the segments
+    lastz_cmd = ['cactus-hspz', '--format=paf:wfmash'] + get_lastz_params(name_A, name_B, distance, params).split(' ') + \
+        ['--segmentsIn=segments', '--threads={}'.format(int(job.cores))]
+    cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, cpus=cpu, job_memory=job.memory)
+    return job.fileStore.writeGlobalFile(alignment_file)
+
+
+def merge_hspz_batches(job, name_A, genome_A, name_B, genome_B, params, batch_pafs):
+    """ Have merge_hspz_alignments put the alignments of an hspZ pair's lastz jobs (batch_pafs) together, with what
+    their size needs """
+    paf_bytes = sum(paf.size for paf in batch_pafs)
+    genome_bytes = genome_A.size + genome_B.size
+    left_align = get_left_align_mode(params.find("blast")) is not None
+    seconds = HSPZ_MERGE_SECONDS + (HSPZ_MERGE_SECONDS_PER_GENOME_BYTE * genome_bytes +
+                                    HSPZ_MERGE_SECONDS_PER_PAF_BYTE * paf_bytes if left_align else 0)
+    return job.addChildJobFn(merge_hspz_alignments, name_A, genome_A, name_B, genome_B, params, batch_pafs,
+                             # each lastz job's alignments, them together, and moved; and the genomes
+                             disk=3 * paf_bytes + (genome_bytes if left_align else 0) + 2**30,
+                             memory=cactus_clamp_memory(2**31 + (int(1.25 * genome_bytes) if left_align else 0)),
+                             walltime=cactus_walltime(seconds, io_bytes=2 * paf_bytes + (genome_bytes if left_align else 0))).rv()
+
+
+def merge_hspz_alignments(job, name_A, genome_A, name_B, genome_B, params, batch_pafs):
+    """ The alignments of an hspZ pair: those of its lastz jobs (batch_pafs), in order, with <blast leftAlign>
+    applied to them, which does each alignment alone, as it does on a lastz job's alignments """
+    work_dir = job.fileStore.getLocalTempDir()
+    alignment_file = os.path.join(work_dir, '{}_{}.paf'.format(name_A, name_B))
+    concat_global_files(job, batch_pafs, alignment_file)
+    lastz_params_node = params.find("blast")
+    if get_left_align_mode(lastz_params_node) is not None:
+        genome_a_file = os.path.join(work_dir, '{}.fa'.format(name_A))
+        genome_b_file = os.path.join(work_dir, '{}.fa'.format(name_B))
+        job.fileStore.readGlobalFile(genome_A, genome_a_file)
+        job.fileStore.readGlobalFile(genome_B, genome_b_file)
+        alignment_file = left_align_paf(alignment_file, [genome_a_file, genome_b_file], lastz_params_node, job)
+    return job.fileStore.writeGlobalFile(alignment_file)
+
+
+def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
     # Create a local temporary file to put the alignments in.
     work_dir = job.fileStore.getLocalTempDir()
     alignment_file = os.path.join(work_dir, '{}_{}.paf'.format(name_A, name_B))
@@ -239,15 +330,8 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_se
     kegalign = gpu > 0 and not hspz
     lastz_params = get_lastz_params(genome_A, genome_B, distance, params)
     if hspz:
-        # hspZ has found the HSPs, in the job that had the GPUs (run_hspz): this one has lastz extend them
-        if hspz_segments is None:
-            raise RuntimeError('With <blast gpuAligner="hspz"> the lastz job follows run_hspz, which gives it hspZ\'s segments')
-        with tarfile.open(job.fileStore.readGlobalFile(hspz_segments)) as tar:
-            tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
-        lastz_bin = 'cactus-hspz'
-        suffix_a, suffix_b = '', ''
-        lastz_params += ' --segmentsIn=segments --threads={}'.format(int(job.cores))
-        gpu = 0
+        raise RuntimeError('With <blast gpuAligner="hspz"> run_hspz aligns a pair, and has run_hspz_lastz extend what '
+                           'hspZ found')
     elif kegalign:
         lastz_bin = 'run_kegalign'
         suffix_a, suffix_b = '', ''
@@ -277,17 +361,25 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_se
     # Return the alignment file
     return job.fileStore.writeGlobalFile(alignment_file)
 
+def get_left_align_mode(blast_node):
+    """ <blast leftAlign>: "left" or "canonical", or None for none """
+    mode = getOptionalAttrib(blast_node, "leftAlign", typeFn=str, default="none")
+    if mode in ("none", "0"):
+        return None
+    if mode not in ("left", "canonical"):
+        raise RuntimeError('<blast leftAlign> must be none, left or canonical, not {}'.format(mode))
+    return mode
+
+
 def left_align_paf(alignment_file, fasta_files, blast_node, job):
     """ Apply <blast leftAlign> to a PAF of alignments between the given (uncompressed) fastas, returning the
     PAF to use.  "left" puts each indel at the left of the target's forward strand, which only makes alignments
     agree when every pair shares a strand -- with a sequence aligned to one on its reverse strand it makes the
     transitive closure worse than doing nothing.  "canonical" puts it at whichever end of its repeat reads
     smaller than the reverse complement, which does not depend on the pair or on strand.  Only the cigars change """
-    mode = getOptionalAttrib(blast_node, "leftAlign", typeFn=str, default="none")
-    if mode in ("none", "0"):
+    mode = get_left_align_mode(blast_node)
+    if mode is None:
         return alignment_file
-    if mode not in ("left", "canonical"):
-        raise RuntimeError('<blast leftAlign> must be none, left or canonical, not {}'.format(mode))
     out_file = alignment_file + '.left_align'
     cmd = ['paffy', 'left_align', '-i', alignment_file] + (['--canonical'] if mode == "canonical" else []) + fasta_files
     cactus_call(parameters=cmd, outfile=out_file, job_memory=job.memory)

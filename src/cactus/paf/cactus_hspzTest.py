@@ -261,33 +261,128 @@ class TestCase(unittest.TestCase):
         """ hspZ alone, and then lastz alone on the segment files it left, give what the two give together """
         self._require()
         segments_dir = os.path.join(self.work_dir, 'segments')
+        batch_dir = os.path.join(segments_dir, cactus_hspz.BATCH_DIR.format(0))
         out_path = os.path.join(self.work_dir, 'out.paf')
-        common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
-        self.assertEqual(cactus_hspz.main(common + ['--gpus=1', '--threads=2', '--segmentsOut=' + segments_dir]), 0)
-        # hspZ's files and nothing else: no alignments yet
+        common = ['--workDir=' + self.work_dir] + LASTZ_OPTIONS
+        self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--gpus=1', '--threads=2',
+                                                                                '--segmentsOut=' + segments_dir]), 0)
+        # hspZ's files and nothing else: no alignments yet, and one batch without --batchWork
         self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'query.fa', 'segments', 'target.fa'])
-        self.assertGreater(len(cactus_hspz.segment_files(segments_dir)), 2)
+        self.assertEqual(os.listdir(segments_dir), [cactus_hspz.BATCH_DIR.format(0)])
+        self.assertGreater(len(cactus_hspz.segment_files(batch_dir)), 2)
         with open(self.hspz_log) as log_file:
             self.assertEqual(len(log_file.read().splitlines()), 1)
-        self.assertEqual(cactus_hspz.main(common + ['--threads=2', '--segmentsIn=' + segments_dir, '--output=' + out_path]), 0)
+        # the batch has the genomes: lastz's half takes none
+        self.assertEqual(cactus_hspz.main(common + ['--threads=2', '--segmentsIn=' + batch_dir, '--output=' + out_path]), 0)
         self.assertEqual(self._paf_lines(out_path), self._lastz(LASTZ_OPTIONS))
         # lastz's half did not run hspZ, and left hspZ's files as they were
         with open(self.hspz_log) as log_file:
             self.assertEqual(len(log_file.read().splitlines()), 1)
         self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'segments', 'target.fa'])
         with open(os.devnull, 'w') as devnull, unittest.mock.patch.object(sys, 'stderr', devnull):
-            # hspZ's half does not write over what is there, and lastz's needs it to be
-            self.assertEqual(cactus_hspz.main(common + ['--segmentsOut=' + segments_dir]), 1)
+            # hspZ's half does not write over what is there, and lastz's needs it to be, and takes its genomes from it
+            self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsOut=' + segments_dir]), 1)
             self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + os.path.join(self.work_dir, 'none')]), 1)
+            self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsIn=' + batch_dir]), 1)
+
+    def test_batches(self):
+        """ The alignments of hspZ's half's batches, each extended by a lastz half of its own and put together in
+        their order, are those of the two halves in one, in the same order, however many batches there are """
+        self._require()
+        out_path = os.path.join(self.work_dir, 'out.paf')
+        common = ['--workDir=' + self.work_dir, '--threads=2'] + LASTZ_OPTIONS
+        # the files of a query bin, reference bin and strand in runs of one or two
+        with unittest.mock.patch.object(cactus_hspz, 'RUN_SEGMENT_BYTES', 9000):
+            self.assertEqual(cactus_hspz.main([self.target, self.query, '--output=' + out_path] + common), 0)
+            with open(out_path) as out_file:
+                together = out_file.read()
+            self.assertEqual(sorted(together.splitlines()), self._lastz(LASTZ_OPTIONS))
+            counts = set()
+            for batch_work in 0, 0.6, 0.05:
+                segments_dir = os.path.join(self.work_dir, 'segments')
+                self.assertEqual(cactus_hspz.main([self.target, self.query, '--segmentsOut=' + segments_dir] + common +
+                                                  (['--batchWork={}'.format(batch_work)] if batch_work else [])), 0)
+                batches = sorted(os.listdir(segments_dir), key=lambda name: int(name[len('batch'):]))
+                self.assertEqual(batches, [cactus_hspz.BATCH_DIR.format(i) for i in range(len(batches))])
+                counts.add(len(batches))
+                alignments = ''
+                for batch in batches:
+                    batch_dir = os.path.join(segments_dir, batch)
+                    with open(os.path.join(batch_dir, cactus_hspz.LASTZ_WORK_FILE)) as work_file:
+                        work = int(work_file.read())
+                    self.assertTrue(0 < work <= (batch_work or 1000) + 1, work)
+                    self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + batch_dir, '--output=' + out_path]), 0)
+                    with open(out_path) as out_file:
+                        alignments += out_file.read()
+                self.assertEqual(alignments, together)
+                shutil.rmtree(segments_dir)
+            self.assertEqual(len(counts), 3)
+
+    def test_runs(self):
+        """ lastz extends consecutive files of one query bin, reference bin and strand at once, up to
+        RUN_SEGMENT_BYTES; and a batch's runs must be of each of its segment files once """
+        names = ['tmp2.block0.r0.plus.segments', 'tmp1.block0.r0.plus.segments', 'tmp1.block0.r0.plus.split1.segments',
+                 'tmp3.block0.r0.plus.segments', 'tmp1.block0.r0.minus.segments', 'tmp1.block0.r1.plus.segments',
+                 'tmp10.block1.r0.plus.segments']
+        segments_dir = os.path.join(self.work_dir, 'segments')
+        os.mkdir(segments_dir)
+        for name in names + ['plan.tsv']:
+            open(os.path.join(segments_dir, name), 'w').close()
+        sizes = dict(zip(names, [4, 3, 2, 5, 1, 1, 1]))
+        with unittest.mock.patch.object(cactus_hspz, 'RUN_SEGMENT_BYTES', 9):
+            runs = cactus_hspz.plan_runs(segments_dir, sizes)
+        self.assertEqual(runs, [('plus', ['tmp1.block0.r0.plus.segments', 'tmp1.block0.r0.plus.split1.segments',
+                                          'tmp2.block0.r0.plus.segments']),
+                                ('plus', ['tmp3.block0.r0.plus.segments']),
+                                ('minus', ['tmp1.block0.r0.minus.segments']),
+                                ('plus', ['tmp1.block0.r1.plus.segments']),
+                                ('plus', ['tmp10.block1.r0.plus.segments'])])
+        # one file that is more than a run takes is a run alone
+        with unittest.mock.patch.object(cactus_hspz, 'RUN_SEGMENT_BYTES', 2):
+            self.assertEqual(len(cactus_hspz.plan_runs(segments_dir, sizes)), 7)
+        # batches of consecutive runs
+        from types import SimpleNamespace
+        genome = SimpleNamespace(lengths=[10**9])
+        opts = cactus_hspz.parse_args(['t', 'q'])
+        load = cactus_hspz.run_work(0, genome, genome, opts)
+        self.assertAlmostEqual(load, 8)
+        opts['batch_work'] = 2 * load + 9 * cactus_hspz.LASTZ_SECONDS_PER_SEGMENT_BYTE
+        batches = cactus_hspz.plan_batches(runs, sizes, genome, genome, opts)
+        self.assertEqual([[run[1][0] for run in batch] for batch, work in batches],
+                         [['tmp1.block0.r0.plus.segments'], ['tmp3.block0.r0.plus.segments', 'tmp1.block0.r0.minus.segments'],
+                          ['tmp1.block0.r1.plus.segments', 'tmp10.block1.r0.plus.segments']])
+        self.assertAlmostEqual(batches[1][1], 2 * load + 6 * cactus_hspz.LASTZ_SECONDS_PER_SEGMENT_BYTE)
+        opts['batch_work'] = 0
+        self.assertEqual(len(cactus_hspz.plan_batches(runs, sizes, genome, genome, opts)), 1)
+        self.assertEqual(cactus_hspz.plan_batches([], sizes, genome, genome, opts), [([], 0.0)])
+
+        def write_runs(lines):
+            with open(os.path.join(segments_dir, cactus_hspz.RUNS_FILE), 'w') as runs_file:
+                runs_file.write(lines)
+        lines = ''.join('{}\t{}\n'.format(strand, ' '.join(run)) for strand, run in runs)
+        write_runs(lines)
+        self.assertEqual(cactus_hspz.read_runs(segments_dir),
+                         [(strand, [os.path.join(segments_dir, name) for name in run]) for strand, run in runs])
+        for bad, message in ((lines[:-1], 'not a whole runs file'),
+                             (lines.replace(' tmp2.block0.r0.plus.segments', ''), 'are not of its 7 segment files'),
+                             (lines + 'plus\ttmp3.block0.r0.plus.segments\n', 'are not of its 7 segment files'),
+                             (lines.replace('minus\t', 'plus\t'), 'not all of that strand'),
+                             (lines.replace('plus\t', 'both\t', 1), 'is not a runs file')):
+            write_runs(bad)
+            with self.assertRaisesRegex(cactus_hspz.HspzError, message):
+                cactus_hspz.read_runs(segments_dir)
 
     def test_manifest(self):
         """ lastz's half runs on what hspZ's left only if all of it is there as it was left, and nothing else is:
         a seed file lost or cut short between the two would otherwise be alignments lost, and no error """
         self._require()
-        segments_dir = os.path.join(self.work_dir, 'segments')
-        common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
-        self.assertEqual(cactus_hspz.main(common + ['--threads=2', '--segmentsOut=' + segments_dir]), 0)
+        common = ['--workDir=' + self.work_dir] + LASTZ_OPTIONS
+        self.assertEqual(cactus_hspz.main([self.target, self.query] + common + [
+            '--threads=2', '--segmentsOut=' + os.path.join(self.work_dir, 'segments')]), 0)
+        segments_dir = os.path.join(self.work_dir, 'segments', cactus_hspz.BATCH_DIR.format(0))
         names = sorted(os.listdir(segments_dir))
+        # the genomes, as lastz reads them, are in the batch, and the manifest has them too
+        self.assertLess(set(cactus_hspz.TWO_BIT_FILES), set(names))
         manifest_path = os.path.join(segments_dir, cactus_hspz.MANIFEST_FILE)
         with open(manifest_path) as manifest_file:
             manifest = manifest_file.read().splitlines()
@@ -326,6 +421,9 @@ class TestCase(unittest.TestCase):
                    (biggest, change_digit, 'not as hspZ\'s half left it'),
                    (biggest, os.remove, 'files hspZ\'s half left are not in'),
                    (cactus_hspz.LASTZ_MEMORY_FILE, lambda path: write(path, '1\n'), 'not as hspZ\'s half left it'),
+                   (cactus_hspz.RUNS_FILE, half_lines, 'not as hspZ\'s half left it'),
+                   (cactus_hspz.TWO_BIT_FILES[0], lambda path: cut(path, os.path.getsize(path) - 100), 'not as hspZ\'s half left it'),
+                   (cactus_hspz.TWO_BIT_FILES[1], os.remove, 'files hspZ\'s half left are not in'),
                    ('tmp99.block0.r0.plus.segments', lambda path: shutil.copy(os.path.join(os.path.dirname(path), biggest), path),
                     'files hspZ\'s half did not leave'),
                    (cactus_hspz.MANIFEST_FILE, os.remove, 'has no manifest'),
@@ -362,11 +460,15 @@ class TestCase(unittest.TestCase):
         self.assertEqual(os.path.getsize(out_path), 0)
         # in two halves, hspZ's leaves a directory with no segment files in it, and what a lastz would need
         segments_dir = os.path.join(self.work_dir, 'segments')
-        common = [self.target, self.query, '--workDir=' + self.work_dir] + LASTZ_OPTIONS
-        self.assertEqual(cactus_hspz.main(common + ['--segmentsOut=' + segments_dir]), 0)
-        self.assertEqual(sorted(os.listdir(segments_dir)), [cactus_hspz.LASTZ_MEMORY_FILE, cactus_hspz.MANIFEST_FILE])
+        common = ['--workDir=' + self.work_dir] + LASTZ_OPTIONS
+        self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsOut=' + segments_dir]), 0)
+        batch_dir = os.path.join(segments_dir, cactus_hspz.BATCH_DIR.format(0))
+        self.assertEqual(os.listdir(segments_dir), [cactus_hspz.BATCH_DIR.format(0)])
+        self.assertEqual(sorted(os.listdir(batch_dir)), sorted([cactus_hspz.LASTZ_MEMORY_FILE, cactus_hspz.LASTZ_WORK_FILE,
+                                                                cactus_hspz.RUNS_FILE, cactus_hspz.MANIFEST_FILE] +
+                                                               list(cactus_hspz.TWO_BIT_FILES)))
         os.remove(out_path)
-        self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + segments_dir, '--output=' + out_path]), 0)
+        self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + batch_dir, '--output=' + out_path]), 0)
         self.assertEqual(os.path.getsize(out_path), 0)
 
     def test_failure(self):
@@ -652,7 +754,7 @@ class TestCase(unittest.TestCase):
         segments_dir = os.path.join(self.work_dir, 'segments')
         self.assertEqual(cactus_hspz.main([self.target, self.query, '--workDir=' + self.work_dir,
                                            '--segmentsOut=' + segments_dir] + LASTZ_OPTIONS), 0)
-        with open(os.path.join(segments_dir, cactus_hspz.LASTZ_MEMORY_FILE)) as memory_file:
+        with open(os.path.join(segments_dir, cactus_hspz.BATCH_DIR.format(0), cactus_hspz.LASTZ_MEMORY_FILE)) as memory_file:
             # all four targets of 30000 bases, which are fewer than a reference bin of hspZ's, and the longest query,
             # each forwards and reversed
             self.assertEqual(int(memory_file.read()), int(2.1 * (120000 + 17000)) + 2**27)
@@ -791,8 +893,8 @@ class TestCase(unittest.TestCase):
         self.assertEqual(self._paf_lines(out_path), expected)
 
     def test_blast_job(self):
-        """ With <blast gpu> the blast phase runs hspZ in one job and has lastz extend what it found in the
-        next, each through cactus-hspz, with the hspzArguments of the pair's divergence, and gets lastz's
+        """ With <blast gpu> the blast phase runs hspZ in one job, has lastz extend what it found in the next, or
+        in several, each through cactus-hspz, with the hspzArguments of the pair's divergence, and gets lastz's
         alignments.  With gpuAligner="kegalign" its lastz job runs run_kegalign, and without gpu, lastz """
         from toil.common import Toil
         from toil.job import Job
@@ -802,19 +904,22 @@ class TestCase(unittest.TestCase):
         self._require('paffy')
         # as cactus has them by the blast phase: a name and nothing else, which is what paffy goes by
         self.target, self.query = self._write_genomes('')
-        alignments = {}
-        for aligner in 'lastz', 'kegalign', 'hspz':
+        alignments, issued = {}, {}
+        for aligner in 'lastz', 'kegalign', 'hspz', 'hspz-batches':
             params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
             blast = params.find('blast')
-            blast.find(aligner + 'Arguments').set('default', ' '.join(LASTZ_OPTIONS))
+            blast.find(aligner.split('-')[0] + 'Arguments').set('default', ' '.join(LASTZ_OPTIONS))
             if aligner != 'lastz':
                 blast.set('gpu', '1')
-            if aligner == 'hspz':
+            if aligner.startswith('hspz'):
                 # the GPU aligner of the configuration as it is
                 self.assertEqual(blast.attrib['gpuAligner'], 'hspz')
-                # the cores of the lastz job that follows hspZ's, which is the one started here: no more than
-                # hspZ's has, so that Toil could run it there, in the job that has the GPUs
+                # the cores of the lastz jobs that follow hspZ's, which is the one started here: no more than
+                # hspZ's has, so that Toil could run one there, in the job that has the GPUs
                 blast.set('cpu', '2')
+                if aligner == 'hspz-batches':
+                    # a lastz job for each run of hspZ's files
+                    blast.set('hspzBatchSeconds', '0.001')
             else:
                 blast.set('gpuAligner', 'kegalign')
             out_path = os.path.join(self.work_dir, aligner + '.paf')
@@ -826,13 +931,16 @@ class TestCase(unittest.TestCase):
                 target_id = toil.importFile(makeURL(self.target))
                 query_id = toil.importFile(makeURL(self.query))
                 # a distance past every divergence class's, for the default arguments
-                out_id = toil.start(Job.wrapJobFn(run_hspz if aligner == 'hspz' else run_lastz, 'T_0', target_id,
+                out_id = toil.start(Job.wrapJobFn(run_hspz if aligner.startswith('hspz') else run_lastz, 'T_0', target_id,
                                                   'Q_0', query_id, 10.0, params, cores=2))
                 toil.exportFile(out_id, makeURL(out_path))
-            alignments[aligner] = self._paf_lines(out_path)
+            with open(out_path) as out_file:
+                alignments[aligner] = out_file.read()
+            with open(options.logFile) as log_file:
+                issued[aligner] = re.findall(r"Issued job '(\w+)'", log_file.read())
             # each GPU aligner ran for its own configuration only
             self.assertEqual(os.path.exists(self.kegalign_log), aligner != 'lastz')
-            self.assertEqual(os.path.exists(self.hspz_log), aligner == 'hspz')
+            self.assertEqual(os.path.exists(self.hspz_log), aligner.startswith('hspz'))
         # once, with the job's GPU and cores
         with open(self.kegalign_log) as log_file:
             kegalign_runs = log_file.read().splitlines()
@@ -841,18 +949,22 @@ class TestCase(unittest.TestCase):
             re.escape(' '.join(LASTZ_OPTIONS))))
         with open(self.hspz_log) as log_file:
             hspz_runs = log_file.read().splitlines()
-        # by the first of the two jobs only
-        self.assertEqual(len(hspz_runs), 1)
-        self.assertTrue(hspz_runs[0].endswith('--gpus 1 --threads 2 --step 2 --hspthresh 2400 --max-hits {}'.format(
-            cactus_hspz.MAX_HITS)), hspz_runs[0])
-        # and lastz's job was one the leader issued, with what it asks for, which is no GPU: a job that Toil runs
+        # by the first of the jobs only, once in each run
+        self.assertEqual(len(hspz_runs), 2)
+        for hspz_run in hspz_runs:
+            self.assertTrue(hspz_run.endswith('--gpus 1 --threads 2 --step 2 --hspthresh 2400 --max-hits {}'.format(
+                cactus_hspz.MAX_HITS)), hspz_run)
+        # and the lastz jobs were ones the leader issued, with what they ask for, which is no GPU: a job that Toil runs
         # in the allocation of the one before it (as it does an only successor that fits there) is not issued
-        with open(os.path.join(self.work_dir, 'hspz.log')) as log_file:
-            issued = re.findall(r"Issued job '(\w+)'", log_file.read())
-        self.assertEqual(issued, ['run_hspz', 'run_lastz'])
+        self.assertEqual(issued['hspz'], ['run_hspz', 'run_hspz_lastz', 'merge_hspz_batches', 'merge_hspz_alignments'])
+        self.assertEqual(issued['hspz-batches'][0], 'run_hspz')
+        self.assertGreater(issued['hspz-batches'].count('run_hspz_lastz'), 3)
+        self.assertEqual(issued['hspz-batches'][-2:], ['merge_hspz_batches', 'merge_hspz_alignments'])
         self.assertGreater(len(alignments['lastz']), 0)
-        self.assertEqual(alignments['kegalign'], alignments['lastz'])
-        self.assertEqual(alignments['hspz'], alignments['lastz'])
+        for aligner in 'kegalign', 'hspz', 'hspz-batches':
+            self.assertEqual(sorted(alignments[aligner].splitlines()), sorted(alignments['lastz'].splitlines()))
+        # in the same order however many lastz jobs there were
+        self.assertEqual(alignments['hspz-batches'], alignments['hspz'])
 
 
 if __name__ == '__main__':

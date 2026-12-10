@@ -71,6 +71,9 @@
 	<!-- hspzCpu The most cores hspZ's job asks for (fewer if a lastz job's are, which is the lastzCores option): beside one GPU,
 	     hspZ has up to six threads make seeds and two more sort HSPs and ready the next block of the reference.  It took as long
 	     on 4 cores as on 16 for a pair of chromosomes, and four times as long on 1.  The lastz job that follows has lastzCores -->
+	<!-- hspzBatchSeconds How long each lastz job after hspZ's is to take, by cactus-hspz's estimate of its work, which is of the
+	     slowest pairs measured (most take less): hspZ's seeds are dealt out to as many lastz jobs, of lastzCores each, as that
+	     takes.  The alignments are the same however many there are -->
 	<!-- lastzMemory The memory to allocate for each blast job -->
 	<!-- chainContigGroupSize Minimum combined target sequence size (bp) for a paffy split_file partition; contigs below
 	     this threshold are grouped together -->
@@ -124,6 +127,7 @@
 		   gpu="0"
 		   gpuAligner="hspz"
 		   hspzCpu="8"
+		   hspzBatchSeconds="7200"
 		   lastzMemory="littleMemory"
 	       chainContigGroupSize="10000000"
 	       chainSplitMinSize="1000000000"

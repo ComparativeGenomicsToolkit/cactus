@@ -5,11 +5,13 @@ Align two genomes with hspZ and lastz: cactus-hspz target.fa query.fa [options] 
 
 hspZ (https://github.com/hillerlab/hspZ) does lastz's seeding and gap-free extension on GPUs, and stops there:
 it writes the HSPs it finds as lastz segment files, and leaves the gapped extension to whoever runs it.  This
-runs it, then lastz on each of its files (lastz --segments), several at a time, and writes their alignments
-together -- what run_kegalign does for KegAlign, whose kegalign prints the lastz commands to run.
+runs it, then lastz on runs of its files (lastz --segments; see RUN_SEGMENT_BYTES), several at a time, and writes
+their alignments together -- what run_kegalign does for KegAlign, whose kegalign prints the lastz commands to run.
 
 The two halves can be run apart, which is how cactus runs them: hspZ alone where there are GPUs
-(--segmentsOut), and lastz alone, on what that left, where there need be none (--segmentsIn).
+(--segmentsOut), and lastz alone, on what that left, where there need be none (--segmentsIn).  hspZ's half leaves
+the runs in batches (--batchWork), each of which can be given to a lastz half of its own; the alignments of the
+batches, put together in their order, are what one lastz half on all of them would give.
 
 No HSP is lost without an error: hspZ's segment files must hold as many as it says it found (HSP_COUNT), and the
 lastz half checks that it has every file the hspZ half left, as it left it (MANIFEST_FILE).
@@ -87,9 +89,34 @@ LASTZ_BYTES_PER_BASE = 2.1
 # What a lastz holds besides its sequences, 80 MB of which is its traceback
 LASTZ_OVERHEAD = 2**27
 
+# The segment files of one query bin, reference bin and strand differ in their query interval only, and a lastz on each
+# would read the same sequences again: on salamanders, whose seeds were 230,435 files of 4,606 such groups, that was two
+# thirds of the lastz half.  So lastz extends a run of them at once: consecutive files of one group, up to this many
+# bytes, or one file if that is more.  It is the same whatever the machine, so that the alignments are
+RUN_SEGMENT_BYTES = 16 * 2**20
+
+# The seconds a lastz takes for each base of the sequences it reads (3.85 per Gbp measured on salamander chromosomes),
+# and for each byte of segments it extends: 11 us on the salamanders (step 2, ydrop 3000, a pair at 0.034), and on human
+# and mouse as busco5 aligns them (step 1, ydrop 4000) up to 45.  For sizing batches, which have to end before their
+# walltime does, the most
+LASTZ_SECONDS_PER_BASE = 4e-9
+LASTZ_SECONDS_PER_SEGMENT_BYTE = 45e-6
+
 # The file --segmentsOut leaves beside hspZ's, with the most memory one lastz of --segmentsIn on them will need, in
 # bytes, for whoever has to give the lastz half its memory
 LASTZ_MEMORY_FILE = 'lastz-memory'
+
+# The file --segmentsOut leaves beside hspZ's with the work of the lastz half on them, in seconds of one core, by
+# LASTZ_SECONDS_PER_BASE and LASTZ_SECONDS_PER_SEGMENT_BYTE: for whoever has to give it a walltime
+LASTZ_WORK_FILE = 'lastz-work'
+
+# The file --segmentsOut leaves beside hspZ's with the runs of them, in order: a line for each, its strand and its files
+RUNS_FILE = 'runs'
+
+# The directories --segmentsOut leaves, one for each batch of runs, in order (batch0, batch1, ...): each is what
+# --segmentsIn takes, with the genomes as lastz reads them in it too (TWO_BIT_FILES)
+BATCH_DIR = 'batch{}'
+TWO_BIT_FILES = ('target.2bit', 'query.2bit')
 
 # What hspZ prints at the end of a run, of the HSPs it found: its segment files hold a line for each
 HSP_COUNT = re.compile(r'^#HSPs: (\d+)$')
@@ -112,10 +139,13 @@ and lastz for the gapped extension.
   --threads=<N>         threads, for hspZ's seeding and then as lastz jobs at once (default: all cores)
   --output=<file>       where to write the alignments (default: stdout)
   --segmentsOut=<dir>   run hspZ only, which is all that uses a GPU: leave its segment files in <dir>, which
-                        must not exist, and write no alignments.  <dir>/{} has the most memory one lastz
-                        of --segmentsIn will need, in bytes, and <dir>/{} the size and SHA-256 of each file
-  --segmentsIn=<dir>    run lastz only, on the segment files --segmentsOut left for these two genomes and options,
-                        once they are all there as it left them
+                        must not exist, and write no alignments.  They are in batches, <dir>/{batch}, each with
+                        the genomes ({two_bits}), and {memory} (the most memory one lastz of --segmentsIn on
+                        it will need, in bytes), {work} (its work, in seconds of one core) and {manifest} (the
+                        size and SHA-256 of each of its files)
+  --batchWork=<seconds> with --segmentsOut: batches of up to about that much work each (default: one batch)
+  --segmentsIn=<dir>    run lastz only, on a batch --segmentsOut left, once all of it is there as it left it.
+                        It has the genomes: give none
   --workDir=<dir>       where to make a temporary directory (default: the current directory)
 
 lastz options, by where they go:
@@ -125,9 +155,11 @@ lastz options, by where they go:
   --hspz:<option>[=<value>]   any other option of hspZ run, e.g. --hspz:diagonal-runs
   --lastz:<option>[=<value>]  any other option of lastz, e.g. --lastz:allocate:traceback=1.99G
 
-hspZ is given --max-hits {}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
+hspZ is given --max-hits {max_hits}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
 otherwise (0: as much as the GPU allows).
-""".format(LASTZ_MEMORY_FILE, MANIFEST_FILE, ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), MAX_HITS)
+""".replace('{batch}', BATCH_DIR.format('<i>')).replace('{two_bits}', ' and '.join(TWO_BIT_FILES)).replace(
+        '{memory}', LASTZ_MEMORY_FILE).replace('{work}', LASTZ_WORK_FILE).replace('{manifest}', MANIFEST_FILE).format(
+        ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), max_hits=MAX_HITS)
 
 
 class HspzError(Exception):
@@ -142,9 +174,10 @@ def log(message):
 def parse_args(argv):
     """ The two genomes and the options, the lastz ones sorted into those for hspZ and those for lastz """
     opts = {'gpus': 1, 'threads': os.cpu_count() or 1, 'output': None, 'segments_out': None, 'segments_in': None,
-            'work_dir': os.getcwd(), 'hspz': [], 'lastz': [], 'genomes': []}
+            'batch_work': 0.0, 'work_dir': os.getcwd(), 'hspz': [], 'lastz': [], 'genomes': []}
     own = {'--gpus': ('gpus', int), '--threads': ('threads', int), '--output': ('output', str),
-           '--segmentsOut': ('segments_out', str), '--segmentsIn': ('segments_in', str), '--workDir': ('work_dir', str)}
+           '--segmentsOut': ('segments_out', str), '--segmentsIn': ('segments_in', str), '--workDir': ('work_dir', str),
+           '--batchWork': ('batch_work', float)}
     given = {}
     for arg in argv:
         if not arg.startswith('--'):
@@ -173,12 +206,20 @@ def parse_args(argv):
             opts['lastz'].append('--scores=' + scores)
         else:
             raise HspzError('unknown option {}\n\n{}'.format(arg, usage()))
+    if opts['segments_in'] is not None:
+        # the genomes are in the batch, as lastz reads them, and covered by its manifest
+        if opts['genomes']:
+            raise HspzError('--segmentsIn takes the genomes from the batch, which has them ({}): give none'.format(
+                ' and '.join(TWO_BIT_FILES)))
+        opts['genomes'] = [os.path.join(opts['segments_in'], name) for name in TWO_BIT_FILES]
     if len(opts['genomes']) != 2:
         raise HspzError('expected a target and a query, got {}\n\n{}'.format(len(opts['genomes']), usage()))
     if opts['gpus'] < 1 or opts['threads'] < 1:
         raise HspzError('--gpus and --threads must be at least 1')
     if opts['segments_out'] is not None and (opts['segments_in'] is not None or opts['output'] is not None):
         raise HspzError('--segmentsOut runs hspZ only: it cannot be given with --segmentsIn or --output')
+    if opts['batch_work'] < 0 or (opts['batch_work'] and opts['segments_out'] is None):
+        raise HspzError('--batchWork is for --segmentsOut, and cannot be less than 0')
     if '--hspz:max-hits' not in given:
         opts['hspz'] += ['--max-hits', str(MAX_HITS)]
     if '--format' not in given:
@@ -293,16 +334,33 @@ def check_lengths(two_bit, genome):
                 name, genome, length, LASTZ_MAX_SEQUENCE - 1))
 
 
+def bin_bases(two_bit, opts, query=False):
+    """ The most bases one of hspZ's bins of a genome can hold: about the block size (--seq-block-size, and for the
+    query --query-block-size if it is given), which hspZ fills longest sequence first into the least full bin, so
+    that none is over by more than its longest sequence """
+    block = HSPZ_SEQ_BLOCK_SIZE
+    names = ('--seq-block-size', '-B') + (('--query-block-size',) if query else ())
+    for i, arg in enumerate(opts['hspz'][:-1]):
+        if arg in names:
+            block = int(opts['hspz'][i + 1]) or LASTZ_MAX_SEQUENCE
+            if arg == '--query-block-size':
+                break
+    return min(sum(two_bit.lengths), block + max(two_bit.lengths, default=0))
+
+
 def lastz_memory(target, query, opts):
     """ The most memory one lastz of the lastz half on these genomes will need, in bytes, by their longest
     sequences: a lastz holds its targets, which are of one of hspZ's reference bins, and one query at a time, each of
     them twice (LASTZ_BYTES_PER_BASE) """
-    block = HSPZ_SEQ_BLOCK_SIZE
-    for i, arg in enumerate(opts['hspz'][:-1]):
-        if arg in ('--seq-block-size', '-B'):
-            block = int(opts['hspz'][i + 1]) or LASTZ_MAX_SEQUENCE
-    targets = min(sum(target.lengths), block + max(target.lengths, default=0), LASTZ_MAX_SEQUENCE)
+    targets = min(bin_bases(target, opts), LASTZ_MAX_SEQUENCE)
     return int(LASTZ_BYTES_PER_BASE * (targets + max(query.lengths, default=0))) + LASTZ_OVERHEAD
+
+
+def run_work(segment_bytes, target, query, opts):
+    """ The work of a lastz on a run of segment files of these many bytes, in seconds of one core: reading its
+    sequences, which are its targets and its queries, of one bin of each genome, and extending the segments """
+    sequences = min(bin_bases(target, opts), LASTZ_MAX_SEQUENCE) + bin_bases(query, opts, query=True)
+    return LASTZ_SECONDS_PER_BASE * sequences + LASTZ_SECONDS_PER_SEGMENT_BYTE * segment_bytes
 
 
 def make_two_bit(genome, name, work_dir):
@@ -380,6 +438,99 @@ def segment_files(segments_dir):
         key = (int(query_bin), int(interval), int(target_bin), strand != 'plus', int(part) if part else 0)
         files.append((key, os.path.join(segments_dir, name), strand))
     return [(path, strand) for key, path, strand in sorted(files)]
+
+
+def plan_runs(segments_dir, sizes):
+    """ The runs of hspZ's segment files in segments_dir, which lastz extends a run at a time (RUN_SEGMENT_BYTES), in
+    order: each (strand, names), of consecutive files of one query bin, reference bin and strand.  sizes has the
+    bytes of each file, by name """
+    files = []
+    for name in os.listdir(segments_dir) if os.path.isdir(segments_dir) else []:
+        match = SEGMENT_FILE.match(name)
+        if match is None:
+            if name.endswith('.segments'):
+                raise HspzError('{} is not named as hspZ names a segment file'.format(name))
+            continue
+        interval, query_bin, target_bin, strand, part = match.groups()
+        files.append(((int(query_bin), int(target_bin), strand != 'plus'), int(interval), int(part) if part else 0,
+                      name, strand))
+    runs, group, size = [], None, 0
+    for key, interval, part, name, strand in sorted(files):
+        if key != group or (size and size + sizes[name] > RUN_SEGMENT_BYTES):
+            runs.append((strand, []))
+            group, size = key, 0
+        runs[-1][1].append(name)
+        size += sizes[name]
+    return runs
+
+
+def read_runs(segments_dir):
+    """ The runs of a batch, from its RUNS_FILE, each (strand, paths): they must be of each of its segment files once """
+    runs_path = os.path.join(segments_dir, RUNS_FILE)
+    with open(runs_path) as runs_file:
+        lines = runs_file.read().split('\n')
+    runs = []
+    for line in lines[:-1]:
+        strand, tab, names = line.partition('\t')
+        if strand not in ('plus', 'minus') or not names:
+            raise HspzError('{} is not a runs file: {}'.format(runs_path, line))
+        runs.append((strand, names.split(' ')))
+    if lines[-1] != '':
+        raise HspzError('{} is not a whole runs file'.format(runs_path))
+    named = sorted(name for strand, names in runs for name in names)
+    there = sorted(os.path.basename(path) for path, strand in segment_files(segments_dir))
+    if named != there:
+        raise HspzError('the runs of {} are not of its {} segment files, each once'.format(segments_dir, len(there)))
+    for strand, names in runs:
+        if any(SEGMENT_FILE.match(name).group(4) != strand for name in names):
+            raise HspzError('{} has a run of {} that is not all of that strand'.format(runs_path, strand))
+    return [(strand, [os.path.join(segments_dir, name) for name in names]) for strand, names in runs]
+
+
+def plan_batches(runs, sizes, target, query, opts):
+    """ The runs in batches of consecutive runs, each of about --batchWork seconds of one core at most, or all in one
+    batch without it; each (runs, work).  There is always one, which is empty if there are no runs """
+    batches = [([], 0.0)]
+    for strand, names in runs:
+        work = run_work(sum(sizes[name] for name in names), target, query, opts)
+        if batches[-1][0] and opts['batch_work'] and batches[-1][1] + work > opts['batch_work']:
+            batches.append(([], 0.0))
+        batches[-1][0].append((strand, names))
+        batches[-1] = (batches[-1][0], batches[-1][1] + work)
+    return batches
+
+
+def link_or_copy(path, link_path):
+    """ A hard link to the file at path (through a symbolic link), or where there can be none, a copy """
+    try:
+        os.link(os.path.realpath(path), link_path)
+    except OSError:
+        shutil.copyfile(path, link_path)
+
+
+def write_batches(segments_dir, segments_out, batches, files, two_bits, memory, opts):
+    """ Leave the batches of hspZ's segment files, which are in segments_dir, in segments_out: a directory each with
+    its files, its RUNS_FILE, LASTZ_MEMORY_FILE (memory), LASTZ_WORK_FILE, the TWO_BIT_FILES (two_bits, linked) and,
+    last, its MANIFEST_FILE.  files has the file_digest of hspZ's files, as check_hsps found them """
+    os.mkdir(segments_out)
+    two_bit_files = dict(zip(TWO_BIT_FILES, digests('/', [os.path.abspath(path) for path in two_bits], 2)))
+    for i, (runs, work) in enumerate(batches):
+        batch_dir = os.path.join(segments_out, BATCH_DIR.format(i))
+        os.mkdir(batch_dir)
+        batch_files = dict(two_bit_files)
+        for strand, names in runs:
+            for name in names:
+                os.replace(os.path.join(segments_dir, name), os.path.join(batch_dir, name))
+                batch_files[name] = files[name]
+        with open(os.path.join(batch_dir, RUNS_FILE), 'w') as runs_file:
+            runs_file.writelines('{}\t{}\n'.format(strand, ' '.join(names)) for strand, names in runs)
+        with open(os.path.join(batch_dir, LASTZ_MEMORY_FILE), 'w') as memory_file:
+            memory_file.write('{}\n'.format(memory))
+        with open(os.path.join(batch_dir, LASTZ_WORK_FILE), 'w') as work_file:
+            work_file.write('{}\n'.format(int(work) + 1))
+        for name, path in zip(TWO_BIT_FILES, two_bits):
+            link_or_copy(path, os.path.join(batch_dir, name))
+        write_manifest(batch_dir, batch_files, opts['threads'])
 
 
 def file_digest(path):
@@ -461,29 +612,35 @@ def check_manifest(segments_dir, threads):
                 name, segments_dir, size, digest, *listed[name]))
 
 
-def prepare_segments(segments_path, target, query, prefix):
-    """ What lastz needs in order to extend a segment file's HSPs (target and query are LastzGenomes): the names
-    of the target and of the query sequences in it, each in its genome's order, as <run>.targets and <run>.queries,
-    and the segments by query in that order too, as <run>.segments.  lastz reads the named sequences only, and must
-    find the segments' queries in the order it comes to them.  The file is extended in one run of lastz unless its
+def prepare_segments(segments_paths, target, query, prefix):
+    """ What lastz needs in order to extend the HSPs of a segment file, or of several together (segments_paths;
+    target and query are LastzGenomes): the names of the target and of the query sequences in them, each in its
+    genome's order, as <run>.targets and <run>.queries, and the segments by query in that order too, as
+    <run>.segments.  lastz reads the named sequences only, and must find the segments' queries in the order it comes
+    to them.  The segments are extended in one run of lastz unless their
     sequences are in more than one of a genome's 2bit files, or its targets are more than lastz takes at once
     (LASTZ_MAX_SEQUENCE): a run for each file, and each set of targets lastz takes.  Returns the runs, each as the
     target's and the query's 2bit file and <run>, which is prefix.<i> """
+    if isinstance(segments_paths, str):
+        segments_paths = [segments_paths]
     by_query = {}
     targets = set()
-    with open(segments_path) as segments_file:
-        for line in segments_file:
-            fields = line.split()
-            if not fields or fields[0].startswith('#'):
-                continue
-            if len(fields) < 7:
-                raise HspzError('{}: not a segment: {}'.format(segments_path, line.rstrip()))
-            targets.add(fields[0])
-            by_query.setdefault(fields[3], []).append((fields[0], line))
+    for segments_path in segments_paths:
+        with open(segments_path) as segments_file:
+            for line in segments_file:
+                fields = line.split()
+                if not fields or fields[0].startswith('#'):
+                    continue
+                if len(fields) < 7:
+                    raise HspzError('{}: not a segment: {}'.format(segments_path, line.rstrip()))
+                if not line.endswith('\n'):
+                    line += '\n'
+                targets.add(fields[0])
+                by_query.setdefault(fields[3], []).append((fields[0], line))
     for names, genome, what in (targets, target, 'target'), (by_query, query, 'query'):
         unknown = [name for name in names if name not in genome.sequences]
         if unknown:
-            raise HspzError('{}: {} is not a sequence of the {}'.format(segments_path, unknown[0], what))
+            raise HspzError('{}: {} is not a sequence of the {}'.format(' '.join(segments_paths), unknown[0], what))
     # the targets, in the genome's order, in sets of one file that lastz takes at once
     target_set, target_sets, bases = {}, [], 0
     for name in sorted(targets, key=lambda name: target.sequences[name][0]):
@@ -516,12 +673,14 @@ def prepare_segments(segments_path, target, query, prefix):
     return prepared
 
 
-def extend_segments(job, segments_path, strand, target, query, lastz_opts, work_dir):
-    """ Run lastz's gapped extension on one of hspZ's segment files, returning the path of its alignments """
+def extend_segments(job, segments_paths, strand, target, query, lastz_opts, work_dir):
+    """ Run lastz's gapped extension on a run of hspZ's segment files, returning the path of its alignments """
     prefix = os.path.join(work_dir, 'job{}'.format(job))
     alignments_path = prefix + '.out'
+    what = os.path.basename(segments_paths[0]) + (' and {} more'.format(len(segments_paths) - 1)
+                                                  if len(segments_paths) > 1 else '')
     with open(alignments_path, 'w') as alignments_file:
-        for target_file, query_file, run in prepare_segments(segments_path, target, query, prefix):
+        for target_file, query_file, run in prepare_segments(segments_paths, target, query, prefix):
             # the names are of files in work_dir, where lastz runs: it takes the square brackets of a path for
             # its own.  [multiple] on the target is what makes lastz go by the segments' target names
             base = os.path.basename(run)
@@ -534,8 +693,8 @@ def extend_segments(job, segments_path, strand, target, query, lastz_opts, work_
             result = subprocess.run(command, cwd=work_dir, stdout=alignments_file, stderr=subprocess.PIPE,
                                     universal_newlines=True)
             if result.returncode != 0:
-                raise HspzError('{} exited {} on {}:\n{}'.format(' '.join(command), result.returncode,
-                                                                os.path.basename(segments_path), result.stderr[-5000:]))
+                raise HspzError('{} exited {} on {}:\n{}'.format(' '.join(command), result.returncode, what,
+                                                                result.stderr[-5000:]))
             if result.stderr:
                 sys.stderr.write(result.stderr)
             for suffix in '.targets', '.queries', '.segments':
@@ -543,15 +702,15 @@ def extend_segments(job, segments_path, strand, target, query, lastz_opts, work_
     return alignments_path
 
 
-def run_lastz(segments, target, query, opts, work_dir, output):
-    """ Extend each of the segment files with lastz, opts['threads'] of them at a time, and write the
-    alignments to output in the files' order """
+def run_lastz(runs, target, query, opts, work_dir, output):
+    """ Extend each run of segment files with lastz, opts['threads'] runs at a time, and write the alignments to
+    output in the runs' order """
     if shutil.which('lastz') is None:
         raise HspzError('lastz not found: it must be in the PATH')
     executor = ThreadPoolExecutor(max_workers=opts['threads'])
     try:
-        futures = [executor.submit(extend_segments, job, path, strand, target, query, opts['lastz'],
-                                   work_dir) for job, (path, strand) in enumerate(segments)]
+        futures = [executor.submit(extend_segments, job, paths, strand, target, query, opts['lastz'],
+                                   work_dir) for job, (strand, paths) in enumerate(runs)]
         for future in futures:
             alignments_path = future.result()
             with open(alignments_path, 'rb') as alignments_file:
@@ -565,22 +724,26 @@ def run_lastz(segments, target, query, opts, work_dir, output):
 def align(opts, work_dir, output):
     """ Run hspZ on the two genomes and then lastz on what it finds, writing the alignments to output -- or
     one of the two alone, hspZ leaving its segment files in --segmentsOut for the lastz of --segmentsIn """
-    start = time.time()
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
-                                     zip(('target.2bit', 'query.2bit'), opts['genomes'])))
-    target_two_bit, query_two_bit = two_bits
-    log('made 2bit files in {:.0f}s'.format(time.time() - start))
-    check_lengths(target_two_bit, 'target')
-    check_lengths(query_two_bit, 'query')
-
     if opts['segments_in'] is not None:
+        # the batch, the genomes in it included, is checked before anything in it is read
         segments_dir = os.path.abspath(opts['segments_in'])
         if not os.path.isdir(segments_dir):
             raise HspzError('--segmentsIn {} is not a directory'.format(segments_dir))
         start = time.time()
         check_manifest(segments_dir, opts['threads'])
         log('checked the files in {} in {:.0f}s'.format(segments_dir, time.time() - start))
+
+    start = time.time()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
+                                     zip(TWO_BIT_FILES, opts['genomes'])))
+    target_two_bit, query_two_bit = two_bits
+    log('made 2bit files in {:.0f}s'.format(time.time() - start))
+    check_lengths(target_two_bit, 'target')
+    check_lengths(query_two_bit, 'query')
+
+    if opts['segments_in'] is not None:
+        runs = read_runs(segments_dir)
     else:
         segments_dir = os.path.join(work_dir, 'segments')
         seconds, hsps = run_hspz(target_two_bit.path, query_two_bit.path, segments_dir, opts, work_dir)
@@ -588,30 +751,30 @@ def align(opts, work_dir, output):
         start = time.time()
         hspz_files = check_hsps(segments_dir, hsps, opts['threads'])
         log('checked that its segment files hold the {} HSPs it found in {:.0f}s'.format(hsps, time.time() - start))
+        runs = plan_runs(segments_dir, {name: digest[0] for name, digest in hspz_files.items()})
 
-    if opts['segments_out'] is not None:
-        # an empty directory if hspZ found nothing, and so made none
-        if os.path.isdir(segments_dir):
-            shutil.move(segments_dir, opts['segments_out'])
-        else:
-            os.mkdir(opts['segments_out'])
-        with open(os.path.join(opts['segments_out'], LASTZ_MEMORY_FILE), 'w') as memory_file:
-            memory_file.write('{}\n'.format(lastz_memory(target_two_bit, query_two_bit, opts)))
-        write_manifest(opts['segments_out'], hspz_files, opts['threads'])
-        log('left {} segment files in {}, and their {}'.format(len(segment_files(opts['segments_out'])),
-                                                              opts['segments_out'], MANIFEST_FILE))
-        return
+        if opts['segments_out'] is not None:
+            start = time.time()
+            batches = plan_batches(runs, {name: digest[0] for name, digest in hspz_files.items()}, target_two_bit,
+                                   query_two_bit, opts)
+            write_batches(segments_dir, opts['segments_out'], batches, hspz_files,
+                          [target_two_bit.path, query_two_bit.path],
+                          lastz_memory(target_two_bit, query_two_bit, opts), opts)
+            log('left {} segment files in {} runs in {} batches in {}, with their {}, in {:.0f}s'.format(
+                sum(len(names) for strand, names in runs), len(runs), len(batches), opts['segments_out'],
+                MANIFEST_FILE, time.time() - start))
+            return
+        runs = [(strand, [os.path.join(segments_dir, name) for name in names]) for strand, names in runs]
 
     start = time.time()
     target, query = LastzGenome(target_two_bit, work_dir), LastzGenome(query_two_bit, work_dir)
     if len(target.files) + len(query.files) > 2:
         log('cut the genomes into {} and {} 2bit files for lastz in {:.0f}s'.format(len(target.files), len(query.files),
                                                                                     time.time() - start))
-    segments = segment_files(segments_dir)
     start = time.time()
-    log('running lastz {} on {} segment files, {} at a time'.format(' '.join(opts['lastz']), len(segments),
-                                                                    opts['threads']))
-    run_lastz(segments, target, query, opts, work_dir, output)
+    log('running lastz {} on {} segment files in {} runs, {} at a time'.format(
+        ' '.join(opts['lastz']), sum(len(paths) for strand, paths in runs), len(runs), opts['threads']))
+    run_lastz(runs, target, query, opts, work_dir, output)
     log('lastz took {:.0f}s'.format(time.time() - start))
 
 
@@ -623,7 +786,8 @@ def main(argv=None):
     work_dir = None
     try:
         opts = parse_args(argv)
-        for genome in opts['genomes']:
+        # those of --segmentsIn are in the batch, which its manifest checks
+        for genome in opts['genomes'] if opts['segments_in'] is None else []:
             if not os.path.isfile(genome):
                 raise HspzError('{} does not exist'.format(genome))
         if opts['segments_out'] is not None:

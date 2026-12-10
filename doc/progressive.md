@@ -617,13 +617,14 @@ See the Terra example above for suggested node type on GCP.
 hspZ only finds the gap-free alignments (HSPs), and lastz then extends them into gapped alignments, which is most of the work and uses no GPU. Cactus runs the two as separate jobs, so that a GPU is only held for as long as hspZ needs it:
 
 * the hspZ job asks for the GPUs (`--gpu`) and a few cores (`hspzCpu` in the configuration file, 8 by default, or `--lastzCores` if that is fewer)
-* the lastz job that follows asks for `--lastzCores` cores and no GPU, and runs that many lastz processes at a time. On a cluster it can run on a node without a GPU
+* the lastz jobs that follow ask for `--lastzCores` cores each and no GPU, and run that many lastz processes at a time. On a cluster they can run on nodes without a GPU. hspZ's HSPs are dealt out to as many of them as it takes for each to have about two hours of work (`hspzBatchSeconds` in the configuration file), by an estimate that allows for the slowest pairs we measured: one job for human and mouse, and 40 to 60 for a pair of salamanders
+* a last job puts their alignments together, in the same order however many lastz jobs there were, so the alignments do not depend on how the work was divided
 
 `--lastzCores` is 16 by default with hspZ (or `--maxCores`, if that is fewer). Its lastz processes keep most of the cores busy, but each pair also has a few minutes of work for one core, so a job of more cores is faster but uses them less well: for human and mouse, 32 cores were 70% busy for 15 minutes, where 16 would be about 83% busy for 26. Each core also needs memory for its lastz, which holds its target and query sequences twice, forwards and reversed: about 2 GiB for human and mouse, and 8.5 GiB for salamanders, whose chromosomes are of 2.1 Gbp. KegAlign needs `--lastzCores` on a cluster, and takes all the cores of a single machine without it.
 
-The genomes are not cut into chunks for hspZ, as they are for lastz and KegAlign (`hspzChunkSize` in the configuration file is big enough that they never are). Each pair of genomes is aligned in one hspZ job and one lastz job, however big the genomes. No sequence of them can be longer than lastz takes, about 2.1 Gbp (2,147,483,631 bases).
+The genomes are not cut into chunks for hspZ, as they are for lastz and KegAlign (`hspzChunkSize` in the configuration file is big enough that they never are). Each pair of genomes is aligned in one hspZ job, however big the genomes. No sequence of them can be longer than lastz takes, about 2.1 Gbp (2,147,483,631 bases).
 
-`cactus-hspz target.fa query.fa > out.paf` does both steps outside of Cactus (`--segmentsOut` and `--segmentsIn` do one each); it needs `hspZ`, `lastz` and `faToTwoBit` in the `PATH`. The lastz options hspZ runs with are the `hspzArguments` in the configuration file.
+`cactus-hspz target.fa query.fa > out.paf` does both steps outside of Cactus (`--segmentsOut` and `--segmentsIn` do one each: `--segmentsOut` leaves the HSPs in batches, `--batchWork` long, and `--segmentsIn` takes one); it needs `hspZ`, `lastz` and `faToTwoBit` in the `PATH`. The lastz options hspZ runs with are the `hspzArguments` in the configuration file.
 
 hspZ needs
 
