@@ -27,7 +27,7 @@ from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
 from cactus.shared.common import cactus_call
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
-from cactus.shared.common import unzip_gz, zip_gz
+from cactus.shared.common import unzip_gz, zip_gz, write_s3
 from cactus.shared.version import cactus_commit
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix

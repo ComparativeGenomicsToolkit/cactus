@@ -765,7 +765,7 @@ def graphmap_join_validate_options(options):
         if gfa not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --gfa: {}. Must be one of {{clip, filter, full}}'.format(gfa))
         if gfa == 'clip' and not options.clip:
-            raise RuntimError('--gfa cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--gfa cannot be set to clip since clipping is disabled')
         if gfa == 'filter' and not options.filter:
             raise RuntimeError('--gfa cannot be set to filter since filtering is disabled')
 
@@ -776,7 +776,7 @@ def graphmap_join_validate_options(options):
         if gfa not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --unchopped-gfa: {}. Must be one of {{clip, filter, full}}'.format(gfa))
         if gfa == 'clip' and not options.clip:
-            raise RuntimError('--unchopped-gfa cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--unchopped-gfa cannot be set to clip since clipping is disabled')
         if gfa == 'filter' and not options.filter:
             raise RuntimeError('--unchopped-gfa cannot be set to filter since filtering is disabled')
         
@@ -787,7 +787,7 @@ def graphmap_join_validate_options(options):
         if gbz not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --gbz: {}. Must be one of {{clip, filter, full}}'.format(gbz))
         if gbz == 'clip' and not options.clip:
-            raise RuntimError('--gbz cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--gbz cannot be set to clip since clipping is disabled')
         if gbz == 'filter' and not options.filter:
             raise RuntimeError('--gbz cannot be set to filter since filtering is disabled')
 
@@ -798,7 +798,7 @@ def graphmap_join_validate_options(options):
         if xg not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --xg: {}. Must be one of {{clip, filter, full}}'.format(xg))
         if xg == 'clip' and not options.clip:
-            raise RuntimError('--xg cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--xg cannot be set to clip since clipping is disabled')
         if xg == 'filter' and not options.filter:
             raise RuntimeError('--xg cannot be set to filter since filtering is disabled')
         if xg not in options.xg:
@@ -811,7 +811,7 @@ def graphmap_join_validate_options(options):
         if odgi not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --odgi: {}. Must be one of {{clip, filter, full}}'.format(odgi))
         if odgi == 'clip' and not options.clip:
-            raise RuntimError('--odgi cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--odgi cannot be set to clip since clipping is disabled')
         if odgi == 'filter' and not options.filter:
             raise RuntimeError('--odgi cannot be set to filter since filtering is disabled')
         
@@ -822,7 +822,7 @@ def graphmap_join_validate_options(options):
         if viz not in ['clip', 'full']:
             raise RuntimeError('Unrecognized value for --viz: {}. Must be one of {{clip, full}}'.format(viz))
         if viz == 'clip' and not options.clip:
-            raise RuntimError('--viz cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--viz cannot be set to clip since clipping is disabled')
         if viz == 'filter' and not options.filter:
             raise RuntimeError('--viz cannot be set to filter since filtering is disabled')
 
@@ -833,7 +833,7 @@ def graphmap_join_validate_options(options):
         if draw not in ['clip', 'full']:
             raise RuntimeError('Unrecognized value for --draw: {}. Must be one of {{clip, full}}'.format(draw))
         if draw == 'clip' and not options.clip:
-            raise RuntimError('--draw cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--draw cannot be set to clip since clipping is disabled')
         if draw == 'filter' and not options.filter:
             raise RuntimeError('--draw cannot be set to filter since filtering is disabled')                
 
@@ -844,7 +844,7 @@ def graphmap_join_validate_options(options):
         if chrom_vg not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --chrom-vg: {}. Must be one of {{clip, filter, full}}'.format(chrom_vg))
         if chrom_vg == 'clip' and not options.clip:
-            raise RuntimError('--chrom-vg cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--chrom-vg cannot be set to clip since clipping is disabled')
         if chrom_vg == 'filter' and not options.filter:
             raise RuntimeError('--chrom-vg cannot be set to filter since filtering is disabled')
 
@@ -855,7 +855,7 @@ def graphmap_join_validate_options(options):
         if chrom_og not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --chrom-og: {}. Must be one of {{clip, filter, full}}'.format(chrom_og))
         if chrom_og == 'clip' and not options.clip:
-            raise RuntimError('--chrom-og cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--chrom-og cannot be set to clip since clipping is disabled')
         if chrom_og == 'filter' and not options.filter:
             raise RuntimeError('--chrom-og cannot be set to filter since filtering is disabled')                
     
@@ -866,7 +866,7 @@ def graphmap_join_validate_options(options):
         if vcf not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --vcf: {}. Must be one of {{clip, filter, full}}'.format(vcf))
         if vcf == 'clip' and not options.clip:
-            raise RuntimError('--vcf cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--vcf cannot be set to clip since clipping is disabled')
         if vcf == 'filter' and not options.filter:
             raise RuntimeError('--vcf cannot be set to filter since filtering is disabled')        
 
@@ -888,7 +888,7 @@ def graphmap_join_validate_options(options):
         if snarl_stats not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --snarlStats: {}. Must be one of {{clip, filter, full}}'.format(snarl_stats))
         if snarl_stats == 'clip' and not options.clip:
-            raise RuntimError('--snarlStats cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--snarlStats cannot be set to clip since clipping is disabled')
         if snarl_stats == 'filter' and not options.filter:
             raise RuntimeError('--snarlStats cannot be set to filter since filtering is disabled')
 
@@ -910,7 +910,7 @@ def graphmap_join_validate_options(options):
         if giraffe not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --giraffe: {}. Must be one of {{clip, filter, full}}'.format(giraffe))
         if giraffe == 'clip' and not options.clip:
-            raise RuntimError('--giraffe cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--giraffe cannot be set to clip since clipping is disabled')
         if giraffe == 'filter' and not options.filter:
             raise RuntimeError('--giraffe cannot be set to filter since filtering is disabled')
 
@@ -921,7 +921,7 @@ def graphmap_join_validate_options(options):
         if lrGiraffe not in ['clip', 'filter', 'full']:
             raise RuntimeError('Unrecognized value for --lrGiraffe: {}. Must be one of {{clip, filter, full}}'.format(lrGiraffe))
         if lrGiraffe == 'clip' and not options.clip:
-            raise RuntimError('--lrGiraffe cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--lrGiraffe cannot be set to clip since clipping is disabled')
         if lrGiraffe == 'filter' and not options.filter:
             raise RuntimeError('--lrGiraffe cannot be set to filter since filtering is disabled')        
 
@@ -932,7 +932,7 @@ def graphmap_join_validate_options(options):
         if haplo not in ['clip', 'full']:
             raise RuntimeError('Unrecognized value for --haplo: {}. Must be one of {{clip, full}}'.format(haplo))
         if haplo == 'clip' and not options.clip:
-            raise RuntimError('--haplo cannot be set to clip since clipping is disabled')
+            raise RuntimeError('--haplo cannot be set to clip since clipping is disabled')
         # you always want a gbz with haplo
         if haplo not in options.gbz:
             logger.warning("Activating --gbz {} since --haplo {} was specified".format(haplo, haplo))
