@@ -766,8 +766,8 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     kmer_bin_job = None
     kmer_bins = None
     if options.mgSplitKmerBin:
-        kmer_bin_job = prev_job.addFollowOnJobFn(kmer_bin_workflow, split_config_wrapper, seq_id_map, options.reference[0],
-                                                 options.permissiveContigFilter, walltime=cactus_walltime())
+        kmer_bin_job = sanitize_job.addFollowOnJobFn(kmer_bin_workflow, split_config_wrapper, seq_id_map, options.reference[0],
+                                                     options.permissiveContigFilter, walltime=cactus_walltime())
         map_seq_id_map, kmer_bins = kmer_bin_job.rv(0), kmer_bin_job.rv(1)
     # with --mgSplit this is the reference-only splitting pass, which trains no model: it only gets one from --scoresFile
     graphmap_job = Job.wrapJobFn(minigraph_workflow, gm_options, split_config_wrapper, map_seq_id_map, sv_gfa_id, graph_event, False,
