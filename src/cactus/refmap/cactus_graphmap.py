@@ -1120,7 +1120,44 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     if options.reference:
         reference = options.reference if type(options.reference) is str else options.reference[0]
         genome_names.add(reference)
+    # the genomes to map, grouped into minigraph calls of about <graphmap minigraphMapBatchBytes> of fasta
+    # each (minigraph_map_batch), or each in a job of its own (minigraph_map_one) when that is 0.  Only the
+    # per-chromosome pass (batch) is grouped: there every job loads and indexes the same whole-genome
+    # graph to map a few contigs on mostly idle cores
+    batch_jobs = {}
+    graphmap_node = findRequiredNode(config.xmlRoot, "graphmap")
+    batch_bytes = getOptionalAttrib(graphmap_node, "minigraphMapBatchBytes", typeFn=int, default=0)
+    if batch_bytes > 0 and options.batch:
+        batch_cores = getOptionalAttrib(graphmap_node, "minigraphMapBatchCores", typeFn=int, default=mg_cores)
+        if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+            batch_cores = min(batch_cores, cactus_cpu_count(), int(options.maxCores) if options.maxCores else sys.maxsize)
+        to_map = [(event, fasta_raw_size(fa_id)) for event, fa_id in fa_id_map.items() if not (in_gaf_map and event in in_gaf_map)]
+        batches = minigraph_map_batches(to_map, batch_bytes)
+        for i, batch in enumerate(batches):
+            fa_ids = [fa_id_map[event] for event in batch]
+            fa_bytes = sum(fasta_raw_size(fa_id) for fa_id in fa_ids)
+            batch_name = '{}.batch{}of{}'.format(options.mg_chrom_name, i + 1, len(batches))
+            batch_job = top_job.addChildJobFn(minigraph_map_batch, config, batch_name, batch, fa_ids, gfa_id, scores_id=scores_id,
+                                              gaf_only=gaf_only, reference=reference,
+                                              cores=batch_cores,
+                                              memory=cactus_clamp_memory(minigraph_map_batch_memory(
+                                                  gfa_id.size, [fasta_raw_size(fa_id) for fa_id in fa_ids], batch_cores)),
+                                              disk=6*fa_bytes + (2 if left_align and not gaf_only else 1)*gfa_id.size,
+                                              walltime=cactus_walltime(minigraph_map_batch_secs(fa_bytes, batch_cores, gaf_only),
+                                                                       io_bytes=2*fa_bytes + gfa_id.size))
+            for event in batch:
+                batch_jobs[event] = batch_job
+        RealtimeLogger.info('Mapping {} genomes of {} in {} minigraph calls of up to {} bytes of fasta on {} cores'.format(
+            len(to_map), options.mg_chrom_name, len(batches), batch_bytes, batch_cores))
+
     for event, fa_id in fa_id_map.items():
+        if event in batch_jobs:
+            # each genome's own outputs, cut out of its batch's: the merges below see what they always have
+            gaf_id_map[event] = batch_jobs[event].rv(event, 0)
+            paf_id_map[event] = batch_jobs[event].rv(event, 1)
+            if exact_filter:
+                junction_id_map[event] = batch_jobs[event].rv(event, 2)
+            continue
         # the fasta's size uncompressed: a pangenome's are bgzipped
         fa_size = fasta_raw_size(fa_id)
         mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
@@ -1335,6 +1372,7 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
     (PanSN GAF, None, None): the same GAF as the mapping publishes, without deriving a PAF from it.
     Otherwise returns what stable_gaf_to_paf() does.  reference is the (first) reference event """
 
+    start_time = timeit.default_timer()
     work_dir = job.fileStore.getLocalTempDir()
     gfa_path = os.path.join(work_dir, "mg.gfa")
     fa_path = os.path.join(work_dir, "{}.fa".format(event_name))
@@ -1346,6 +1384,22 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
     # plain or (bg)gzipped: minigraph, cactus_softmask2hardmask and paffy left_align all read either
     job.fileStore.readGlobalFile(fa_file_id, fa_path)
 
+    cactus_call(parameters=minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, scores_id),
+                job_memory=job.memory)
+
+    if gaf_only:
+        # what stable_gaf_to_paf() below publishes: minigraph's own GAF, renamed to PanSN
+        pansn_gaf_path = gaf_path + '.pansn'
+        gaf_to_pansn(gaf_path, pansn_gaf_path)
+        result = job.fileStore.writeGlobalFile(pansn_gaf_path), None, None
+    else:
+        result = stable_gaf_to_paf(job, config, gaf_path, gfa_path, fa_path=fa_path, reference=reference)
+    RealtimeLogger.info('Mapped {} in {:.1f} s on {} cores'.format(event_name, timeit.default_timer() - start_time, int(job.cores)))
+    return result
+
+def minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, scores_id=None):
+    """ the command minigraph_map_one() and minigraph_map_batch() map with: minigraph with the config's
+    mapping options on the job's cores, behind the optional hardmasking of the fasta """
     # parse options from the config
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
     minigraph_opts = getOptionalAttrib(xml_node, "minigraphMapOptions", str, default="")     
@@ -1375,16 +1429,198 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
 
     # run minigraph mapping
     cmd += [["minigraph", gfa_path, mg_fa_path, "-o", gaf_path] + opts_list]
+    return cmd
 
-    cactus_call(parameters=cmd, job_memory=job.memory)
+# minigraph_map_batch() resources, measured on batches of 4-48 HPRC haplotypes mapped at -t 28-32 to the
+# per-chromosome graphs of a 30- and a 464-haplotype run (each holding the whole of CHM13, ~3.2 GB of GFA):
+# - peak memory is the graph and its index, ~6.1x the GFA, plus ~33.4 bytes per bp of the contigs being mapped at
+#   once (one per thread), not of the whole batch: 87.6 GB for 48 chr20 haplotypes (32 of their 56 contigs at
+#   once), 153.9 GB for 16 chr1 haplotypes (32 contigs), 52.4 GB for 4 of them (8 contigs)
+# - minigraph used ~7,700 CPU s per GB of chr20 fasta and ~5,300 per GB of chr1 against the 464-haplotype graphs,
+#   keeping 77-88% of 32 threads busy.  Graphs of more haplotypes take longer: --walltimeFactor and Toil's
+#   --doubleTime are there for that
+# - the one-threaded filter chain took 55-95 s per batch: ~55 s of reading the graph, which MINIGRAPH_MAP_SECS
+#   covers, and ~12 s per GB of fasta
+MINIGRAPH_MAP_BATCH_GFA_MEM = 7
+MINIGRAPH_MAP_BATCH_FA_MEM = 36
+MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
+MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
+MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
 
-    if gaf_only:
-        # what stable_gaf_to_paf() below publishes: minigraph's own GAF, renamed to PanSN
-        pansn_gaf_path = gaf_path + '.pansn'
-        gaf_to_pansn(gaf_path, pansn_gaf_path)
-        return job.fileStore.writeGlobalFile(pansn_gaf_path), None, None
+def minigraph_map_batch_memory(gfa_bytes, fa_sizes, cores):
+    """ memory for a minigraph_map_batch() job: the graph and its index, which every job pays once, and the
+    working memory of the contigs minigraph maps at once, one per thread: at most the biggest genomes of the
+    batch, as many as it has cores (a genome is a chromosome here, in one or a few contigs).  The filter chain
+    runs after minigraph has exited and holds less: the graph, its node sequences and the batch's fasta """
+    in_flight = sum(sorted(fa_sizes, reverse=True)[:max(1, int(cores))])
+    return max(MINIGRAPH_MAP_BATCH_GFA_MEM * gfa_bytes + MINIGRAPH_MAP_BATCH_FA_MEM * in_flight,
+               3 * gfa_bytes + 2 * sum(fa_sizes))
 
-    return stable_gaf_to_paf(job, config, gaf_path, gfa_path, fa_path=fa_path, reference=reference)
+def minigraph_map_batch_secs(fa_bytes, cores, gaf_only=False):
+    """ walltime estimate for a minigraph_map_batch() job """
+    secs = MINIGRAPH_MAP_SECS + MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB * fa_bytes / 1e9 / (MINIGRAPH_MAP_BATCH_EFFICIENCY * max(1, cores))
+    if not gaf_only:
+        secs += MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB * fa_bytes / 1e9
+    return secs
+
+def minigraph_map_batches(sizes, batch_bytes):
+    """ the genomes of sizes, [(event, fasta bytes)] in mapping order, cut into consecutive batches of
+    about equal bytes and at most batch_bytes each (a genome bigger than that is a batch of its own) """
+    total = sum(size for _, size in sizes)
+    if not sizes:
+        return []
+    n = max(1, -(-total // batch_bytes))
+    target = total / n
+    batches, batch, batch_size = [], [], 0
+    for event, size in sizes:
+        # start a new batch when this genome would take the current one past the cap, or more than half
+        # of it past the even share
+        if batch and (batch_size + size > batch_bytes or batch_size + size / 2 > target):
+            batches.append(batch)
+            batch, batch_size = [], 0
+        batch.append(event)
+        batch_size += size
+    batches.append(batch)
+    return batches
+
+def split_lines_by_event(in_path, prefixes, out_paths, ordered=True, counts=None):
+    """ write each line of in_path to out_paths[event], event the one prefixes (id=EVENT| -> EVENT) gives
+    its first field (a cactus-named query).  ordered checks that each event's lines are contiguous and
+    the events in the order of out_paths, as a GAF or PAF of a batch must have them.  counts, if given,
+    gets each event's number of lines """
+    order = {event: i for i, event in enumerate(out_paths)}
+    out_files = {event: open(path, 'w') for event, path in out_paths.items()}
+    last = -1
+    try:
+        with open(in_path, 'r') as in_file:
+            for line in in_file:
+                bar = line.find('|')
+                event = prefixes.get(line[:bar + 1]) if bar >= 0 else None
+                if event is None:
+                    raise RuntimeError('{}: line names no genome of its batch: {}'.format(in_path, line[:200]))
+                if ordered:
+                    if order[event] < last:
+                        raise RuntimeError('{}: {} comes back after the next genome started'.format(in_path, event))
+                    last = order[event]
+                out_files[event].write(line)
+                if counts is not None:
+                    counts[event] = counts.get(event, 0) + 1
+    finally:
+        for out_file in out_files.values():
+            out_file.close()
+
+def rebase_junction_rows(in_path, prefixes, out_paths, offsets):
+    """ split gaffilter's junction log for a batch into one per genome, as gaffilter writes it for that
+    genome alone.  The rows (JUNCTION_COLUMNS) are in query-name order, one genome's contiguous, which is
+    its own order; what differs are the record indices (p_idx, q_idx and the one in a trim:IDX: act),
+    which count the batch's GAF: offsets gives the batch index of each genome's first record """
+    col = {name: i for i, name in enumerate(JUNCTION_COLUMNS)}
+    out_files = {event: open(path, 'w') for event, path in out_paths.items()}
+    try:
+        with open(in_path, 'r') as in_file:
+            for line in in_file:
+                toks = line.rstrip('\n').split('\t')
+                bar = toks[0].find('|')
+                event = prefixes.get(toks[0][:bar + 1]) if bar >= 0 else None
+                if event is None or len(toks) != len(JUNCTION_COLUMNS):
+                    raise RuntimeError('{}: unexpected junction row: {}'.format(in_path, line[:200]))
+                off = offsets[event]
+                for name in ('p_idx', 'q_idx'):
+                    toks[col[name]] = str(int(toks[col[name]]) - off)
+                act = toks[col['act']]
+                if act.startswith('trim:'):
+                    parts = act.split(':')
+                    parts[1] = str(int(parts[1]) - off)
+                    toks[col['act']] = ':'.join(parts)
+                out_files[event].write('\t'.join(toks) + '\n')
+    finally:
+        for out_file in out_files.values():
+            out_file.close()
+
+def minigraph_map_batch(job, config, name, events, fa_file_ids, gfa_file_id, scores_id=None, gaf_only=False, reference=None):
+    """ map a batch of genomes with one minigraph call over their fastas, concatenated in the given order,
+    and run the filter chain (stable_gaf_to_paf_local) once over the batch.  Returns {event: (PanSN GAF id,
+    PAF id, junction log id)}, for each genome exactly what minigraph_map_one() returns for it alone:
+
+    - minigraph maps each contig on its own and writes the records in input order;
+    - gaffilter decides each query on its own records and those of the other contigs of its haplotype
+      (the query name up to its first |, so one genome);
+    - gaf2unstable, gaf2paf, paffy left_align, the awk and gaf_to_pansn work line by line.
+
+    What is not per genome is undone here: each genome's GAF, PAF and junction rows are cut out of the
+    batch's, and the junction rows' record indices, which count the batch's GAF, are rebased to the
+    genome's own (rebase_junction_rows).  gaffilter's summary is logged once, for the whole batch.
+    gaf_only gives (PanSN GAF id, None, None) per genome, as minigraph_map_one() does.  name (CHROM.batchIofN)
+    names the batch's files and log lines """
+    times = [('start', timeit.default_timer())]
+    work_dir = job.fileStore.getLocalTempDir()
+    gfa_path = os.path.join(work_dir, "mg.gfa")
+    fa_path = os.path.join(work_dir, "{}.fa".format(name))
+    gaf_path = os.path.join(work_dir, "{}.gaf".format(name))
+    job.fileStore.readGlobalFile(gfa_file_id, gfa_path)
+    # one plain fasta: the genomes may be kept bgzipped in the jobstore, and a missing last newline would join
+    # one genome's last line to the next genome's first header
+    with open(fa_path, 'wb') as fa_file:
+        for fa_file_id in fa_file_ids:
+            with job.fileStore.readGlobalFileStream(fa_file_id) as fa_stream:
+                gzipped = fa_stream.read(2) == b'\x1f\x8b'
+            last = b'\n'
+            with job.fileStore.readGlobalFileStream(fa_file_id) as fa_stream:
+                in_stream = gzip.GzipFile(fileobj=fa_stream) if gzipped else fa_stream
+                while True:
+                    chunk = in_stream.read(1 << 24)
+                    if not chunk:
+                        break
+                    fa_file.write(chunk)
+                    last = chunk[-1:]
+            if last != b'\n':
+                fa_file.write(b'\n')
+    RealtimeLogger.info('Mapping {}: {} genomes ({} bytes of fasta) in one minigraph call on {} cores: {}'.format(
+        name, len(events), os.path.getsize(fa_path), int(job.cores), ' '.join(events)))
+    times.append(('inputs', timeit.default_timer()))
+
+    cactus_call(parameters=minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, scores_id),
+                job_memory=job.memory)
+    times.append(('minigraph', timeit.default_timer()))
+
+    # each genome's records, which gaffilter's record indices count from the batch's first
+    prefixes = {'id={}|'.format(event): event for event in events}
+    event_paths = {event: os.path.join(work_dir, 'genome{}'.format(i)) for i, event in enumerate(events)}
+    counts = {}
+    split_lines_by_event(gaf_path, prefixes, {event: path + '.gaf' for event, path in event_paths.items()}, counts=counts)
+    offsets, offset = {}, 0
+    for event in events:
+        offsets[event] = offset
+        offset += counts.get(event, 0)
+
+    junctions_path = None
+    if not gaf_only:
+        paf_path, junctions_path = stable_gaf_to_paf_local(job, config, gaf_path, gfa_path, fa_path=fa_path,
+                                                           reference=reference)
+        times.append(('filters', timeit.default_timer()))
+        split_lines_by_event(paf_path, prefixes, {event: path + '.paf' for event, path in event_paths.items()})
+        os.remove(paf_path)
+        if junctions_path:
+            rebase_junction_rows(junctions_path, prefixes, {event: path + '.junctions.tsv' for event, path in event_paths.items()},
+                                 offsets)
+    os.remove(gaf_path)
+    os.remove(fa_path)
+
+    results = {}
+    for event in events:
+        path = event_paths[event]
+        gaf_to_pansn(path + '.gaf', path + '.gaf.pansn')
+        os.remove(path + '.gaf')
+        if gaf_only:
+            results[event] = (job.fileStore.writeGlobalFile(path + '.gaf.pansn'), None, None)
+        else:
+            results[event] = (job.fileStore.writeGlobalFile(path + '.gaf.pansn'), job.fileStore.writeGlobalFile(path + '.paf'),
+                              job.fileStore.writeGlobalFile(path + '.junctions.tsv') if junctions_path else None)
+    times.append(('split', timeit.default_timer()))
+    RealtimeLogger.info('Mapped {} in {:.1f} s on {} cores ({})'.format(
+        name, times[-1][1] - times[0][1], int(job.cores),
+        ', '.join('{} {:.1f} s'.format(step, t - times[i][1]) for i, (step, t) in enumerate(times[1:]))))
+    return results
 
 # how many reused GAF records the up-front check resolves before trusting the rest
 GAF_REUSE_CHECK_RECORDS = 1000
@@ -1604,6 +1840,26 @@ def stable_gaf_to_paf(job, config, gaf_path, gfa_path, regranulated=False, fa_pa
 
     fa_path is the (plain or gzipped) fasta of the mapped genome, which <graphmap leftAlign> needs """
 
+    unstable_paf_path, junctions_path = stable_gaf_to_paf_local(job, config, gaf_path, gfa_path, regranulated=regranulated,
+                                                                fa_path=fa_path, reference=reference)
+    junctions_id = job.fileStore.writeGlobalFile(junctions_path) if junctions_path else None
+
+    # the gaf is published as-is, so put it in PanSN to match the exported minigraph GFA
+    # (the filtering chain above has already consumed gaf_path in its cactus-named form)
+    pansn_gaf_path = gaf_path + '.pansn'
+    gaf_to_pansn(gaf_path, pansn_gaf_path)
+    # nothing reads the cactus-named copy after this, and the job's disk request did not grow
+    # to hold both
+    os.remove(gaf_path)
+
+    # return the stable gaf (minigraph output), the unstable paf and the exact filter's junction log
+    return job.fileStore.writeGlobalFile(pansn_gaf_path), job.fileStore.writeGlobalFile(unstable_paf_path), junctions_id
+
+def stable_gaf_to_paf_local(job, config, gaf_path, gfa_path, regranulated=False, fa_path=None, reference=None):
+    """ the filter chain of stable_gaf_to_paf(), on local files: returns the path of the unstable PAF
+    and that of the exact overlap filter's junction log (None when that filter is off).  gaf_path is
+    left in place.  minigraph_map_batch() runs it once over a whole batch of genomes """
+
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
 
     # convert the gaf into unstable gaf (targets are node sequences), through the overlap filter
@@ -1623,12 +1879,10 @@ def stable_gaf_to_paf(job, config, gaf_path, gfa_path, regranulated=False, fa_pa
                            'does not have, it was made against a different pangenome: the GAF must come from the run '
                            'that produced the graph being reused. Underlying error: {}'.format(e))
 
-    junctions_id = None
     if exact_summary_path:
         with open(exact_summary_path) as summary_file:
             for line in summary_file:
                 RealtimeLogger.info('gaffilter {}: {}'.format(os.path.basename(gaf_path), line.rstrip()))
-        junctions_id = job.fileStore.writeGlobalFile(junctions_path)
 
     if regranulated:
         trimmed_path = unstable_gaf_path + '.trimmed'
@@ -1655,16 +1909,7 @@ def stable_gaf_to_paf(job, config, gaf_path, gfa_path, regranulated=False, fa_pa
     if nodes_fa_path:
         os.remove(nodes_fa_path)
 
-    # the gaf is published as-is, so put it in PanSN to match the exported minigraph GFA
-    # (the filtering chain above has already consumed gaf_path in its cactus-named form)
-    pansn_gaf_path = gaf_path + '.pansn'
-    gaf_to_pansn(gaf_path, pansn_gaf_path)
-    # nothing reads the cactus-named copy after this, and the job's disk request did not grow
-    # to hold both
-    os.remove(gaf_path)
-
-    # return the stable gaf (minigraph output), the unstable paf and the exact filter's junction log
-    return job.fileStore.writeGlobalFile(pansn_gaf_path), job.fileStore.writeGlobalFile(unstable_paf_path), junctions_id
+    return unstable_paf_path, junctions_path
 
 # What is left of a merge_pafs job once its staging is accounted for: catFiles runs no command, so
 # this is worker startup and the python copy loop.

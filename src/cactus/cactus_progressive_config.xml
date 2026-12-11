@@ -542,6 +542,8 @@
 	<!-- minScore: ignore PAF lines with score (AS:i) less than this (adding this to filter negative-scoring minimap2 lines) -->
 	<!-- removeMinigraphFromPAF: replace all minigraph contigs with transitive alignments in cactus-align-->
 	<!-- cpu: use up to this many cpus for each minigraph command. -->
+	<!-- minigraphMapBatchBytes: in the per-chromosome mapping of cactus-pangenome (and cactus-graphmap in batch mode), map the genomes of a chromosome in minigraph calls of up to about this many bytes of fasta each, one job per call, instead of one job per genome. A job that maps one genome keeps only about 4 of its cores busy, and loads and indexes the whole graph and runs the filter chain on one core for that genome alone; a batch pays those once. In tests on HPRC chromosomes this held 1.5-4x fewer core-hours than 10-12 core jobs, least on the biggest chromosomes, in a small fraction of the jobs. A batch's memory grows with the contigs it maps at once, one per core. The output is the same, byte for byte. 0 maps each genome in a job of its own, as before -->
+	<!-- minigraphMapBatchCores: cores of each batched minigraph call (above); without the attribute, cpu -->
 	<!-- lastTrain: train the abPOA scoring model from the input instead of using the default (HOXD70) scores: random pieces of typical-sized genomes from the middle of the mash order (trainPartners) are mapped to the reference with minimap2, and cPecan's pair HMM is fitted to the alignments by EM, its substitutions as log-odds and its two gap states as abPOA's two gap pieces. (The name is from LAST's last-train, which this used to run.) With mgSplit, each chromosome gets its own model, and one that can't be trained borrows another chromosome's. Training never fails the run: without a model, the default scores are used. Ignored with scoresFile. [0: off, 1: on] -->
 	<!-- trainPartners: the most partner genomes the pieces are drawn from, the candidates nearest the middle of the mash order -->
 	<!-- trainPieces, trainPieceLength: the sample, this many pieces of this length in all, shared between the partners. The pieces should be long enough to hold the long indels that the long-gap state (trainLongGap) is trained on -->
@@ -564,6 +566,8 @@
 		 assemblyName="_MINIGRAPH_"
 		 dotHaplotypes="1"
 		 minigraphMapOptions="-c -xasm --par-align --gc-rescue"
+		 minigraphMapBatchBytes="0"
+		 minigraphMapBatchCores="32"
 		 minigraphConstructOptions="-c -xggs --par-align --ggs-cnv --ggs-ends --ggs-end-min 10000"
 		 minimapCollapseOptions="-c -D -xasm5 -m500"
 		 collapse="none"
