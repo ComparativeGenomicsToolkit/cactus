@@ -13,6 +13,8 @@ sequence silently.  Working from the input means such a tool can cost masking, w
 the checks in the callers will catch, but never sequence.
 """
 
+import gzip
+
 from cactus.shared.common import cactus_call
 
 from toil.realtimeLogger import RealtimeLogger
@@ -36,7 +38,8 @@ def longest_record_size(fa_path):
     This is an upper bound on the longest single sequence, which is what the memory
     estimates want, and it is far cheaper to get than an exact base count: it only
     looks for record boundaries and never at the sequence itself, so it runs at
-    roughly memory bandwidth even on a twenty-gigabyte assembly.
+    roughly memory bandwidth even on a twenty-gigabyte assembly.  A gzipped fasta is
+    read uncompressed, and measured as it is uncompressed.
     """
     BLOCK = 8 << 20
     longest = 0
@@ -45,6 +48,8 @@ def longest_record_size(fa_path):
     prev_last_byte = b''  # so a '\n>' straddling a block boundary is still seen
 
     with open(fa_path, 'rb') as f:
+        gzipped = f.read(2) == b'\x1f\x8b'
+    with (gzip.open(fa_path, 'rb') if gzipped else open(fa_path, 'rb')) as f:
         while True:
             block = f.read(BLOCK)
             if not block:

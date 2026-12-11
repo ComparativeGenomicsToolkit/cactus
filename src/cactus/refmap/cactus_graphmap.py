@@ -441,7 +441,7 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
 
     # enforce unique prefixes and unzip fastas
     if sanitize:
-        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         seq_id_map = sanitize_job.rv()
 
     # add unique prefixes to the input PAF
@@ -1121,7 +1121,7 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         reference = options.reference if type(options.reference) is str else options.reference[0]
         genome_names.add(reference)
     for event, fa_id in fa_id_map.items():
-        # the fasta's size uncompressed (it is decompressed locally if it isn't: read_fasta_uncompressed)
+        # the fasta's size uncompressed: a pangenome's are bgzipped
         fa_size = fasta_raw_size(fa_id)
         mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
         if not options.batch:
@@ -1329,19 +1329,6 @@ def gaf_to_pansn(gaf_path, out_path):
         for line in in_file:
             out_file.write(gaf_pansn_re.sub(lambda m: m.group(1) + event_to_pansn_prefix(m.group(2)) + '#', line))
 
-def read_fasta_uncompressed(job, fa_id, fa_path):
-    """ read fa_id, a fasta, to fa_path, and return the path of it uncompressed: fa_path, or beside it if it
-    was gzipped.  a fasta that has been through sanitize_fasta_headers is not, but the per-chromosome
-    fastas of the --mgSplit second pass skip it, and are as the split wrote them.  for the steps that read
-    fasta as plain text: paffy left_align and cactus_softmask2hardmask """
-    job.fileStore.readGlobalFile(fa_id, fa_path)
-    with open(fa_path, 'rb') as fa_file:
-        if fa_file.read(2) != b'\x1f\x8b':
-            return fa_path
-    raw_fa_path = fa_path + '.raw.fa'
-    cactus_call(parameters=['gzip', '-dc', fa_path], outfile=raw_fa_path)
-    return raw_fa_path
-
 def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_id=None, gaf_only=False, reference=None):
     """ Run minigraph to map a Fasta file to a GFA graph, producing a GAF output.  scores_id is a
     trained scoring model to derive minigraph's base-alignment penalties from.  gaf_only returns
@@ -1356,7 +1343,8 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
     gaf_path = os.path.join(work_dir, "{}.gaf".format(event_name))
     
     job.fileStore.readGlobalFile(gfa_file_id, gfa_path)
-    fa_path = read_fasta_uncompressed(job, fa_file_id, fa_path)
+    # plain or (bg)gzipped: minigraph, cactus_softmask2hardmask and paffy left_align all read either
+    job.fileStore.readGlobalFile(fa_file_id, fa_path)
 
     # parse options from the config
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
@@ -1482,7 +1470,8 @@ def translate_gaf_one(job, config, event_name, gaf_file_id, gfa_file_id, genome_
 
     fa_path = None
     if fa_file_id:
-        fa_path = read_fasta_uncompressed(job, fa_file_id, os.path.join(work_dir, "{}.fa".format(event_name)))
+        fa_path = os.path.join(work_dir, "{}.fa".format(event_name))
+        job.fileStore.readGlobalFile(fa_file_id, fa_path)
 
     # the reused GAF is published back (PanSN in, PanSN out, unchanged), so a run that extends a
     # pangenome can itself be extended
@@ -1613,7 +1602,7 @@ def stable_gaf_to_paf(job, config, gaf_path, gfa_path, regranulated=False, fa_pa
     no-op when the graph has not changed, but it is only asked for on the reuse path so that
     mapping keeps running exactly the commands it always has
 
-    fa_path is the (uncompressed) fasta of the mapped genome, which <graphmap leftAlign> needs """
+    fa_path is the (plain or gzipped) fasta of the mapped genome, which <graphmap leftAlign> needs """
 
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
 

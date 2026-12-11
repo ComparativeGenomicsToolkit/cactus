@@ -8,6 +8,7 @@ from cactus.shared.common import cactus_call
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
 from cactus.shared.common import batch_by_size
+from cactus.shared.common import write_fasta_bgzip, FASTA_BGZIP_BYTES_PER_SEC
 
 # Seconds per GB of *input* fasta for sanitize_fasta_header, the busiest job this module
 # defines.  Rank-pairing its command time against its input size gives 42-49 s/GB at the median
@@ -52,9 +53,10 @@ def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False
         SeqIO.write(seq_record, outputFile, 'fasta')
 
     
-def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True):
+def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, bgzip=False):
     """ input must be map of event -> fasta id.  the fastas are sanitized by child jobs of up to
-    SANITIZE_BATCH_BYTES of input each """
+    SANITIZE_BATCH_BYTES of input each.  with bgzip, they are written bgzipped (as FastaFileIDs that carry
+    their size uncompressed), for a pipeline whose every reader of them takes gzip """
     out_fasta_id_map = {}
     events = list(fasta_id_map.keys())
     for batch in batch_by_size(events, [fasta_id_map[event].size for event in events], SANITIZE_BATCH_BYTES):
@@ -62,24 +64,27 @@ def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True):
         batch_bytes = sum(fasta_id.size for fasta_id in batch_id_map.values())
         # fasta_id.size is the compressed size when the input is gzipped, while the job writes
         # the fasta back out uncompressed -- the same reason disk is 7x -- so io_bytes is 4x.
+        # with bgzip, it is then compressed, up to 4x the input when that was gzipped.
         # the fastas are done one at a time, so memory is for the biggest
-        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats,
+        bgzip_secs = 4 * batch_bytes / FASTA_BGZIP_BYTES_PER_SEC if bgzip else 0
+        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats, bgzip,
                                       memory=cactus_clamp_memory(max(fasta_id.size for fasta_id in batch_id_map.values()) * 4),
                                       disk=batch_bytes*7,
-                                      walltime=cactus_walltime(SANITIZE_SECS_PER_GB * batch_bytes / 1e9,
+                                      walltime=cactus_walltime(SANITIZE_SECS_PER_GB * batch_bytes / 1e9 + bgzip_secs,
                                                                io_bytes=4 * batch_bytes))
         for event in batch:
             out_fasta_id_map[event] = batch_job.rv(event)
     return out_fasta_id_map
 
-def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats):
+def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats, bgzip=False):
     """ sanitize_fasta_header on each fasta of a map of event -> fasta id, returning the same map to the
     sanitized fastas """
-    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats)
+    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip)
             for event, fasta_id in fasta_id_map.items()}
 
-def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats):
-    """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary.
+def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=False):
+    """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary (or bgzip it, with bgzip:
+    see sanitize_fasta_headers).
     This doesn't do the full check above (though it could), but will catch serious errors as well as
     make sure everything has a id=EVENT| prefix
 
@@ -104,15 +109,19 @@ def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats):
     else:
         cmd = ['cactus_sanitizeFastaHeaders', in_fa_path, event] + pg_opts
     cactus_call(parameters=cmd, outfile=out_fa_path)
-    out_fa_id = job.fileStore.writeGlobalFile(out_fa_path)
-    
-    job.fileStore.deleteGlobalFile(fasta_id)
 
     if log_stats:
         analysisString = cactus_call(parameters=["cactus_analyseAssembly", os.path.basename(out_fa_path)],
                                      work_dir=work_dir, check_output=True)
         job.fileStore.logToMaster("Assembly stats for %s: %s" % (event, analysisString))
+
+    if bgzip:
+        out_fa_id = write_fasta_bgzip(job, out_fa_path)
+    else:
+        out_fa_id = job.fileStore.writeGlobalFile(out_fa_path)
     
+    job.fileStore.deleteGlobalFile(fasta_id)
+
     return out_fa_id
     
 
