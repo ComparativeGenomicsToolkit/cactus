@@ -659,7 +659,8 @@
 		 />
 	<!-- cactus-graphmap-join options -->
 	<!-- maxNodeLength: chop graphs so that nodes have at most this many bases. set to 0 to disable chopping. if this value exceeds 1024 then vg-based files will have different node id spaces than GFA (GBZ will contain translation) -->
-	<!-- gfaffix: toggle gfaffix normalization on/off -->
+	<!-- gfaffix: toggle affix normalization on/off: in the full graph, collapse the prefixes and suffixes that sibling nodes share, without changing the sequence any path spells -->
+	<!-- affixTool: what collapses the affixes when gfaffix is on.  "vg" (vg mod collapse-affixes) does it on the graph in memory, and leaves the first reference's nodes as they are.  "gfaffix" runs GFAffix on a GFA of the graph, which takes far longer and much more memory on big graphs, and also collapses some affixes that vg leaves because a reference node shares them -->
 	<!-- pathNormalize: toggle path normalization (merge equivalent paths through same site) on/off -->
 	<!-- clipNonMinigraph: clip out regions if the don't align to minigraph (if disabled, clip if they don't align to anything) -->
 	<!-- clipFlank: trim the fringe an aligner leaves where it extended anchors into a repeat, outward from each clipped interval by up to this many bp, for as long as unaligned sequence stays dense.  0 disables -->
@@ -705,6 +706,7 @@
 	<graphmap_join
 		 maxNodeLength="1024"
 		 gfaffix="1"
+		 affixTool="vg"
 		 pathNormalize="1"
 		 clipNonMinigraph="1"
 		 clipFlank="50000"

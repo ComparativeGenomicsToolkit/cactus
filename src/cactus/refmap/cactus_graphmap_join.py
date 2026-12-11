@@ -427,6 +427,18 @@ def vg_memory(size_bytes, memory):
     multiple of size_bytes, the input vg's size """
     return int(memory[0] + memory[1] * size_bytes)
 
+def affix_tool(config):
+    """ what collapses the affixes that sibling nodes share in the full phase: "vg" (vg mod
+    --collapse-affixes) or "gfaffix", as <graphmap_join affixTool> says, or None when
+    <graphmap_join gfaffix="0"> turns affix collapse off """
+    join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
+    if not getOptionalAttrib(join_xml_node, "gfaffix", typeFn=bool, default=True):
+        return None
+    tool = getOptionalAttrib(join_xml_node, "affixTool", typeFn=str, default="vg")
+    if tool not in ['vg', 'gfaffix']:
+        raise RuntimeError('affixTool must be vg or gfaffix, not "{}"'.format(tool))
+    return tool
+
 
 def main():
     parser = Job.Runner.getDefaultArgumentParser()
@@ -1146,6 +1158,9 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
 
     root_job = vcflib_checks(root_job, options, config.xmlRoot)
 
+    # check affixTool here rather than in each chromosome's full phase
+    affix_tool(config)
+
     # from here on a reference is the vg sample of the reference genome (HG002 for HG002#1), which
     # is how vg selects it.  the genome names themselves are still needed to report on the reference
     # alongside the other genomes, by name
@@ -1217,7 +1232,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                                   walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
             if realign_options:
                 # pgrealign_vg or centrolign_vg runs on the graph cactus-align wrote and hands the full phase
-                # the realigned graph as the GFA its gfaffix step would otherwise make from the vg.  pgrealign_vg
+                # the realigned graph as a GFA, which it reads in place of the vg.  pgrealign_vg
                 # is the first of pgrealign's jobs, and starts the others (pgrealign_realign, pgrealign_replace).
                 # with both, pgrealign_vg runs first, leaving the --centrolign intervals alone, and centrolign_vg
                 # runs on the GFA it made: what pgrealign realigned around an array stays on its nodes
@@ -1847,30 +1862,42 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     join_xml_node = findRequiredNode(config.xmlRoot, "graphmap_join")
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
 
-    # optional gfaffixing -- only happens in full.  gfa_id, from pgrealign_replace or centrolign_replace, is
-    # the graph realigned and already in GFA, which takes the place of the vg here whether or not gfaffix runs
-    do_gfaffix = phase == 'full' and getOptionalAttrib(join_xml_node, "gfaffix", typeFn=bool, default=True)
+    # optional affix collapse -- only happens in full.  gfa_id, from pgrealign_replace or centrolign_replace,
+    # is the graph realigned and already in GFA, which takes the place of the vg here whether or not
+    # affixes are collapsed
+    affixes = affix_tool(config) if phase == 'full' else None
     assert not gfa_id or phase == 'full'
-    if do_gfaffix or gfa_id:
-        normalized_path = vg_path + ('.gfaffixed' if do_gfaffix else '.realigned')
+    if affixes or gfa_id:
+        normalized_path = vg_path + ('.affixed' if affixes else '.realigned')
         gfa_in_path = vg_path + '.gfa'
-        gfa_out_path = normalized_path + '.gfa' if do_gfaffix else gfa_in_path
         if gfa_id:
             job.fileStore.readGlobalFile(gfa_id, gfa_in_path)
-        else:
-            cactus_call(parameters=['vg', 'convert', '-f', vg_path], outfile=gfa_in_path, job_memory=job.memory)
-        if do_gfaffix:
+        if affixes == 'gfaffix':
+            # the GFA round trip: GFAffix reads and writes GFA, and doesn't unchop, so vg does that after
+            gfa_out_path = normalized_path + '.gfa'
+            if not gfa_id:
+                cactus_call(parameters=['vg', 'convert', '-f', vg_path], outfile=gfa_in_path, job_memory=job.memory)
             # GFAffix supports W-lines as reference paths since v0.2.0
             fix_cmd = ['gfaffix', gfa_in_path, '--output_refined', gfa_out_path, '--check_transformation', '--threads', str(job.cores)]
             if options.reference:
                 # a regex, matched anywhere in the path name, and a sample name can have a '.' in it
                 fix_cmd += ['--dont_collapse', '^' + options.reference[0].replace('.', '[.]') + '#']
             cactus_call(parameters=fix_cmd, job_memory=job.memory)
-        # Come back from gfa to vg
-        conv_cmd = [['vg', 'convert', '-g', '-p', gfa_out_path]]
-        # GFAFfix doesn't unchop, so we do that in vg after
-        conv_cmd.append(['vg', 'mod', '-u', '-'])
-        cactus_call(parameters=conv_cmd, outfile=normalized_path)
+            conv_cmd = [['vg', 'convert', '-g', '-p', gfa_out_path], ['vg', 'mod', '-u', '-']]
+        else:
+            # vg mod collapses the affixes on the graph in memory, then unchops.  -z (a path name prefix)
+            # leaves the reference's nodes as they are: none is divided, merged into another or renumbered
+            mod_cmd = ['vg', 'mod']
+            if affixes:
+                mod_cmd += ['--collapse-affixes']
+                if options.reference:
+                    mod_cmd += ['-z', options.reference[0] + '#']
+            mod_cmd += ['-u']
+            if gfa_id:
+                conv_cmd = [['vg', 'convert', '-g', '-p', gfa_in_path], mod_cmd + ['-']]
+            else:
+                conv_cmd = mod_cmd + [vg_path]
+        cactus_call(parameters=conv_cmd, outfile=normalized_path, job_memory=job.memory)
         if gfa_realigned and gfa_verify:
             pgrealign_verify(job, vg_path, normalized_path, gfa_verify)
         vg_path = normalized_path
@@ -1937,7 +1964,7 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
                 if max_node_len > 1024:
                     cmd.append(['vg', 'mod', '-X', str(max_node_len), '-'])
             
-        # GFAFfix can leave uncovered nodes with --dont_collapse.  We filter out here so they dont cause trouble later
+        # GFAffix can leave uncovered nodes with --dont_collapse (affixTool="gfaffix").  We filter out here so they dont cause trouble later
         # Also: any kind of clipping or path dropping can leave uncovered edges, so we remove them with vg clip        
         clip_cmd = ['vg', 'clip', '-d', '1', '-', '-P', options.reference[0]]
         cmd.append(clip_cmd)
@@ -2074,10 +2101,10 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
 
 def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
     """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_replace or
-    centrolign_replace (as option says) wrote, then gfaffixed, spells what it did in before_path, the vg
-    that cactus-align wrote, and has the same name and metadata, failing the job if not.  Checking the
-    two vgs, rather than the GFAs the realigning jobs read and wrote, spares vg parsing GFA, and covers
-    gfaffix and the conversion too """
+    centrolign_replace (as option says) wrote, then collapsed the affixes of, spells what it did in
+    before_path, the vg that cactus-align wrote, and has the same name and metadata, failing the job if
+    not.  Checking the two vgs, rather than the GFAs the realigning jobs read and wrote, spares vg parsing
+    GFA, and covers the affix collapse and the conversion too """
     report_path = after_path + '.pgrealign-verify.json'
     try:
         cactus_call(parameters=['pgrealign', 'verify', '--before', before_path, '--after', after_path,
