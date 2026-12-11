@@ -15,7 +15,7 @@ from sonLib.bioio import newickTreeParser
 from toil.realtimeLogger import RealtimeLogger
 import os
 import math
-from cactus.shared.common import cactus_call, getOptionalAttrib
+from cactus.shared.common import cactus_call, getOptionalAttrib, fasta_raw_size
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import findRequiredNode
 
@@ -391,7 +391,7 @@ def last_train(job, config, seq_order, seq_id_map, ref_name=None):
     name1 = ref_name
 
     # short circuit if ref sequence is too small to have a hope of training        
-    if seq_id_map[name1].size < 500000:
+    if fasta_raw_size(seq_id_map[name1]) < 500000:
         RealtimeLogger.warning('Input fasta for {} too small to train scoring model on.  Will fall back to defaults'.format(os.path.basename(name1)))
         return None
 
@@ -474,14 +474,16 @@ def pick_train_partner(name1, seq_order, seq_id_map, min_size=500000, min_ref_fr
     furthest genome is by construction the outlier, and trained models barely depend on the partner
     anyway (gap open 42-45, extend 1 across the HPRC partners tried with last-train), so a typical
     one is the safest bet. """
-    ref_size = seq_id_map[name1].size
+    # by the size uncompressed: the per-chromosome fastas of the --mgSplit second pass are compressed
+    sizes = {seq: fasta_raw_size(seq_id_map[seq]) for seq in seq_order if seq in seq_id_map}
+    ref_size = fasta_raw_size(seq_id_map[name1])
     candidates = [seq for seq in seq_order if seq != name1 and seq in seq_id_map and
-                  seq_id_map[seq].size > min_size and float(seq_id_map[seq].size) / float(ref_size) > min_ref_frac]
+                  sizes[seq] > min_size and float(sizes[seq]) / float(ref_size) > min_ref_frac]
     if not candidates:
         return [] if all_candidates else None
-    sizes = sorted(seq_id_map[seq].size for seq in candidates)
-    median_size = sizes[len(sizes) // 2]
-    typical = [seq for seq in candidates if median_size / size_band <= seq_id_map[seq].size <= median_size * size_band]
+    candidate_sizes = sorted(sizes[seq] for seq in candidates)
+    median_size = candidate_sizes[len(candidate_sizes) // 2]
+    typical = [seq for seq in candidates if median_size / size_band <= sizes[seq] <= median_size * size_band]
     if typical:
         candidates = typical
     return candidates if all_candidates else candidates[len(candidates) // 2]

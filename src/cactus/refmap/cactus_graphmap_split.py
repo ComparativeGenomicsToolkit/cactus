@@ -17,7 +17,7 @@ from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
 from cactus.progressive.multiCactusTree import MultiCactusTree
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, FastaFileID, fasta_raw_size
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, catFiles, pangenome_file_name, pangenome_seqfile_name
@@ -564,7 +564,8 @@ KMER_BIN_INDEX_SECS = 60
 KMER_BIN_SECS_PER_GB = 50
 # the sequence binned per job.  every job builds the index again, so a group holds ~20 human
 # haplotypes, where the index is a few percent of the job.  it is counted in bytes, not genomes, so
-# that fragmented or one-chromosome inputs make groups of the same weight as whole genomes.  it is a
+# that fragmented or one-chromosome inputs make groups of the same weight as whole genomes, and
+# uncompressed bytes, so that the groups don't depend on how the inputs were compressed.  it is a
 # constant, not drawn from the cores, so that the groups are the same on every run.  the genomes are
 # capped too, as each is a path on the rgfa-bin command line: run through a shell (to log its memory)
 # the command is one argument, which Linux caps at 128 KiB
@@ -589,27 +590,30 @@ def kmer_bin_workflow(job, config, seq_id_map, reference, permissive_contig_filt
     for event, fa_id in seq_id_map.items():
         if event == reference:
             continue
-        if not groups or group_bytes + fa_id.size > KMER_BIN_GROUP_BYTES or len(groups[-1]) == KMER_BIN_GROUP_GENOMES:
+        fa_size = fasta_raw_size(fa_id)
+        if not groups or group_bytes + fa_size > KMER_BIN_GROUP_BYTES or len(groups[-1]) == KMER_BIN_GROUP_GENOMES:
             groups.append({})
             group_bytes = 0
         groups[-1][event] = fa_id
-        group_bytes += fa_id.size
+        group_bytes += fa_size
 
     root_job = Job(walltime=cactus_walltime())
     job.addChild(root_job)
     group_results = []
     for group in groups:
-        sizes = [fa_id.size for fa_id in group.values()]
+        # the time and the index go by the bases; the files are read as they are stored (rgfa-bin reads gzip)
+        sizes = [fasta_raw_size(fa_id) for fa_id in group.values()]
+        stored_bytes = ref_id.size + 2 * sum(fa_id.size for fa_id in group.values())
         cores = min(mg_cores, len(group))
         # the index holds the reference and its sampled k-mers (6.8 GB measured for CHM13), and each
         # thread the contig it is reading, which can be a whole chromosome
         group_job = root_job.addChildJobFn(kmer_bin_group, config, ref_id, group, reference,
                                            cores=cores,
-                                           memory=cactus_clamp_memory(3 * ref_id.size + cores * 2**30),
-                                           disk=ref_id.size + 2 * sum(sizes),
+                                           memory=cactus_clamp_memory(3 * fasta_raw_size(ref_id) + cores * 2**30),
+                                           disk=stored_bytes,
                                            walltime=cactus_walltime(KMER_BIN_INDEX_SECS +
                                                                     KMER_BIN_SECS_PER_GB * (sum(sizes) / cores + max(sizes)) / 1e9,
-                                                                    io_bytes=ref_id.size + 2 * sum(sizes)))
+                                                                    io_bytes=stored_bytes))
         group_results.append(group_job.rv())
     gather_job = root_job.addFollowOnJobFn(kmer_bin_gather, group_results, walltime=cactus_walltime())
     return gather_job.rv(0), gather_job.rv(1)
@@ -1400,7 +1404,8 @@ def split_fas(job, seq_id_map, seq_name_map, split_id_map, event_contigs):
 def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
     """ Use samtools turn on fasta into one for each bin in out_bins.  contigs is this event's (contig, bin,
     size bin) list from split_gfa(), in the order each bin is to be written.  Returns each bin's fasta (empty if
-    the event has nothing in it) and the bases in each size bin the event has contigs in """
+    the event has nothing in it), as a FastaFileID that carries its size uncompressed, and the bases in each size
+    bin the event has contigs in """
 
     # download the fasta
     work_dir = job.fileStore.getLocalTempDir()
@@ -1435,15 +1440,23 @@ def split_fa_into_contigs(job, event, fa_id, fa_name, out_bins, contigs):
             with open(faidx_input_path, 'w') as clean_file:
                 for contig in bin_contigs[out_bin]:
                     clean_file.write('{}\n'.format(contig))
-            cmd = [['samtools', 'faidx', fa_path, '--region-file', faidx_input_path]]
+            # written out uncompressed first, if only to measure it: the --mgSplit second pass reads these as they
+            # are, without the sanitize_fasta_headers pass that would have decompressed them, and sizes its jobs
+            # and choices by the size they have uncompressed
+            raw_fasta_path = contig_fasta_path + '.raw' if is_gz else contig_fasta_path
+            cactus_call(parameters=['samtools', 'faidx', fa_path, '--region-file', faidx_input_path],
+                        outfile=raw_fasta_path)
+            raw_size = os.path.getsize(raw_fasta_path)
             if is_gz:
-                cmd.append(['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores)])
-            cactus_call(parameters=cmd, outfile=contig_fasta_path)
+                cactus_call(parameters=['bgzip', '-l', str(SPLIT_FA_BGZIP_LEVEL), '--threads', str(job.cores), '-c',
+                                        raw_fasta_path], outfile=contig_fasta_path)
+                os.remove(raw_fasta_path)
         else:
             # TODO: review how cases like this are handled
             with open(contig_fasta_path, 'w') as empty_file:
                 empty_file.write("")
-        contig_fa_dict[out_bin] = job.fileStore.writeGlobalFile(contig_fasta_path)
+            raw_size = 0
+        contig_fa_dict[out_bin] = FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(contig_fasta_path), raw_size)
 
     return contig_fa_dict, contig_size_dict
 

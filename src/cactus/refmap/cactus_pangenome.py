@@ -21,7 +21,7 @@ import timeit, time
 from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, FastaFileID, fasta_raw_size
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import makeURL, pangenome_seqfile_name
@@ -466,10 +466,9 @@ def split_reference_ids(job, seq_id_map, references):
     and 335 in chr21.  samples never do this -- they come in pre-split by chromosome, and the
     off-chromosome part of a sample contig is dropped rather than kept in a second subproblem.
 
-    they are already sanitized, and they must also bypass sanitize_fasta_headers_batch below: that
-    deletes its input (sanitize_fasta_header in checkUniqueHeaders.py), and every chromosome shares
-    one file id here, so the first chromosome to sanitize would destroy the reference the other
-    chromosomes' construct jobs are still waiting on """
+    they are already sanitized, as are the per-chromosome fastas the second pass reads alongside them,
+    which the split cut from them.  every chromosome shares one file id here, which is why they are held
+    back from the cleanup that follows the split rather than cleaned up with each chromosome """
     refs = set(references)
     return {k: v for k, v in seq_id_map.items() if k in refs}, \
            {k: v for k, v in seq_id_map.items() if k not in refs}
@@ -482,29 +481,18 @@ def export_split_wrapper(job, wf_output, out_dir, config_node):
     export_split_data(job.fileStore, wf_output[0], wf_output[1], wf_output[2], wf_output[3], out_dir, config_node,
                       export_job=job)
 
-def import_minigraph_batch_wrapper(job, options, config_wrapper, chromfile_path):
-    """ import some data for minigraph batch from the graphmap split chromfile """
+def import_minigraph_batch_wrapper(job, options, config_wrapper, chromfile_path, split_id_map=None):
+    """ import some data for minigraph batch from the graphmap split chromfile.  split_id_map is the split's
+    chrom -> {'fa' : event -> fasta id, ...}: its fastas carry the size they have uncompressed (FastaFileID),
+    which the imports of the same files are given, as everything downstream sizes itself by it """
     input_seqfiles = read_chromfile(chromfile_path)
     input_map = minigraph_construct_import_sequences(options, config_wrapper, input_seqfiles, job.fileStore)
+    for chrom, (seq_id_map, seq_order) in input_map.items():
+        split_fa_ids = split_id_map[chrom].get('fa', {}) if split_id_map and chrom in split_id_map else {}
+        for event, fa_id in seq_id_map.items():
+            if event in split_fa_ids:
+                seq_id_map[event] = FastaFileID.with_raw_size(fa_id, fasta_raw_size(split_fa_ids[event]))
     return input_seqfiles, input_map
-
-def sanitize_fasta_headers_batch(job, chromfile_id_map):
-    """ run santize fasta headers on each chromsome """
-    out_id_map = {}
-    for chrom, value in chromfile_id_map.items():
-        # minigraph_importer makes a map of chrom -> seq_id_map, seq_order
-        # so we resolve that here
-        if type(value) in [list, tuple]:
-            value = list(value)
-            seq_id_map = value[0]
-        else:
-            seq_id_map = value
-        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
-        if type(value) is list:
-            out_id_map[chrom] = [sanitize_job.rv()] + value[1:]
-        else:
-            out_id_map[chrom] = sanitize_job.rv()
-    return out_id_map
             
 def export_minigraph_batch_wrapper(job, options, config_node, input_seqfiles, input_seqid_map, minigraph_batch_results,
                                    scores_id=None):
@@ -802,6 +790,7 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         # nothing is binned or dropped without a split, so the exclusion report has no split log
         # to attribute causes with
         split_log_id = None
+        split_id_map = None
     else:
         # cactus_graphmap_split
         split_job = update_seqfile_job.addFollowOnJobFn(graphmap_split_workflow, options, split_config_wrapper, seq_id_map, seq_name_map, sv_gfa_id,
@@ -809,6 +798,8 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
                                                         kmer_bins=kmer_bins, walltime=cactus_walltime())
         wf_output = split_job.rv()
         split_log_id = split_job.rv(2)
+        # each chromosome's files, its fastas carrying the size they have uncompressed
+        split_id_map = split_job.rv(1)
         split_out_path = os.path.join(options.outDir, 'chrom-subproblems')
         # the sequences themselves are exported by its children, which size their own walltimes
         split_export_job = split_job.addFollowOnJobFn(export_split_wrapper, wf_output, split_out_path, split_config_wrapper,
@@ -837,15 +828,14 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     minigraph_pansn_sv_gfa_ids = []
     if options.mgSplit:
         # rerun cactus_minigraph but on a per-chromosome basis
+        # the fastas are not sanitized again: they were cut from the sanitized genomes by the split
         minigraph_batch_import_job = clean_jobstore_job.addFollowOnJobFn(import_minigraph_batch_wrapper, options, config_wrapper,
-                                                                         chromfile_path,
+                                                                         chromfile_path, split_id_map,
                                                                          walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
         input_seqfiles = minigraph_batch_import_job.rv(0)
-        raw_input_map = minigraph_batch_import_job.rv(1)
-        sanitize_job = minigraph_batch_import_job.addFollowOnJobFn(sanitize_fasta_headers_batch, raw_input_map, walltime=cactus_walltime())
-        input_map = sanitize_job.rv()
+        input_map = minigraph_batch_import_job.rv(1)
         options.outputGFA=''
-        minigraph_batch_job = sanitize_job.addFollowOnJobFn(minigraph_construct_batch_workflow, options, config_node,
+        minigraph_batch_job = minigraph_batch_import_job.addFollowOnJobFn(minigraph_construct_batch_workflow, options, config_node,
                                                             input_map, None,  sanitize=False,
                                                             construct_ref_id_map=wg_ref_id_map,
                                                             scores_id=last_scores_id if options.scoresFile else None,
