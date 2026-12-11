@@ -13,6 +13,7 @@ from Bio.SeqRecord import SeqRecord
 
 from cactus.shared.common import RoundedJob
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from toil.realtimeLogger import RealtimeLogger
 
 # Seconds per GB of input fasta for the Bio.SeqIO parse-and-rewrite this job does.
@@ -25,11 +26,13 @@ CUT_HEADERS_SECS_PER_GB = 12
 
 class CutHeadersJob(RoundedJob):
     def __init__(self, fastaID, cutBefore, cutBeforeOcc, cutAfter):
-        disk = 2*(fastaID.size)
-        memory = fastaID.size
+        # uncompressed: the whole genomes are kept bgzipped
+        fasta_size = fasta_raw_size(fastaID)
+        disk = 2*(fasta_size)
+        memory = fasta_size
         RoundedJob.__init__(self, memory=memory, disk=disk, preemptable=True,
-                            walltime=cactus_walltime(CUT_HEADERS_SECS_PER_GB * fastaID.size / 1e9,
-                                                     io_bytes=2 * fastaID.size))
+                            walltime=cactus_walltime(CUT_HEADERS_SECS_PER_GB * fasta_size / 1e9 + fasta_gzip_secs(fastaID),
+                                                     io_bytes=2 * fasta_size))
         self.fastaID = fastaID
         self.cutBefore = cutBefore
         self.cutBeforeOcc = cutBeforeOcc
@@ -58,7 +61,7 @@ class CutHeadersJob(RoundedJob):
         """
         work_dir = fileStore.getLocalTempDir()
         input_path = os.path.join(work_dir, 'seq.fa')
-        fileStore.readGlobalFile(self.fastaID, input_path)
+        gzipped = read_fasta_plain(fileStore, self.fastaID, input_path)
         output_path = os.path.join(work_dir, 'seq.cut.fa')
 
         with open(input_path, 'r') as in_file, open(output_path, 'w') as out_file:
@@ -88,4 +91,4 @@ class CutHeadersJob(RoundedJob):
                 seq_record.id = header
                 SeqIO.write(seq_record, out_file, 'fasta')
 
-        return fileStore.writeGlobalFile(output_path)
+        return write_fasta_like(fileStore, output_path, gzipped)

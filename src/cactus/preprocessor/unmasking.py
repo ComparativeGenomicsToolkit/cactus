@@ -7,6 +7,7 @@ import os
 from toil.job import Job
 from cactus.shared.common import cactus_clamp_memory, catFiles, clean_jobstore_files, cactus_walltime
 from cactus.shared.common import cactus_call, getOptionalAttrib
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from toil.realtimeLogger import RealtimeLogger
 from cactus.preprocessor.cactus_preprocessor import CactusPreprocessor
 
@@ -32,11 +33,13 @@ def unmask_contigs_all(job, event_names_to_sequences, ingroup_events, params):
     job.addChild(root_job)
     output_ids = []
     for event in ingroup_events:
-        event_size = event_names_to_sequences[event].size
+        # uncompressed: the whole genomes are kept bgzipped
+        event_size = fasta_raw_size(event_names_to_sequences[event])
         unmask_job = root_job.addChildJobFn(unmask_contigs_one, event, event_names_to_sequences[event], params,
                                             memory=event_size * 2,
                                             disk=event_size * 5,
-                                            walltime=cactus_walltime(UNMASK_SCAN_SECS_PER_GB * event_size / 1e9,
+                                            walltime=cactus_walltime(UNMASK_SCAN_SECS_PER_GB * event_size / 1e9 +
+                                                                     fasta_gzip_secs(event_names_to_sequences[event]),
                                                                      io_bytes=3 * event_size))
         output_ids.append(unmask_job.rv())
        
@@ -54,7 +57,7 @@ def unmask_contigs_one(job, event, fasta_id, params):
 
     work_dir = job.fileStore.getLocalTempDir()
     fasta_path = os.path.join(work_dir, '{}.fa'.format(event))
-    job.fileStore.readGlobalFile(fasta_id, fasta_path)
+    gzipped = read_fasta_plain(job.fileStore, fasta_id, fasta_path)
 
     unmasked_contigs = {} # map name to length
     for seq_record in SeqIO.parse(fasta_path, 'fasta'):
@@ -88,7 +91,7 @@ def unmask_contigs_one(job, event, fasta_id, params):
             cactus_call(parameters=['cactus_fasta_softmask_intervals.py', '--origin=zero', '--unmask', bed_path],
                     infile=fasta_path, outfile=unmasked_fasta_path)
             job.fileStore.deleteGlobalFile(fasta_id)
-            fasta_id = job.fileStore.writeGlobalFile(unmasked_fasta_path)
+            fasta_id = write_fasta_like(job.fileStore, unmasked_fasta_path, gzipped)
             RealtimeLogger.info('Unmasked {} bp of contigs for {} using thresholds {}, {}'.format(
                 sum(x for x in unmasked_contigs.values()), event, unmask_threshold, unmask_threshold_bp))
         else:
@@ -114,11 +117,12 @@ def unmask_contigs_one(job, event, fasta_id, params):
                 pp_id = pp_job.rv(0)
                 # mix in the masking for the to-mask contigs with our original file
                 # pp_id is a promise, but it is a preprocessed copy of the same genome, so
-                # fasta_id.size sizes both: two reads in and one write out, plus margin
+                # fasta_id sizes both: two reads in and one write out, plus margin
+                fasta_size = fasta_raw_size(fasta_id)
                 fa_merge_job = pp_job.addFollowOnJobFn(merge_fa, event, fasta_id, pp_id, set(unmasked_contigs.keys()),
-                                                       disk=fasta_id.size * 4,
-                                                       walltime=cactus_walltime(MERGE_FA_SECS_PER_GB * fasta_id.size / 1e9,
-                                                                                io_bytes=4 * fasta_id.size))
+                                                       disk=fasta_size * 4,
+                                                       walltime=cactus_walltime(MERGE_FA_SECS_PER_GB * fasta_size / 1e9 + fasta_gzip_secs(fasta_id),
+                                                                                io_bytes=4 * fasta_size))
                 fasta_id = fa_merge_job.rv()
                 # delete the pp_id
                 fa_merge_job.addFollowOnJobFn(clean_jobstore_files, file_ids=[pp_id], walltime=cactus_walltime())
@@ -134,8 +138,8 @@ def merge_fa(job, event, fasta1_id, fasta2_id, contigs):
     
     fa_1 = os.path.join(work_dir, '{}.fa'.format(event))
     fa_2 = os.path.join(work_dir, '{}.fa.pp'.format(event))
-    job.fileStore.readGlobalFile(fasta1_id, fa_1)
-    job.fileStore.readGlobalFile(fasta2_id, fa_2)
+    gzipped = read_fasta_plain(job.fileStore, fasta1_id, fa_1)
+    read_fasta_plain(job.fileStore, fasta2_id, fa_2)
     fa_merge = os.path.join(work_dir, '{}-remasked.fa'.format(event))
     with open(fa_merge, 'w') as out_file:
         for seq_record in SeqIO.parse(fa_1, 'fasta'):
@@ -153,7 +157,7 @@ def merge_fa(job, event, fasta1_id, fasta2_id, contigs):
                                  work_dir=work_dir, check_output=True)
     job.fileStore.logToMaster("Assembly stats after remasking for %s: %s" % (event, analysisString2))
                 
-    return job.fileStore.writeGlobalFile(fa_merge)
+    return write_fasta_like(job.fileStore, fa_merge, gzipped)
 
 
     

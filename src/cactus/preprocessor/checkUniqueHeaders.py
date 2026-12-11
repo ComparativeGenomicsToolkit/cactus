@@ -116,7 +116,7 @@ def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=Fals
         job.fileStore.logToMaster("Assembly stats for %s: %s" % (event, analysisString))
 
     if bgzip:
-        out_fa_id = write_fasta_bgzip(job, out_fa_path)
+        out_fa_id = write_fasta_bgzip(job.fileStore, out_fa_path, threads=job.cores)
     else:
         out_fa_id = job.fileStore.writeGlobalFile(out_fa_path)
     

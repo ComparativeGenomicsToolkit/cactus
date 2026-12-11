@@ -1,3 +1,4 @@
+import gzip
 import os
 import random
 import shutil
@@ -132,6 +133,28 @@ class TestCase(unittest.TestCase):
     def testDigestLengths(self):
         self.assertEqual([('chr1', 5000), ('chr2', 3000), ('chr3', 700)],
                          [(n, l) for n, l, _ in fasta_digest(self.inputPath)])
+
+    def testGzipped(self):
+        """cactus keeps the whole genomes bgzipped, so either side may be gzipped, in one
+        stream or in several (as bgzip writes it)"""
+        with open(self.inputPath, 'rb') as fh:
+            data = fh.read()
+        one_stream = os.path.join(self.tempDir, 'in.fa.gz')
+        with open(one_stream, 'wb') as fh:
+            fh.write(gzip.compress(data))
+        streams = os.path.join(self.tempDir, 'in.streams.fa.gz')
+        with open(streams, 'wb') as fh:
+            for i in range(0, len(data), 1000):
+                fh.write(gzip.compress(data[i:i + 1000]))
+        self.assertEqual(fasta_digest(self.inputPath), fasta_digest(one_stream))
+        self.assertEqual(fasta_digest(self.inputPath), fasta_digest(streams))
+        masked = self.writeFasta('m.fa', [(n, s.lower()) for n, s in self.records])
+        check_sequence_preserved(one_stream, masked)
+        check_sequence_preserved(masked, streams)
+        # and a change is still caught through the compression
+        changed = [(n, s[:100] + ('A' if s[100] != 'A' else 'C') + s[101:]) for n, s in self.records]
+        with self.assertRaises(RuntimeError):
+            check_sequence_preserved(one_stream, self.writeFasta('c.fa', changed))
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@
 
 import os
 import sys
+import gzip
 import shutil
 import subprocess
 import logging
@@ -402,17 +403,60 @@ def fasta_raw_size(file_id):
 FASTA_BGZIP_LEVEL = 3
 # bytes of uncompressed fasta per second that bgzip compresses at FASTA_BGZIP_LEVEL on one core, from the same test
 FASTA_BGZIP_BYTES_PER_SEC = 31e6
+# bytes of uncompressed fasta per second that read_fasta_plain() gets back out of bgzip: 610 MB in 4.8 s on one core,
+# level 3 (gzip -dc took 4-6 s)
+FASTA_GUNZIP_BYTES_PER_SEC = 125e6
 
-def write_fasta_bgzip(job, raw_path, out_path=None):
+def write_fasta_bgzip(file_store, raw_path, out_path=None, threads=1):
     """ write the fasta at raw_path to the jobstore bgzipped (at out_path, raw_path + '.gz' by default), removing
     raw_path.  Returns a FastaFileID, carrying the size it has uncompressed.  The pipeline's C tools read gzip, as
     do minigraph, minimap2, mash and samtools faidx (which needs it to be bgzip) """
     raw_size = os.path.getsize(raw_path)
     out_path = out_path or raw_path + '.gz'
-    cactus_call(parameters=['bgzip', '-l', str(FASTA_BGZIP_LEVEL), '--threads', str(max(1, int(job.cores))), '-c',
+    cactus_call(parameters=['bgzip', '-l', str(FASTA_BGZIP_LEVEL), '--threads', str(max(1, int(threads))), '-c',
                             raw_path], outfile=out_path)
     os.remove(raw_path)
-    return FastaFileID.with_raw_size(job.fileStore.writeGlobalFile(out_path), raw_size)
+    return FastaFileID.with_raw_size(file_store.writeGlobalFile(out_path), raw_size)
+
+def fasta_is_gzipped(path):
+    """ whether the (fasta) file at path is gzipped, bgzipped included, by its first two bytes """
+    with open(path, 'rb') as fa_file:
+        return fa_file.read(2) == b'\x1f\x8b'
+
+def read_fasta_plain(file_store, file_id, plain_path):
+    """ read the fasta file_id to plain_path, uncompressed, for the steps whose tools need a plain file: the
+    whole genomes of cactus's own pipelines are kept bgzipped in the jobstore (chunks are not).  Whether it is
+    gzipped is told by its first two bytes, read from the jobstore, so a plain one is read straight to plain_path
+    as ever.  A gzipped one is decompressed as it streams out of the jobstore, so the compressed copy never
+    lands on local disk.  Returns whether it was gzipped, for write_fasta_like() """
+    with file_store.readGlobalFileStream(file_id) as stream:
+        gzipped = stream.read(2) == b'\x1f\x8b'
+    if not gzipped:
+        file_store.readGlobalFile(file_id, plain_path)
+        return False
+    with file_store.readGlobalFileStream(file_id) as stream, gzip.GzipFile(fileobj=stream) as gz_stream, \
+         open(plain_path, 'wb') as plain_file:
+        shutil.copyfileobj(gz_stream, plain_file, 1 << 22)
+    return True
+
+def fasta_gzip_secs(file_id, threads=1, rewrite=True):
+    """ seconds a step spends getting the fasta file_id out of bgzip (read_fasta_plain()) and, if rewrite, back
+    into it on threads cores (write_fasta_like()).  0 unless it is kept bgzipped, which its FastaFileID tells by a
+    raw size bigger than its size, or if it is not yet a file (a promise) """
+    if not hasattr(file_id, 'size') or fasta_raw_size(file_id) <= file_id.size:
+        return 0
+    raw_size = fasta_raw_size(file_id)
+    secs = raw_size / FASTA_GUNZIP_BYTES_PER_SEC
+    if rewrite:
+        secs += raw_size / (FASTA_BGZIP_BYTES_PER_SEC * max(1, threads))
+    return secs
+
+def write_fasta_like(file_store, path, gzipped, threads=1):
+    """ write the fasta at path to the jobstore as the step's input was stored: bgzipped (write_fasta_bgzip(),
+    which removes path) if it was gzipped, as it is """
+    if gzipped:
+        return write_fasta_bgzip(file_store, path, threads=threads)
+    return file_store.writeGlobalFile(path)
 
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser

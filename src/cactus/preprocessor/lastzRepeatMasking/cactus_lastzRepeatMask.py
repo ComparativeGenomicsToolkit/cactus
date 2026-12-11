@@ -14,6 +14,7 @@ from sonLib.bioio import catFiles
 from cactus.shared.common import cactus_call
 from cactus.shared.common import RoundedJob
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from toil.realtimeLogger import RealtimeLogger
 
 # Estimated seconds for one repeat-masking lastz.  This preprocessor is deprecated and
@@ -62,20 +63,24 @@ class RepeatMaskOptions:
 
 class LastzRepeatMaskJob(RoundedJob):
     def __init__(self, repeatMaskOptions, queryID, targetIDs):
-        targetsSize = sum(targetID.size for targetID in targetIDs)
+        # uncompressed: unchunked, query and target are the whole genome, which is kept bgzipped
+        targetsSize = sum(fasta_raw_size(targetID) for targetID in targetIDs)
+        querySize = fasta_raw_size(queryID)
         if repeatMaskOptions.lastz_memory:
             memory = repeatMaskOptions.lastz_memory
         elif repeatMaskOptions.gpu:
             memory = min(40 * targetsSize, 512e9)
         else:
             memory = 4*1024*1024*1024
-        disk = max(4*(queryID.size + targetsSize), memory)
+        disk = max(4*(querySize + targetsSize), memory)
         cores = repeatMaskOptions.cpu
         accelerators = ['cuda:{}'.format(repeatMaskOptions.gpu)] if repeatMaskOptions.gpu else None            
         RoundedJob.__init__(self, memory=memory, disk=disk, cores=cores, accelerators=accelerators, preemptable=True,
                             walltime=cactus_walltime(LASTZ_REPEAT_MASK_SECS *
-                                                     (queryID.size + targetsSize) / LASTZ_REPEAT_MASK_REFERENCE_BYTES,
-                                                     io_bytes=2 * (queryID.size + targetsSize)))
+                                                     (querySize + targetsSize) / LASTZ_REPEAT_MASK_REFERENCE_BYTES +
+                                                     fasta_gzip_secs(queryID, cores) +
+                                                     sum(fasta_gzip_secs(t, rewrite=False) for t in targetIDs),
+                                                     io_bytes=2 * (querySize + targetsSize)))
         self.repeatMaskOptions = repeatMaskOptions
         self.queryID = queryID
         self.targetIDs = targetIDs
@@ -185,12 +190,12 @@ class LastzRepeatMaskJob(RoundedJob):
         assert self.repeatMaskOptions.fragment > 1
         self.work_dir = fileStore.getLocalTempDir()
         queryFile = os.path.join(self.work_dir, self.repeatMaskOptions.eventName + '.query')
-        fileStore.readGlobalFile(self.queryID, queryFile)
+        gzipped = read_fasta_plain(fileStore, self.queryID, queryFile)
         targetFiles = [os.path.join(self.work_dir, '{}_{}.tgt'.format(self.repeatMaskOptions.eventName, i)) for i in range(len(self.targetIDs))]
         for targetFile, fileID in zip(targetFiles, self.targetIDs):
-            fileStore.readGlobalFile(fileID, targetFile)
+            read_fasta_plain(fileStore, fileID, targetFile)
 
         fragments = self.getFragments(fileStore, queryFile)
         alignment = self.alignFastaFragments(fileStore, targetFiles, fragments)
         maskedQuery = self.maskCoveredIntervals(fileStore, queryFile, alignment)
-        return fileStore.writeGlobalFile(maskedQuery)
+        return write_fasta_like(fileStore, maskedQuery, gzipped, threads=self.cores)
