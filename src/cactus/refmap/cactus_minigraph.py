@@ -214,10 +214,6 @@ def minigraph_construct_import_sequences(options, config_wrapper, input_seqfiles
         leaves = set([seqFile.tree.getName(node) for node in seqFile.tree.getLeaves()])
         for (genome, seq) in input_seq_map.items():
             if genome != graph_event and genome in leaves:                
-                if os.path.isdir(seq):
-                    tmpSeq = getTempFile()
-                    catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                    seq = tmpSeq
                 seq = makeURL(seq)
                 input_seq_id_map[genome] = file_store.importFile(seq)
             elif genome in input_seq_order:
