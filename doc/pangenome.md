@@ -288,7 +288,7 @@ The Minigraph-Cactus pipeline is run via the `cactus-pangenome` command. It cons
 * `--mapCores` the number of cores for each `minigraph` mapping job (default: up to 6)
 * `--consCores` the number of cores for each `cactus-consolidated` job (default: all available)
 * `--consMemory` the amount of memory for each `cactus-consolidated` job. By default, it is estimated from the data. When running on [SLURM](./progressive.md#running-on-a-cluster), Cactus now automatically clamps this (and every other) memory request down to the largest available node, so an over-large estimate will no longer leave the job unschedulable. You can still set `--consMemory` explicitly if an estimate comes out *too low*, though a job that runs out of memory is already retried with double the memory by default (this seems to be more of an issue for non-human data).
-* `--indexCores` the number of cores for each `vg` indexing job (default: all available - 1)
+* `--indexCores` the number of cores for each `vg` indexing job, and for merging the chromosome HALs (up to 32) (default: all available - 1)
 * `--indexMemory` Like `--consMemory` above, you may want to set this when running on a cluster.
 * `--consRetainPages`: Whether `cactus-consolidated` keeps the memory pages it frees rather than returning them to the system (`auto`, `1` or `0`). Keeping them is much faster but takes 2-3x the peak memory. The default, `auto`, keeps them when the job can be given enough memory for it (see [Running on a cluster](./progressive.md#running-on-a-cluster)).
 * The various output options: `--gbz`, `--gfa`, `--giraffe`, `--vcf`, `--odgi`, etc. which are explained in detail below. If you forget to add one of these and are missing the corresponding output, you will need to rerun `cactus-graphmap-join` (or use `vg` to manually make the file yourself).
@@ -1356,7 +1356,6 @@ cactus-align --batch ${MYJOBSTORE} ./chromfile.txt ${MYBUCKET}/align-hprc-${VERS
 Important:
 * we use `--filter 9` and `--giraffe` to make giraffe indexes on the subgraph covered by at least 9/90 haplotypes (filter does not apply to the reference).
 * we use `--reference GRCh38 CHM13v2` to specify an additional reference. In this case `CHM13v2` will still be clipped (but not filtered), and it will be treated as a reference path in vg (and therefore easier to query).  You can add `--vcfReference GRCh38 CHM13v2` to make a VCF based on CHM13 too.
-* we use `--indexCores 63` to allow indexing and hal merging to be done in parallel, which can save quite a bit of time. 
 
 ```
 cactus-graphmap-join ${MYJOBSTORE} --vg $(for j in $(for i in `seq 22`; do echo chr$i; done ; \

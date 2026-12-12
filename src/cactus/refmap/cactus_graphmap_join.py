@@ -336,9 +336,13 @@ COMPUTE_EXCLUSIONS_SECS_PER_GB = 15
 # s/GB.  the rest covers fix_vcf_ploidies, which is pure python and so absent from the logs
 VCF_CAT_SECS_PER_GB = 45
 
-# merge_hal, per GB of HAL: the longest job in the module, measured four times at 43.9-47.7 ks
-# over ~445 GB of chromosome HALs (~103 s/GB), with ~2.5 ks of halRemoveGenome on top
-MERGE_HAL_SECS_PER_GB = 110
+# merge_hal runs halMergeChroms, whose time per GB of chromosome HAL falls with its threads until
+# its one thread that reads and writes the file is the limit.  merging HPRC chr22 and chr15 (21.9 GB,
+# 466 genomes) took 74.8, 19.6, 10.3, 5.9 and 4.1 s/GB with 1, 4, 8, 16 and 32 threads, and no less
+# with 64: under MERGE_HAL_SECS_PER_GB + MERGE_HAL_THREAD_SECS_PER_GB / threads each time
+MERGE_HAL_SECS_PER_GB = 2
+MERGE_HAL_THREAD_SECS_PER_GB = 75
+MERGE_HAL_MAX_CORES = 32
 
 # merge_sv_gfa, per GB of gzipped minigraph GFA: pure python, so it issues no command and is
 # invisible in the logs.  this was 500, reasoned from python gzip's speed, until the v4.0.0 release
@@ -570,7 +574,7 @@ def graphmap_join_options(parser):
 
     parser.add_argument("--haplo", nargs='*', default=None, help = "Generate haplotype subsampling (.ri, .hapl) indexes for the given graph type(s). Haplotype subsampling is a new, better alternative filtering by allele frequency. Valid types are 'full' and 'clip'. If not type specified, 'clip' will be used ('full' will be used if clipping disabled). Multiple types can be provided seperated by a space. NOTE: you normally want to use this option without --giraffe!")
     
-    parser.add_argument("--indexCores", type=int, default=None, help = "cores for general indexing and VCF constructions (defaults to the same as --maxCores)")
+    parser.add_argument("--indexCores", type=int, default=None, help = "cores for general indexing, VCF constructions and merging the chromosome HALs (defaults to the same as --maxCores)")
 
     
     parser.add_argument("--indexMemory", type=human2bytesN,
@@ -1367,11 +1371,13 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
 
     # optional hal merge
     if hal_ids:
+        merge_cores = min(options.indexCores, MERGE_HAL_MAX_CORES)
         hal_merge_job = job.addChildJobFn(merge_hal, options, config, hal_ids,
-                                          cores = 1,
+                                          cores=merge_cores,
                                           disk=sum(f.size for f in hal_ids) * 2,
                                           memory=min(max(f.size for f in hal_ids) * 2, max_mem),
-                                          walltime=scaled_walltime(MERGE_HAL_SECS_PER_GB,
+                                          walltime=scaled_walltime(MERGE_HAL_SECS_PER_GB +
+                                                                   MERGE_HAL_THREAD_SECS_PER_GB / merge_cores,
                                                                    sum(f.size for f in hal_ids)))
         hal_id_dict = hal_merge_job.rv()
         out_dicts.append(hal_id_dict)
@@ -4838,11 +4844,7 @@ def merge_hal(job, options, config, hal_ids, remove_minigraph=True):
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
     for in_path, hal_id in zip(options.hal, hal_ids):
         hal_path = os.path.join(work_dir, os.path.basename(in_path))
-        if remove_minigraph:
-            read_global_file_mutable(job, hal_id, hal_path)
-            cactus_call(parameters=['halRemoveGenome', hal_path, graph_event])            
-        else:
-            job.fileStore.readGlobalFile(hal_id, hal_path)
+        job.fileStore.readGlobalFile(hal_id, hal_path)
         hal_paths.append(hal_path)
 
     merged_path = os.path.join(work_dir, '__merged__.hal')
@@ -4855,7 +4857,9 @@ def merge_hal(job, options, config, hal_ids, remove_minigraph=True):
     cmd = ['halMergeChroms',
            ','.join([os.path.basename(p) for p in hal_paths]),
            os.path.basename(merged_path),
-           '--progress']
+           '--progress', '--threads', str(job.cores)]
+    if remove_minigraph:
+        cmd += ['--ignoreGenomes', graph_event]
     codec = getOptionalAttrib(findRequiredNode(config.xmlRoot, "hal"), "hdf5Codec")
     if codec:
         cmd += ['--hdf5Codec', codec]
