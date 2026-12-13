@@ -105,6 +105,11 @@ class SeqFile:
         self.cleanTree(root_name)
         self.validate()
         if pangenome:
+            # the pangenome tools take each genome as one fasta file, not a directory of them as cactus does
+            for name, seq_path in self.pathMap.items():
+                if os.path.isdir(seq_path):
+                    raise RuntimeError('The sequence of {} is a directory, {}: give each genome as one fasta file'.format(
+                        name, seq_path))
             self.normalizePangenomeNames(dot_haplotypes)
 
     def normalizePangenomeNames(self, dot_haplotypes):

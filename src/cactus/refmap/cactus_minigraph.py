@@ -18,7 +18,7 @@ from operator import itemgetter
 import gzip
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, batch_by_size, fasta_raw_size
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
 from cactus.shared.common import cactusRootPath
 from cactus.shared.common import normalize_pangenome_name, resolve_pangenome_name, pangenome_name_sample
@@ -214,10 +214,6 @@ def minigraph_construct_import_sequences(options, config_wrapper, input_seqfiles
         leaves = set([seqFile.tree.getName(node) for node in seqFile.tree.getLeaves()])
         for (genome, seq) in input_seq_map.items():
             if genome != graph_event and genome in leaves:                
-                if os.path.isdir(seq):
-                    tmpSeq = getTempFile()
-                    catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                    seq = tmpSeq
                 seq = makeURL(seq)
                 input_seq_id_map[genome] = file_store.importFile(seq)
             elif genome in input_seq_order:
@@ -400,7 +396,7 @@ def minigraph_construct_batch_workflow(job, options, config_node, input_dict, gf
         output_dict[chrom] = mgwf_job.rv()
     if options.lastTrain and len(input_dict) > 1:
         # sized off the chromosome's own reference slice, which is what it trains on
-        ref_sizes = {chrom: input_info[0][options.reference[0]].size for chrom, input_info in input_dict.items()
+        ref_sizes = {chrom: fasta_raw_size(input_info[0][options.reference[0]]) for chrom, input_info in input_dict.items()
                      if options.reference[0] in input_info[0]}
         return root_job.addFollowOnJobFn(borrow_last_train_models, output_dict, ref_sizes,
                                          walltime=cactus_walltime()).rv()
@@ -475,7 +471,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
     # the substituted map is a plain dict here, but sanitized_seq_id_map below is a promise when
     # sanitize is on, so the two can't be reconciled in this job
     assert not (construct_seq_id_map and sanitize)
-    ref_size = seq_id_map[options.reference[0]].size
+    ref_size = fasta_raw_size(seq_id_map[options.reference[0]])
     # the PanSN rename at the end of construction has to resolve every SN tag in the finished
     # graph, which on the extend path is more genomes than minigraph is being given
     graph_names = set(seq_id_map.keys())
@@ -557,7 +553,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
         if construct_seq_id_map:
             construct_seq_id_map = {seq: construct_seq_id_map[seq] for seq in refonly_seq_order}
     if sanitize:
-        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         sanitized_seq_id_map = sanitize_job.rv()
     else:
         sanitized_seq_id_map = seq_id_map
@@ -644,7 +640,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
         # haplotype human run 8x the slice came to 2 GiB, and vg snarls alone peaks at 2.0-2.4
         # GiB: every chromosome OOM'd (exit 137 in vg snarls) and passed only after Toil had
         # doubled it to 8 GiB, or 16 GiB for chr6, chr17 and chrX.
-        zip_ref_size = (construct_seq_id_map or seq_id_map)[options.reference[0]].size
+        zip_ref_size = fasta_raw_size((construct_seq_id_map or seq_id_map)[options.reference[0]])
         gaf_seq_id_maps, zip_scores_id, wait_for_training = None, None, False
         if zip_walks_mode(config_node) == 'gaf':
             # every genome in the graph is mapped, the way graphmap will map them: rgfa-zip trusts
@@ -657,7 +653,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
             if seed_only and sanitize:
                 # a child of construction, so it is done before construction's follow-ons, which
                 # lead to the zip
-                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True,
+                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True, bgzip=True,
                                                                 walltime=cactus_walltime())
                 gaf_seq_id_maps.append(seed_sanitize_job.rv())
             elif seed_only:
@@ -1199,6 +1195,11 @@ MASH_SKETCH_BYTES_PER_SEC = 1e7
 # Budgeting those two at ~2e7 and ~2e8 B/s respectively lands the whole job here.
 MASH_DIST_BYTES_PER_SEC = 3e6
 
+# The most query fasta, in bytes, one mash_dist job takes on.  A whole-genome sample is bigger than this on
+# its own, so each still gets a job, while the haplotypes of a per-chromosome graph (~1.3e8 bytes each, in
+# HPRC) go ~15 to a job.  HPRC v2.1 ran those as 10,920 jobs of ~11 s, which took 68 min on Slurm.
+MASH_DIST_BATCH_BYTES = 2e9
+
 def match_gfa_compression(job, gfa_id, pansn_gfa_id, in_path, out_path):
     """ re-emit an unchanged seed graph at the compression its output path asks for.
 
@@ -1237,7 +1238,7 @@ def sort_minigraph_input_with_mash(job, options, config_node, seq_id_map, seq_or
     # assumption : reference is first
     mash_dists = [(0, sys.maxsize)]
     # start by sketching the reference to avoid a bunch of recomputation
-    ref_bytes = seq_id_map[seq_order[0]].size
+    ref_bytes = fasta_raw_size(seq_id_map[seq_order[0]])
     sketch_job = job.addChildJobFn(mash_sketch, seq_order[0], seq_id_map,
                                    disk = ref_bytes * 2,
                                    walltime=cactus_walltime(ref_bytes / MASH_SKETCH_BYTES_PER_SEC,
@@ -1265,12 +1266,15 @@ def sort_minigraph_input_with_mash(job, options, config_node, seq_id_map, seq_or
 
     # list of dictionary (promises) that map genome name to mash distance output
     dist_maps = []
-    for sample, names in seq_by_sample.items():
-        sample_bytes = sum(seq_id_map[x].size for x in names)
-        dist_map = dist_root_job.addChildJobFn(mash_dist, names, seq_order[0], seq_id_map, ref_sketch_id,
-                                               disk = 2 * sample_bytes + ref_bytes,
-                                               walltime=cactus_walltime(sample_bytes / MASH_DIST_BYTES_PER_SEC,
-                                                                        io_bytes=sample_bytes)).rv()
+    samples = list(seq_by_sample.values())
+    sample_bytes = [sum(fasta_raw_size(seq_id_map[x]) for x in names) for names in samples]
+    for batch in batch_by_size(range(len(samples)), sample_bytes, MASH_DIST_BATCH_BYTES):
+        batch_bytes = sum(sample_bytes[i] for i in batch)
+        dist_map = dist_root_job.addChildJobFn(mash_dist, [samples[i] for i in batch], seq_order[0], seq_id_map,
+                                               ref_sketch_id,
+                                               disk = 2 * batch_bytes + ref_bytes,
+                                               walltime=cactus_walltime(batch_bytes / MASH_DIST_BYTES_PER_SEC,
+                                                                        io_bytes=batch_bytes)).rv()
         dist_maps.append(dist_map)
             
     return dist_root_job.addFollowOnJobFn(mash_distance_order, options, config_node, seq_order, dist_maps, trim_ref,
@@ -1286,45 +1290,52 @@ def mash_sketch(job, ref_seq, seq_id_map):
 
     return job.fileStore.writeGlobalFile(ref_path + '.msh')
     
-def mash_dist(job, query_seqs, ref_seq, seq_id_map, ref_sketch_id):
-    """ get the mash distance
+def mash_dist(job, samples, ref_seq, seq_id_map, ref_sketch_id):
+    """ get the mash distances of a batch of samples, each a list of genome names
     returns a map from genome name to -> (sample distance, distance, size)
     where sample_distance is the concatentation of all sequences from the same sample (ie HG002#1 and HG002#2)
     """
     work_dir = job.fileStore.getLocalTempDir()
     ref_sketch_path = os.path.join(ref_seq + '.fa.msh')
-    query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
     job.fileStore.readGlobalFile(ref_sketch_id, ref_sketch_path)
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
 
     def parse_mash_output(mash_output):
         return float(mash_output.strip().split()[2])
 
     output_dist_map = {}
-    
-    # make the concatenated distance
-    cat_mash_dist = None
-    if len(query_seqs) > 1:        
-        cat_path = query_paths[0] + '.cat'
-        catFiles(query_paths, cat_path)
-        cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
-        cat_mash_dist = parse_mash_output(cat_mash_output)
-        # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
-        cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
 
-    # make the individual distance
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
-        dist = parse_mash_output(mash_output)
-        sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
-        size = sum([len(r.seq) for r in SeqIO.parse(query_path, 'fasta')])
-        output_dist_map[query_seq] = (sample_dist, dist, size)
-        log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
-        if cat_mash_dist is not None:
-            log_msg += ' sample distance = {}'.format(cat_mash_dist)
-        RealtimeLogger.info(log_msg)
-        
+    for query_seqs in samples:
+        query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
+
+        # make the concatenated distance
+        cat_mash_dist = None
+        if len(query_seqs) > 1:
+            cat_path = query_paths[0] + '.cat'
+            catFiles(query_paths, cat_path)
+            cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
+            cat_mash_dist = parse_mash_output(cat_mash_output)
+            # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
+            cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
+
+        # make the individual distance
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
+            dist = parse_mash_output(mash_output)
+            sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
+            # gzipped if it is a per-chromosome fasta of the --mgSplit second pass, which is not decompressed
+            # by sanitize_fasta_headers
+            with open(query_path, 'rb') as query_file:
+                gzipped = query_file.read(2) == b'\x1f\x8b'
+            with (gzip.open(query_path, 'rt') if gzipped else open(query_path, 'r')) as query_file:
+                size = sum([len(r.seq) for r in SeqIO.parse(query_file, 'fasta')])
+            output_dist_map[query_seq] = (sample_dist, dist, size)
+            log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
+            if cat_mash_dist is not None:
+                log_msg += ' sample distance = {}'.format(cat_mash_dist)
+            RealtimeLogger.info(log_msg)
+
     return output_dist_map
     
 def mash_distance_order(job, options, config_node, seq_order, mash_output_maps, trim_ref=False):
@@ -1454,8 +1465,8 @@ def minigraph_construct_in_batches(job, options, config_node, seq_id_map, seq_or
     already feeds its output to the next, so extending a graph and constructing one in batches are
     the same operation """
 
-    max_size = max([x.size for x in seq_id_map.values()])
-    total_size = sum([x.size for x in seq_id_map.values()])
+    max_size = max([fasta_raw_size(x) for x in seq_id_map.values()])
+    total_size = sum([fasta_raw_size(x) for x in seq_id_map.values()])
     # a seed graph can dwarf the genomes being added to it (one sample onto an HPRC-scale graph),
     # so it needs to be in the estimates rather than lost in the headroom the way a batch-to-batch
     # intermediate is
@@ -1499,9 +1510,9 @@ def minigraph_construct_in_batches(job, options, config_node, seq_id_map, seq_or
         """ (bytes batch i adds to the graph, seconds minigraph spends adding them) """
         start = i * max_batch_size
         batch_size = len(seq_order) - start if i == num_batches - 1 else max_batch_size
-        batch_bytes = sum(seq_id_map[e].size for e in seq_order[start:start + batch_size])
+        batch_bytes = sum(fasta_raw_size(seq_id_map[e]) for e in seq_order[start:start + batch_size])
         # everything already in the graph this batch has to align against
-        prior_bytes = sum(seq_id_map[e].size for e in seq_order[:start])
+        prior_bytes = sum(fasta_raw_size(seq_id_map[e]) for e in seq_order[:start])
         return batch_bytes, (batch_bytes * minigraph_graph_growth(prior_bytes, batch_bytes) /
                              (MINIGRAPH_CONSTRUCT_BYTES_PER_SEC_PER_CORE *
                               minigraph_effective_cores(options.mgCores)))

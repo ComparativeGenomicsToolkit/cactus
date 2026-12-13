@@ -7,6 +7,7 @@
 
 import os
 import sys
+import gzip
 import shutil
 import subprocess
 import logging
@@ -37,6 +38,7 @@ from datetime import datetime
 from toil.statsAndLogging import logger
 from toil.common import Toil
 from toil.job import Job
+from toil.fileStores import FileID
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.humanize import bytes2human, human2bytes
 from toil.lib.threading import cpu_count
@@ -356,6 +358,105 @@ def cactus_walltime(seconds=WALLTIME_COORDINATION, io_bytes=0):
     if max_walltime > 0:
         estimate = min(estimate, max_walltime)
     return int(math.ceil(estimate))
+
+def batch_by_size(names, sizes, max_bytes):
+    """ split names, in order, into consecutive batches whose sizes add up to at most max_bytes.  a name
+    bigger than max_bytes gets a batch to itself.
+
+    for handing many small inputs to a few jobs rather than one job each.  every job is a trip through the
+    batch system, so a fan-out of jobs that each do a few seconds of work is paced by how fast they can be
+    scheduled rather than by the work: in the HPRC v2.1 run (Slurm, 465 haplotypes), sanitizing every
+    chromosome of every haplotype took 89 min as ~11k jobs of 9 s each """
+    batches = []
+    batch_bytes = 0
+    for name, size in zip(names, sizes):
+        if not batches or batch_bytes + size > max_bytes:
+            batches.append([])
+            batch_bytes = 0
+        batches[-1].append(name)
+        batch_bytes += size
+    return batches
+
+class FastaFileID(FileID):
+    """ the FileID of a fasta stored compressed, carrying the size it has uncompressed (raw_size) as well as the size
+    it is stored at (size, which is what Toil goes by).  the pipeline's resource estimates, and the choices it makes
+    by size (which genomes to train a scoring model on, for one), were set on uncompressed fasta, which the size of a
+    compressed one can't tell them.  like any FileID, it survives the pickling of job arguments and promises """
+    def __init__(self, fileStoreID, size, executable=False, raw_size=None):
+        super().__init__(fileStoreID, size, executable)
+        self.raw_size = size if raw_size is None else raw_size
+
+    @classmethod
+    def with_raw_size(cls, file_id, raw_size):
+        """ file_id, carrying raw_size """
+        return cls(str(file_id), file_id.size, file_id.executable, raw_size)
+
+def fasta_raw_size(file_id):
+    """ the size of a fasta file id uncompressed: what a FastaFileID carries, or the size of any other """
+    return getattr(file_id, 'raw_size', file_id.size)
+
+# The bgzip level of the fastas the pangenome pipeline keeps in the jobstore (sanitize_fasta_header with bgzip,
+# split_fa_into_contigs).  Extracting a 3.08 GB HPRC haplotype on one core of a cluster node and compressing it:
+#   level            1      2      3      4      default (6)
+#   seconds         61     73     98    132    250
+#   MB             965    939    856    809    804
+FASTA_BGZIP_LEVEL = 3
+# bytes of uncompressed fasta per second that bgzip compresses at FASTA_BGZIP_LEVEL on one core, from the same test
+FASTA_BGZIP_BYTES_PER_SEC = 31e6
+# bytes of uncompressed fasta per second that read_fasta_plain() gets back out of bgzip: 610 MB in 4.8 s on one core,
+# level 3 (gzip -dc took 4-6 s)
+FASTA_GUNZIP_BYTES_PER_SEC = 125e6
+
+def write_fasta_bgzip(file_store, raw_path, out_path=None, threads=1):
+    """ write the fasta at raw_path to the jobstore bgzipped (at out_path, raw_path + '.gz' by default), removing
+    raw_path.  Returns a FastaFileID, carrying the size it has uncompressed.  The pipeline's C tools read gzip, as
+    do minigraph, minimap2, mash and samtools faidx (which needs it to be bgzip) """
+    raw_size = os.path.getsize(raw_path)
+    out_path = out_path or raw_path + '.gz'
+    cactus_call(parameters=['bgzip', '-l', str(FASTA_BGZIP_LEVEL), '--threads', str(max(1, int(threads))), '-c',
+                            raw_path], outfile=out_path)
+    os.remove(raw_path)
+    return FastaFileID.with_raw_size(file_store.writeGlobalFile(out_path), raw_size)
+
+def fasta_is_gzipped(path):
+    """ whether the (fasta) file at path is gzipped, bgzipped included, by its first two bytes """
+    with open(path, 'rb') as fa_file:
+        return fa_file.read(2) == b'\x1f\x8b'
+
+def read_fasta_plain(file_store, file_id, plain_path):
+    """ read the fasta file_id to plain_path, uncompressed, for the steps whose tools need a plain file: the
+    whole genomes of cactus's own pipelines are kept bgzipped in the jobstore (chunks are not).  Whether it is
+    gzipped is told by its first two bytes, read from the jobstore, so a plain one is read straight to plain_path
+    as ever.  A gzipped one is decompressed as it streams out of the jobstore, so the compressed copy never
+    lands on local disk.  Returns whether it was gzipped, for write_fasta_like() """
+    with file_store.readGlobalFileStream(file_id) as stream:
+        gzipped = stream.read(2) == b'\x1f\x8b'
+    if not gzipped:
+        file_store.readGlobalFile(file_id, plain_path)
+        return False
+    with file_store.readGlobalFileStream(file_id) as stream, gzip.GzipFile(fileobj=stream) as gz_stream, \
+         open(plain_path, 'wb') as plain_file:
+        shutil.copyfileobj(gz_stream, plain_file, 1 << 22)
+    return True
+
+def fasta_gzip_secs(file_id, threads=1, rewrite=True):
+    """ seconds a step spends getting the fasta file_id out of bgzip (read_fasta_plain()) and, if rewrite, back
+    into it on threads cores (write_fasta_like()).  0 unless it is kept bgzipped, which its FastaFileID tells by a
+    raw size bigger than its size, or if it is not yet a file (a promise) """
+    if not hasattr(file_id, 'size') or fasta_raw_size(file_id) <= file_id.size:
+        return 0
+    raw_size = fasta_raw_size(file_id)
+    secs = raw_size / FASTA_GUNZIP_BYTES_PER_SEC
+    if rewrite:
+        secs += raw_size / (FASTA_BGZIP_BYTES_PER_SEC * max(1, threads))
+    return secs
+
+def write_fasta_like(file_store, path, gzipped, threads=1):
+    """ write the fasta at path to the jobstore as the step's input was stored: bgzipped (write_fasta_bgzip(),
+    which removes path) if it was gzipped, as it is """
+    if gzipped:
+        return write_fasta_bgzip(file_store, path, threads=threads)
+    return file_store.writeGlobalFile(path)
 
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser
@@ -1020,6 +1121,18 @@ def prepareWorkDir(work_dir, parameters):
         parameters = [adjustPath(par, work_dir) for par in parameters]
     return work_dir, parameters
 
+# shlex.quote's safe set leaves out '#', so every PanSN file name (HG02257#2.fa) got quoted, and
+# with CACTUS_LOG_MEMORY the whole bash -c script is quoted again around it, which logs each one as
+# '"'"'HG02257#2.fa'"'"'.  '#' only starts a comment at the beginning of a word, so leave it bare
+# anywhere else
+_shell_unsafe = re.compile(r'[^\w@%+=:,./#-]', re.ASCII)
+
+def shell_quote(s):
+    """ shlex.quote, but without quoting a '#' that is not the first character """
+    if s and not s.startswith('#') and _shell_unsafe.search(s) is None:
+        return s
+    return shlex.quote(s)
+
 def cactus_call(tool=None,
                 work_dir=None,
                 parameters=None,
@@ -1056,7 +1169,7 @@ def cactus_call(tool=None,
     if (len(parameters) > 0) and isinstance(parameters[0], list):
         # We have a list of lists, which is the convention for commands piped into one another.
         flattened = [i for sublist in parameters for i in sublist]
-        chain_params = [' '.join(p) for p in [list(map(shlex.quote, q)) for q in parameters]]
+        chain_params = [' '.join(map(shell_quote, q)) for q in parameters]
         parameters = ['bash', '-c', 'set -eo pipefail && ' + ' | '.join(chain_params)]
         if mode == "docker":
             # We want to shell into bash directly rather than going
@@ -1134,7 +1247,7 @@ def cactus_call(tool=None,
     if time_v:
         if not shell:
             shell = True
-            call = ' '.join(shlex.quote(t) for t in call)
+            call = ' '.join(shell_quote(t) for t in call)
         call = '/usr/bin/time -f "CACTUS-LOGGED-MEMORY-IN-KB: %M" {}'.format(call)
 
     # optionally pipe stderr (but only if realtime logging enabled)

@@ -18,6 +18,7 @@ from argparse import ArgumentParser
 from base64 import b64encode
 
 from cactus.shared.common import cactus_cpu_count, cactus_walltime
+from cactus.shared.common import fasta_raw_size
 from toil.statsAndLogging import logger
 from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
@@ -78,15 +79,20 @@ def preprocess_all(job, options, config_node, input_seq_id_map):
 
     # do the logging and checkpointing.  with --intermediateResultsUrl this copies every
     # preprocessed sequence out of the jobstore, so it is an I/O job, not a coordination one;
-    # masking does not change a sequence's length, so the inputs are the right size for it
+    # masking does not change a sequence's length, so the inputs are the right size for it.
+    # it also hands on the preprocessed fastas, which are what the rest of the workflow reads
     input_seq_bytes = sum(seq_id.size for seq_id in input_seq_id_map.values())
-    root_job.addFollowOnJobFn(save_preprocessed_files, options, config_node, pp_seq_ids,
-                              walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
+    save_job = root_job.addFollowOnJobFn(save_preprocessed_files, options, config_node, pp_seq_ids,
+                                         walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
     
-    return pp_seq_ids
+    return save_job.rv()
 
 def save_preprocessed_files(job, options, config_node, seq_id_map):
-    ''' checkpoint the the intermediate url; also log the stats '''
+    ''' checkpoint the the intermediate url; also log the stats.  returns the map of preprocessed fastas '''
+    # dna-brnn and maskFile return (fasta, bed, merged bed), and either one can be the last
+    # preprocessor.  only the fasta goes on: the rest of the workflow reads seq_id_map as fastas
+    seq_id_map = {genome: preprocessed_fasta_id(seq_id) for genome, seq_id in seq_id_map.items()}
+
     # Save preprocessed sequences
     if options.intermediateResultsUrl is not None:
         for genome, seqID in list(seq_id_map.items()):
@@ -98,6 +104,8 @@ def save_preprocessed_files(job, options, config_node, seq_id_map):
         # 577-way and the HPRC v2.1 pangenome; downloading the sequence is the rest of the job
         job.addChildJobFn(logAssemblyStats, "After preprocessing", name, sequence,
                           walltime=cactus_walltime(120, io_bytes=sequence.size))
+
+    return seq_id_map
 
 def progressive_schedule(job, options, config_node, seq_id_map, tree, og_map, root_event):
     ''' create job for every internal node, use child dependencies to make tree (+ outgroups)'''
@@ -294,7 +302,7 @@ def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=Non
         if validate:
             # the check works through one genome at a time, holding its input fasta
             # and the copy extracted back out of the hal on disk together
-            seq_sizes = [preprocessed_fasta_id(file_id).size for file_id in seq_id_map.values() if file_id]
+            seq_sizes = [fasta_raw_size(preprocessed_fasta_id(file_id)) for file_id in seq_id_map.values() if file_id]
             disk += 2 * max(seq_sizes) if seq_sizes else 0
         # 2x the largest subtree's inputs: halAppendCactusSubtree peaked at 1.15x of that across
         # 576 VGP alignments, and never used more than 23% of the old 5x.  --doubleMem covers a
@@ -346,8 +354,9 @@ def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=Non
 def progressive_workflow(job, options, config_node, mc_tree, og_map, input_seq_id_map):
     ''' run the entire progressive workflow '''
 
-    # run the usual unzip / rename, even before preprocessing
-    sanitize_job = job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, walltime=cactus_walltime())
+    # run the usual unzip / rename, even before preprocessing.  the genomes are kept bgzipped in the jobstore from
+    # here on, which every step reads (the ancestors cactus_consolidated writes are not)
+    sanitize_job = job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, bgzip=True, walltime=cactus_walltime())
     
     # start with the preprocessor
     if not options.skipPreprocessor:

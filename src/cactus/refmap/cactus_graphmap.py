@@ -18,7 +18,7 @@ import shutil
 from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, fasta_raw_size
 from cactus.shared.common import GZIP_COMPRESS_BYTES_PER_SEC
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
@@ -27,10 +27,11 @@ from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
 from cactus.shared.common import cactus_call
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
-from cactus.shared.common import unzip_gz, zip_gz
+from cactus.shared.common import unzip_gz, zip_gz, write_s3
 from cactus.shared.version import cactus_commit
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
+from cactus.refmap.end_pins import pinned_block_length
 from cactus.paf.last_scoring import parse_train_file, minigraph_wfa_penalties
 from toil.job import Job
 from toil.common import Toil
@@ -62,6 +63,10 @@ def main():
     parser.add_argument("--mapCores", type=int, help = "Number of cores for minigraph.  Overrides graphmap cpu in configuration")
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
     parser.add_argument("--collapseRefPAF", help ="Incorporate given (reference-only) self-alignments in PAF format [Experimental]")
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="For input that was cut at shared anchors, to be aligned with cactus-align --pinEnds: map with minigraph's "
+                        "gc-rescue option whatever the config's mapping options (they have it by default), which keeps the alignment "
+                        "of a contig end that lies beyond a rearrangement (sets endPins in <graphmap> in config)")
     parser.add_argument("--inGAF", type=str, default=None,
                         help = "Reuse the mappings in this GAF (from a previous cactus-graphmap or cactus-pangenome run) instead "
                         "of running minigraph for the genomes it covers. For use with a graph made by cactus-minigraph --inGFA")
@@ -191,6 +196,10 @@ def graph_map(options):
                 mg_cores = min(mg_cores, cactus_cpu_count(), int(options.maxCores) if options.maxCores else sys.maxsize)
                 findRequiredNode(config_node, "graphmap").attrib["cpu"] = str(mg_cores)
 
+            # input cut at anchors: minigraph_map_one() adds what end pins need to the mapping options
+            if getattr(options, 'pinEnds', False):
+                findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
+
             # apply the collapse overrides
             if options.collapse:
                 findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
@@ -249,10 +258,6 @@ def graph_map(options):
                 fa_id_map = {}
                 for (genome, seq) in input_seq_map.items():
                     if genome != graph_event:
-                        if os.path.isdir(seq):
-                            tmpSeq = getTempFile()
-                            catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                            seq = tmpSeq
                         seq = makeURL(seq)
                         seq_id_map[genome] = toil.importFile(seq)
                         fa_id_map[genome] = seq
@@ -431,12 +436,12 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
 
     mg_cores = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "cpu", typeFn=int, default=1)
 
-    # the one-to-one filter runs after all of the mapping: find out now if its tool is missing
-    check_one_to_one_filter_tool(config.xmlRoot)
+    # paf-unalign runs after all of the mapping: find out now if it is missing
+    check_paf_unalign_tool(config.xmlRoot)
 
     # enforce unique prefixes and unzip fastas
     if sanitize:
-        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = root_job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         seq_id_map = sanitize_job.rv()
 
     # add unique prefixes to the input PAF
@@ -472,14 +477,17 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
         in_gaf_map = split_gaf_job.rv()
 
     zipped_gfa = options.minigraphGFA.endswith('.gz')
+    fa_job = None
     if options.outputFasta:
-        # convert GFA to fasta
+        # convert GFA to fasta.  nothing in this workflow reads it, so it runs alongside the mapping (it is
+        # made a child of paf_job below) rather than holding it up as a child of root_job would: on the
+        # HPRC v2.1 reference-only graph it took 9 min to the 47 s of the unzip the mapping does wait on
         scale = 5 if zipped_gfa else 1
         # gfatools barely scales with GFA size -- 199s on the whole-panel GFA against a 239s worst
         # case per chromosome -- so a flat compute term plus the staging is the honest shape
-        fa_job = root_job.addChildJobFn(make_minigraph_fasta, gfa_id, options.outputFasta, graph_event,
-                                        disk=scale*2*gfa_id_size, memory=cactus_clamp_memory(2*scale*gfa_id_size),
-                                        walltime=cactus_walltime(300, io_bytes=2*gfa_id_size))
+        fa_job = Job.wrapJobFn(make_minigraph_fasta, gfa_id, options.outputFasta, graph_event,
+                               disk=scale*2*gfa_id_size, memory=cactus_clamp_memory(2*scale*gfa_id_size),
+                               walltime=cactus_walltime(300, io_bytes=2*gfa_id_size))
         fa_id = fa_job.rv()
 
     if zipped_gfa:
@@ -510,6 +518,8 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
     paf_job = Job.wrapJobFn(minigraph_map_all, options, config, gfa_id, seq_id_map, graph_event, in_gaf_map,
                             scores_id=scores_id, walltime=cactus_walltime())
     root_job.addFollowOn(paf_job)
+    if fa_job:
+        paf_job.addChild(fa_job)
 
     collapse_paf_id = ref_collapse_paf_id
     if options.reference:
@@ -571,15 +581,20 @@ def minigraph_workflow(job, options, config, seq_id_map, gfa_id, graph_event, sa
         paf_was_filtered = del_filter_job.rv(2)
         prev_job = del_filter_job
 
-    # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default).
-    # last of the filters here, so that it judges the lines the others kept, and before the
-    # self-alignments are merged in, which are none of its business
-    one_to_one_opts = one_to_one_filter_options(config.xmlRoot, options.reference, graph_event)
-    if one_to_one_opts is not None:
-        one_to_one_job = prev_job.addFollowOnJobFn(filter_paf_one_to_one_sized, out_paf_id, one_to_one_opts,
-                                                   walltime=cactus_walltime())
-        out_paf_id = one_to_one_job.rv()
-        prev_job = one_to_one_job
+    # make each haplotype's mappings one-to-one on the graph (<graphmap PAFOneToOneFilter>, on by default),
+    # then un-align the divergent stretches beside a strand switch (<graphmap PAFDivergentStretchFilter>,
+    # on by default): one run of paf-unalign.  last of the filters here, so that it judges the lines the
+    # others kept, and before the self-alignments are merged in, which are none of its business
+    unalign_opts = paf_unalign_options(config.xmlRoot, options.reference, graph_event)
+    if unalign_opts is not None:
+        # with <graphmap PAFDivergentStretchRehome>, the run also re-homes what the divergent step cut,
+        # which needs the graph the PAF's targets are segments of, and the genomes' sequences
+        rehome_inputs = (gfa_id, seq_id_map) if divergent_stretch_rehome(config.xmlRoot) else None
+        unalign_job = prev_job.addFollowOnJobFn(filter_paf_unalign_sized, out_paf_id, unalign_opts,
+                                                rehome_inputs=rehome_inputs, rehome_cores=mg_cores,
+                                                walltime=cactus_walltime())
+        out_paf_id = unalign_job.rv()
+        prev_job = unalign_job
 
     if collapse_paf_id:
         # note: the collapse paf doesn't get merged into unfiltered_paf
@@ -710,10 +725,9 @@ def check_overlap_filter_tools(config_node):
                            'not have: the commit pinned in build-tools/downloadPangenomeTools must be at or after the '
                            'ones adding them'.format(', '.join(missing)))
 
-def one_to_one_filter_options(config_node, reference=None, graph_event="_MINIGRAPH_"):
-    """ the paf-one-to-one options <graphmap PAFOneToOneFilter> asks for, or None when it is off (0, or
-    a config from before the attribute existed).  The lines that take part are those mapped to the
-    graph: a self-alignment (<graphmap collapse>) is many-to-one on purpose """
+def one_to_one_filter_options(config_node):
+    """ the options of paf-unalign's one-to-one step that <graphmap PAFOneToOneFilter> asks for, or None
+    when it is off (0, or a config from before the attribute existed) """
     graphmap_node = findRequiredNode(config_node, "graphmap")
     if not getOptionalAttrib(graphmap_node, "PAFOneToOneFilter", typeFn=bool, default=False):
         return None
@@ -723,54 +737,236 @@ def one_to_one_filter_options(config_node, reference=None, graph_event="_MINIGRA
             raise ValueError()
     except ValueError:
         raise RuntimeError('<graphmap PAFOneToOneFilterMargin> must be a number >= 0, not "{}"'.format(value))
-    opts = ['--margin', value, '--target-prefix', 'id={}|'.format(graph_event)]
+    return (['--one-to-one', '--margin', value] +
+            getOptionalAttrib(graphmap_node, "PAFOneToOneFilterOptions", typeFn=str, default="").split())
+
+def divergent_stretch_filter_options(config_node):
+    """ the options of paf-unalign's divergent step that <graphmap PAFDivergentStretchFilter> asks for, or
+    None when it is off (0, or a config from before the attribute existed) """
+    graphmap_node = findRequiredNode(config_node, "graphmap")
+    if not getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilter", typeFn=bool, default=False):
+        return None
+    rate = getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterMinRate", typeFn=str, default="0.03").strip()
+    try:
+        if not 0 <= float(rate) <= 1:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap PAFDivergentStretchFilterMinRate> must be a number from 0 to 1, not "{}"'.format(rate))
+    distance = getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterMaxDistance", typeFn=str, default="100000").strip()
+    try:
+        if int(distance) < 0:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap PAFDivergentStretchFilterMaxDistance> must be an integer >= 0, not "{}"'.format(distance))
+    return (['--divergent', '--min-rate', rate, '--max-distance', distance] +
+            getOptionalAttrib(graphmap_node, "PAFDivergentStretchFilterOptions", typeFn=str, default="").split())
+
+def divergent_stretch_rehome(config_node):
+    """ whether <graphmap PAFDivergentStretchRehome> asks paf-unalign to re-home what its divergent step
+    cuts: only with that step on, as it re-homes nothing else.  Its options are in
+    PAFDivergentStretchFilterOptions, with the divergent step's.  Off for a config from before the
+    attribute existed """
+    graphmap_node = findRequiredNode(config_node, "graphmap")
+    return divergent_stretch_filter_options(config_node) is not None and \
+        getOptionalAttrib(graphmap_node, "PAFDivergentStretchRehome", typeFn=bool, default=False)
+
+def paf_unalign_options(config_node, reference=None, graph_event="_MINIGRAPH_"):
+    """ the paf-unalign command line that <graphmap PAFOneToOneFilter> and <graphmap
+    PAFDivergentStretchFilter> ask for between them, or None when both are off.  With both on, the one
+    run does the one-to-one step and then the divergent step on what it leaves.  The lines that take part
+    are those mapped to the graph: a self-alignment (<graphmap collapse>) is many-to-one on purpose """
+    one_to_one_opts = one_to_one_filter_options(config_node)
+    divergent_opts = divergent_stretch_filter_options(config_node)
+    if one_to_one_opts is None and divergent_opts is None:
+        return None
+    opts = (one_to_one_opts or []) + (divergent_opts or []) + ['--target-prefix', 'id={}|'.format(graph_event)]
     if reference:
         # the reference is the graph's own backbone: as in filter_paf, its lines are left alone
         opts += ['--ref', reference]
-    opts += getOptionalAttrib(graphmap_node, "PAFOneToOneFilterOptions", typeFn=str, default="").split()
     return opts
 
-def check_one_to_one_filter_tool(config_node):
-    """ with <graphmap PAFOneToOneFilter> on, make sure the cactus-gfa-tools in use has paf-one-to-one,
-    rather than finding out after every genome has been mapped.  It prints its usage, and exits 1,
-    when run without arguments """
-    if one_to_one_filter_options(config_node) is None:
+# the options of paf-unalign's rehome step that are not --rehome-*, long and short: the job gives them itself
+PAF_UNALIGN_REHOME_LONG_OPTIONS = ('--graph', '--seqfile', '--minimap2', '--threads')
+PAF_UNALIGN_REHOME_SHORT_OPTIONS = ('-G', '-S', '-M', '-j')
+
+def rehome_options_given(config_node):
+    """ the options of paf-unalign's rehome step in <graphmap PAFDivergentStretchFilterOptions> """
+    options = getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "PAFDivergentStretchFilterOptions",
+                                typeFn=str, default="").split()
+    return [option for option in options if option.startswith('--rehome-') or
+            option.split('=')[0] in PAF_UNALIGN_REHOME_LONG_OPTIONS or
+            (not option.startswith('--') and option[:2] in PAF_UNALIGN_REHOME_SHORT_OPTIONS)]
+
+def check_paf_unalign_tool(config_node):
+    """ with <graphmap PAFOneToOneFilter> or <graphmap PAFDivergentStretchFilter> on, make sure the
+    cactus-gfa-tools in use has paf-unalign, rather than finding out after every genome has been
+    mapped.  It prints its usage, and exits 1, when run without arguments.  Also that no option of the
+    rehome step is given to a divergent step without it, which paf-unalign would only refuse then """
+    if paf_unalign_options(config_node) is None:
         return
-    usage = cactus_call(parameters=['bash', '-c', 'paf-one-to-one 2>&1 || true'], check_output=True)
-    if '--margin' not in usage:
-        raise RuntimeError('<graphmap PAFOneToOneFilter="1"> needs paf-one-to-one, which the installed cactus-gfa-tools '
-                           'does not have: the commit pinned in build-tools/downloadPangenomeTools must be at or after '
-                           'the one adding it (PAFOneToOneFilter="0" turns the filter off)')
+    if divergent_stretch_filter_options(config_node) is not None and not divergent_stretch_rehome(config_node) and \
+       rehome_options_given(config_node):
+        raise RuntimeError('<graphmap PAFDivergentStretchFilterOptions> has options of the rehome step ({}), which '
+                           'is off (<graphmap PAFDivergentStretchRehome>): remove them, or turn it on'.format(
+                               ' '.join(rehome_options_given(config_node))))
+    usage = cactus_call(parameters=['bash', '-c', 'paf-unalign 2>&1 || true'], check_output=True)
+    if '--one-to-one' not in usage or '--divergent' not in usage:
+        raise RuntimeError('<graphmap PAFOneToOneFilter="1"> and <graphmap PAFDivergentStretchFilter="1"> need '
+                           'paf-unalign, which the installed cactus-gfa-tools does not have: the commit pinned in '
+                           'build-tools/downloadPangenomeTools must be at or after the one adding it (setting both '
+                           'to "0" turns the filters off)')
+    if divergent_stretch_rehome(config_node) and '--rehome' not in usage:
+        raise RuntimeError('<graphmap PAFDivergentStretchRehome="1"> needs the rehome step of paf-unalign, which the '
+                           'installed cactus-gfa-tools does not have: the commit pinned in '
+                           'build-tools/downloadPangenomeTools must be at or after the one adding it '
+                           '(PAFDivergentStretchRehome="0" turns it off)')
 
-# Seconds per GB of PAF for paf-one-to-one, which reads its input twice and the contested lines a
-# third time: 9-11 s (and 0.5 GB of memory) on the 1.1-1.3 GB per-chromosome PAFs of a 464-haplotype
-# human run, so about 10 s/GB, allowed for six times over
-ONE_TO_ONE_SECS_PER_GB = 60
+# Seconds per GB of PAF for paf-unalign.  Each step reads its input two or three times: 27 s for
+# both steps (12 s for the one-to-one step alone, and 0.5 GB of memory) on the 1.2 GB per-chromosome
+# PAFs of a 464-haplotype human run, so about 22 s/GB, allowed for five times over
+PAF_UNALIGN_SECS_PER_GB = 120
+# The flat part of paf-unalign's time with the rehome step (<graphmap PAFDivergentStretchRehome>), in
+# place of the 60 s without it: the step took 3 to 5 minutes on 8 threads on each chromosome of a
+# 464-haplotype human run, chr1 the longest, so this allows for it about four times over
+PAF_UNALIGN_REHOME_SECS = 1200
 
-def filter_paf_one_to_one(job, paf_id, opts):
-    """ cut out of each haplotype's mappings the stretches that another, better mapping of the same
-    haplotype also places on the same stretch of a graph node (paf-one-to-one, see <graphmap
-    PAFOneToOneFilter>) """
+# The most FASTA, in bytes, that one paf-unalign job with the rehome step is given.  The step reads the
+# FASTA files of the genomes with a stretch to map, which at scale is every genome: in an HPRC run of
+# 231 samples, each of the 463 haplotypes but the reference had one.  So with more than this, the
+# genomes are cut into batches, each batch's lines go to a job of their own with only its FASTA files,
+# and the outputs are concatenated.  What paf-unalign does to a haplotype's lines depends only on them,
+# the graph and minimap2, so the lines are those of one job; only the new lines' places in the file
+# differ (on a whole-genome PAF of 30 HPRC genomes, three batches gave the same 4.3 million lines as one
+# job).  Human genomes are about 3.0 GB of FASTA each, so a whole-genome run of 464 haplotypes, about
+# 1.4 TB, makes about 11 jobs, while each chromosome of an --mgSplit run of that size (chr1 about 115
+# GB) and any small run stays one job
+PAF_UNALIGN_REHOME_BATCH_BYTES = 128 * 2**30
+
+def rehome_batches(seq_id_map, max_bytes=PAF_UNALIGN_REHOME_BATCH_BYTES):
+    """ the genomes of seq_id_map (event -> FASTA file id, or None for one without a FASTA), sorted by
+    event and cut into runs of at most max_bytes of FASTA each, a genome bigger than that a run of its
+    own: a list of event -> FASTA file id maps, with at least one (empty when no genome has a FASTA) """
+    batches = [{}]
+    batch_bytes = 0
+    for event, fa_id in sorted((e, f) for e, f in seq_id_map.items() if f):
+        if batches[-1] and batch_bytes + fasta_raw_size(fa_id) > max_bytes:
+            batches.append({})
+            batch_bytes = 0
+        batches[-1][event] = fa_id
+        batch_bytes += fasta_raw_size(fa_id)
+    return batches
+
+def split_paf_lines_by_event(paf_path, out_paths, batch_of):
+    """ write each line of paf_path to out_paths[batch_of[event]], event being its query's genome (the
+    query name up to its first '|', less any id=), keeping their order.  A line of a genome that
+    batch_of does not have, such as one of the reference's that the graph spells, goes to the first """
+    out_files = [open(out_path, 'wb') for out_path in out_paths]
+    try:
+        with open(paf_path, 'rb') as paf_file:
+            for line in paf_file:
+                tab = line.find(b'\t')
+                query = line[:tab] if tab >= 0 else line.rstrip(b'\n')
+                bar = query.find(b'|')
+                event = query[:bar] if bar >= 0 else query
+                if event.startswith(b'id='):
+                    event = event[3:]
+                out_files[batch_of.get(event, 0)].write(line)
+    finally:
+        for out_file in out_files:
+            out_file.close()
+
+def split_paf_by_event(job, paf_id, batch_events):
+    """ split a PAF into one per batch of genomes (split_paf_lines_by_event): batch_events is a list of
+    each batch's events.  Returns their file ids, in batch order """
+    work_dir = job.fileStore.getLocalTempDir()
+    paf_path = job.fileStore.readGlobalFile(paf_id, os.path.join(work_dir, 'mg.paf'))
+    batch_of = {event.encode(): i for i, events in enumerate(batch_events) for event in events}
+    out_paths = [os.path.join(work_dir, 'mg.{}.paf'.format(i)) for i in range(len(batch_events))]
+    split_paf_lines_by_event(paf_path, out_paths, batch_of)
+    return [job.fileStore.writeGlobalFile(out_path) for out_path in out_paths]
+
+def filter_paf_unalign(job, paf_id, opts, rehome_inputs=None, log_prefix=''):
+    """ run paf-unalign on the merged PAF: cut out of each haplotype's mappings the stretches that
+    another, better mapping of the same haplotype also places on the same stretch of a graph node
+    (<graphmap PAFOneToOneFilter>), then each contig's divergent stretches beside a strand switch
+    (<graphmap PAFDivergentStretchFilter>), whichever of the two opts asks for.  With rehome_inputs,
+    the graph's file id and a map of each genome to its FASTA's, the run then re-homes what the
+    divergent step cut (<graphmap PAFDivergentStretchRehome>).  log_prefix goes before each line of
+    its summary (to say which batch it is of, when there are several) """
     work_dir = job.fileStore.getLocalTempDir()
     paf_path = os.path.join(work_dir, 'mg.paf')
-    out_paf_path = os.path.join(work_dir, 'mg.one-to-one.paf')
+    out_paf_path = os.path.join(work_dir, 'mg.unalign.paf')
     job.fileStore.readGlobalFile(paf_id, paf_path)
-    # its summary, on stderr, says how much was covered more than once and how much of that was cut
-    summary = cactus_call(parameters=['paf-one-to-one', paf_path] + opts, outfile=out_paf_path, returnStdErr=True,
-                          job_memory=job.memory)
+    rehome_opts = []
+    if rehome_inputs:
+        gfa_id, seq_id_map = rehome_inputs
+        # the graph and the FASTA files may be gzipped or not: paf-unalign tells by their first bytes.  The
+        # seqfile names them relative to work_dir, which is where the command runs, in a container or not
+        gfa_path = os.path.join(work_dir, 'mg.gfa')
+        job.fileStore.readGlobalFile(gfa_id, gfa_path)
+        seqfile_path = os.path.join(work_dir, 'rehome.seqfile')
+        with open(seqfile_path, 'w') as seqfile:
+            for i, (event, fa_id) in enumerate(sorted((e, f) for e, f in seq_id_map.items() if f)):
+                fa_name = 'rehome.{}.fa'.format(i)
+                job.fileStore.readGlobalFile(fa_id, os.path.join(work_dir, fa_name))
+                seqfile.write('{}\t{}\n'.format(event, fa_name))
+        rehome_opts = ['--rehome', '--graph', gfa_path, '--seqfile', seqfile_path, '--minimap2', 'minimap2',
+                       '--threads', str(max(1, int(job.cores)))]
+    # each step's summary, on stderr, says what it read and how much it cut (or re-homed).  With two
+    # steps or more, the PAF between them is written beside the input, and removed
+    summary = cactus_call(parameters=['paf-unalign', paf_path] + opts + rehome_opts, outfile=out_paf_path,
+                          returnStdErr=True, work_dir=work_dir, job_memory=job.memory)
     for line in (summary or '').split('\n'):
         if line.strip():
-            RealtimeLogger.info(line.rstrip())
+            RealtimeLogger.info(log_prefix + line.rstrip())
     return job.fileStore.writeGlobalFile(out_paf_path)
 
-def filter_paf_one_to_one_sized(job, paf_id, opts):
-    """ filter_paf_one_to_one, sized off the PAF it is given: whoever schedules it holds a promise.
-    It holds the PAF and its filtered copy on disk, and in memory about 50 bytes a line plus the
-    record table, which came to 0.4 of the PAF's size """
-    return job.addChildJobFn(filter_paf_one_to_one, paf_id, opts,
-                             disk=max(3 * paf_id.size, 2**31), memory=cactus_clamp_memory(max(paf_id.size, 2**32)),
-                             walltime=cactus_walltime(60 + ONE_TO_ONE_SECS_PER_GB * paf_id.size / 1e9,
-                                                      io_bytes=3 * paf_id.size)).rv()
+def filter_paf_unalign_resources(paf_bytes, rehome_bytes=None, rehome_cores=1):
+    """ the requirements of a filter_paf_unalign job.  It holds the PAF, the PAF between its two steps
+    and its filtered copy on disk, and in memory about 50 bytes a line plus the one-to-one step's record
+    table, which came to 0.4 of the PAF's size.  With the rehome step (rehome_bytes the graph and the
+    FASTA files it is given), it also holds those on disk, and runs minimap2 on rehome_cores threads.
+    On the chr1 of a 464-haplotype human run (a 2.7 GB PAF, a 0.8 GB gzipped graph and 28 GB of gzipped
+    FASTA), the rehome step took 3 to 5 minutes and 4.9 GB of memory on 8 threads; on the whole-genome
+    PAF of a 30-genome human run (1.3 GB, with 91 GB of FASTA), the job took 4.6 minutes and 3.7 GB on
+    12, so the 8 GiB floor holds either """
+    rehome = rehome_bytes is not None
+    rehome_bytes = rehome_bytes or 0
+    return dict(cores=rehome_cores if rehome else 1,
+                disk=max(4 * paf_bytes + rehome_bytes, 2**31),
+                memory=cactus_clamp_memory(max(paf_bytes, 2**33 if rehome else 2**32)),
+                walltime=cactus_walltime((PAF_UNALIGN_REHOME_SECS if rehome else 60) + PAF_UNALIGN_SECS_PER_GB * paf_bytes / 1e9,
+                                         io_bytes=4 * paf_bytes + rehome_bytes))
+
+def filter_paf_unalign_sized(job, paf_id, opts, rehome_inputs=None, rehome_cores=1):
+    """ filter_paf_unalign, sized off the PAF it is given: whoever schedules it holds a promise.  With
+    rehome_inputs and more FASTA than one job is given (rehome_batches), the PAF is split by genome
+    first, and each batch filtered in a job of its own (filter_paf_unalign_batches) """
+    if not rehome_inputs:
+        return job.addChildJobFn(filter_paf_unalign, paf_id, opts, **filter_paf_unalign_resources(paf_id.size)).rv()
+    gfa_id, seq_id_map = rehome_inputs
+    batches = rehome_batches(seq_id_map)
+    if len(batches) == 1:
+        rehome_bytes = gfa_id.size + sum(fasta_raw_size(fa_id) for fa_id in batches[0].values())
+        return job.addChildJobFn(filter_paf_unalign, paf_id, opts, (gfa_id, batches[0]),
+                                 **filter_paf_unalign_resources(paf_id.size, rehome_bytes, rehome_cores)).rv()
+    split_job = job.addChildJobFn(split_paf_by_event, paf_id, [sorted(batch) for batch in batches],
+                                  disk=max(2 * paf_id.size, 2**31),
+                                  walltime=cactus_walltime(60 + PAF_UNALIGN_SECS_PER_GB * paf_id.size / 1e9,
+                                                           io_bytes=2 * paf_id.size))
+    return split_job.addFollowOnJobFn(filter_paf_unalign_batches, split_job.rv(), opts, gfa_id, batches, rehome_cores,
+                                      walltime=cactus_walltime()).rv()
+
+def filter_paf_unalign_batches(job, batch_paf_ids, opts, gfa_id, batches, rehome_cores):
+    """ filter_paf_unalign on each batch's lines (split_paf_by_event), with its genomes' FASTA files,
+    then the outputs concatenated in batch order """
+    out_paf_ids = {}
+    for i, (batch_paf_id, batch) in enumerate(zip(batch_paf_ids, batches)):
+        rehome_bytes = gfa_id.size + sum(fasta_raw_size(fa_id) for fa_id in batch.values())
+        out_paf_ids[i] = job.addChildJobFn(filter_paf_unalign, batch_paf_id, opts, (gfa_id, batch),
+                                           log_prefix='batch {} of {}: '.format(i + 1, len(batches)),
+                                           **filter_paf_unalign_resources(batch_paf_id.size, rehome_bytes, rehome_cores)).rv()
+    return job.addFollowOnJobFn(merge_pafs_sized, out_paf_ids, merged_name='mg.unalign.paf', walltime=cactus_walltime()).rv()
 
 # the columns gaffilter -x writes to its --junctions log, one row per junction between two pieces
 # placed apart on the reference (a jump, an inversion or a cross-chromosome join)
@@ -896,6 +1092,25 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # it must be gated on batch as well as the option: the option's own first pass maps whole-genome
     # queries against a whole-genome graph, where the query anchor still holds and 2x is right
     gfa_coefficient = 6 if options.batch and getattr(options, 'mgSplitWholeGenomeRef', False) else 2
+    # ...as long as the inputs are whole genomes.  --mgSplit on inputs that are already one
+    # chromosome (useful for benchmarking a chromosome at a time) maps a ~66 Mb chr20 against the
+    # 3.13 GB whole-genome reference-only GFA in that first pass: the query term asked ~11 GB, and on
+    # 2000 HPRC-style chr20 haplotypes every first try was killed at ~10.6 GB, right after loading the
+    # graph.  Their retries at ~21 GB peaked at 13.1-20.6 GB (p50 17.2, n=157): 4.2-6.6x the GFA,
+    # whatever the query.  So outside batch the request never drops below 8x the GFA (25 GB there).
+    # On whole-genome queries the 72x query term is far bigger (~216 GB asked, 59-69 GB used on
+    # HPRC), so nothing changes there.  Batch is left as it was: its graph is the chromosome's own,
+    # or a whole-genome one that gets the 6x above
+    min_unbatched_gfa_coefficient = 8
+    # the mgSplit first pass maps to a graph of the reference alone, where the query anchor does not hold
+    # either.  against the CHM13-only graph (3.13 GB), on 10 threads, a whole human haplotype (3.05 GB)
+    # peaked at 69.0 GB, where 72x the query asks for 220, and the 0.25 GB of contigs k-mer binning left
+    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query, given a margin here.  8x the graph
+    # already meets the floor above
+    fa_coefficient = 72
+    if getattr(options, 'mgSplit', False) and not options.batch:
+        gfa_coefficient = 8
+        fa_coefficient = 20
 
     # every genome whose contigs can name a step in the GAF's paths, which is more than the
     # genomes being mapped: --refFromGFA takes the reference out of the sequence map
@@ -906,7 +1121,11 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         reference = options.reference if type(options.reference) is str else options.reference[0]
         genome_names.add(reference)
     for event, fa_id in fa_id_map.items():
-        mem = 72*fa_id.size + gfa_coefficient*gfa_id.size
+        # the fasta's size uncompressed: a pangenome's are bgzipped
+        fa_size = fasta_raw_size(fa_id)
+        mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
+        if not options.batch:
+            mem = max(mem, min_unbatched_gfa_coefficient*gfa_id.size)
         event_name = event
         if options.batch:
             # the memory heuristc seems to drastically underestimate some chromosomes in batch mode...
@@ -918,7 +1137,7 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
             # only fetched when left-aligning, which needs it to produce what mapping would
             gaf_shard_id = in_gaf_map[event]
             la_fa_id = fa_id if left_align else None
-            la_bytes = fa_id.size + gfa_id.size if left_align else 0
+            la_bytes = fa_size + gfa_id.size if left_align else 0
             map_job = top_job.addChildJobFn(translate_gaf_one, config, event_name, gaf_shard_id, gfa_id, genome_names,
                                             fa_file_id=la_fa_id, reference=reference,
                                             disk=12*gaf_shard_id.size + 2*gfa_id.size + la_bytes,
@@ -928,10 +1147,10 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         else:
             map_job = top_job.addChildJobFn(minigraph_map_one, config, event_name, fa_id, gfa_id, scores_id=scores_id,
                                             gaf_only=gaf_only, reference=reference,
-                                            cores=mg_cores, disk=5*fa_id.size + (2 if left_align and not gaf_only else 1)*gfa_id.size,
+                                            cores=mg_cores, disk=5*fa_size + (2 if left_align and not gaf_only else 1)*gfa_id.size,
                                             memory=cactus_clamp_memory(mem),
-                                            walltime=cactus_walltime(MINIGRAPH_MAP_SECS + MINIGRAPH_MAP_SECS_PER_GB * fa_id.size / 1e9,
-                                                                     io_bytes=2*fa_id.size + gfa_id.size))
+                                            walltime=cactus_walltime(MINIGRAPH_MAP_SECS + MINIGRAPH_MAP_SECS_PER_GB * fa_size / 1e9,
+                                                                     io_bytes=2*fa_size + gfa_id.size))
         gaf_id_map[event] = map_job.rv(0)
         paf_id_map[event] = map_job.rv(1)
         if exact_filter:
@@ -1124,6 +1343,7 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
     gaf_path = os.path.join(work_dir, "{}.gaf".format(event_name))
     
     job.fileStore.readGlobalFile(gfa_file_id, gfa_path)
+    # plain or (bg)gzipped: minigraph, cactus_softmask2hardmask and paffy left_align all read either
     job.fileStore.readGlobalFile(fa_file_id, fa_path)
 
     # parse options from the config
@@ -1135,6 +1355,9 @@ def minigraph_map_one(job, config, event_name, fa_file_id, gfa_file_id, scores_i
         opts_list += ["-c"]
     if "-t" not in opts_list:
         opts_list += ["-t", str(int(job.cores))]
+    # input cut at anchors (<graphmap endPins>): keep the alignments of contig ends that graph chaining loses
+    from cactus.refmap.end_pins import end_pin_map_options
+    opts_list += end_pin_map_options(xml_node, opts_list)
     # penalties given in minigraphMapOptions win over the trained ones
     if scores_id and "--wfa-pen" not in opts_list and getOptionalAttrib(xml_node, "lastTrainMap", typeFn=bool, default=False):
         scores_path = os.path.join(work_dir, "mg.train")
@@ -1379,7 +1602,7 @@ def stable_gaf_to_paf(job, config, gaf_path, gfa_path, regranulated=False, fa_pa
     no-op when the graph has not changed, but it is only asked for on the reuse path so that
     mapping keeps running exactly the commands it always has
 
-    fa_path is the (uncompressed) fasta of the mapped genome, which <graphmap leftAlign> needs """
+    fa_path is the (plain or gzipped) fasta of the mapped genome, which <graphmap leftAlign> needs """
 
     xml_node = findRequiredNode(config.xmlRoot, "graphmap")
 
@@ -1534,11 +1757,11 @@ def self_align_all(job, config, seq_id_map, reference, collapse_mode):
     paf_dict = {}
     for event in events:
         collapse_job = root_job.addChildJobFn(self_align, config, event, seq_id_map[event],
-                                              disk=4*seq_id_map[event].size,
-                                              memory=4*seq_id_map[event].size,
+                                              disk=4*fasta_raw_size(seq_id_map[event]),
+                                              memory=4*fasta_raw_size(seq_id_map[event]),
                                               cores=mg_cores,
-                                              walltime=cactus_walltime(600 + SELF_ALIGN_SECS_PER_GB * seq_id_map[event].size / 1e9,
-                                                                       io_bytes=2*seq_id_map[event].size))
+                                              walltime=cactus_walltime(600 + SELF_ALIGN_SECS_PER_GB * fasta_raw_size(seq_id_map[event]) / 1e9,
+                                                                       io_bytes=2*fasta_raw_size(seq_id_map[event])))
         paf_dict[event] = collapse_job.rv()
 
     # every input here is a promise, so the merge is sized the same way the mapping merges are: by
@@ -1585,40 +1808,27 @@ def apply_mgsplit_filter_overrides(config_node):
     # (nor is one haplotype mapping twice to one stretch of the reference something to resolve here:
     # where its contigs go is the question this pass is asking)
     graphmap_node.attrib["PAFOneToOneFilter"] = "0"
+    graphmap_node.attrib["PAFDivergentStretchFilter"] = "0"
+    graphmap_node.attrib["PAFDivergentStretchRehome"] = "0"
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
-# Seconds per GB of PAF for filter_paf: gaffilter is measured at 1475s on the 34.4 GiB whole-panel
-# PAF and 270s worst case on the 2.2 GiB per-chromosome ones, and the python line-by-line pass that
-# always runs adds about as much again at ~60 MB/s.  Lives here, next to the job, because
-# cactus-graphmap-split and cactus-align both schedule it.
-FILTER_PAF_SECS_PER_GB = 60
-
-def filter_paf(job, paf_id, config, reference=None):
-    """ run basic paf-filtering.  these are quick filters that are best to do on-the-fly when reading the paf and
-        as such, they are called by cactus-graphmap-split and cactus-align, not here
-
-        both callers must pass the same arguments: depending on --noSplit and on how a step-by-step
-        run is driven, this may run before the split, before cactus-align, or both, and those three
-        need to agree """
-    work_dir = job.fileStore.getLocalTempDir()
-    paf_path = os.path.join(work_dir, 'mg.paf')
-    filter_paf_path = os.path.join(work_dir, 'mg.paf.filter')
-    job.fileStore.readGlobalFile(paf_id, paf_path)
-
-    min_block = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minGAFBlockLength", typeFn=int, default=0)
-    min_mapq = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minMAPQ", typeFn=int, default=0)
-    min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
-    min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
-    max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
-    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio,
+                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None):
+    """ filter_paf()'s line filter: the lines of paf_path that pass are written to filter_paf_path.  The lines of the
+    query contigs in pinned (the contigs with an end pin, see end_pinned_queries()) that are longer than min_block
+    pass with a block length of pin_min_block where the others need min_block, and are written to pinned_paf_path
+    instead if one is given.  (A contig no longer than min_block passes with any block length, pinned or not: its
+    lines are filtered, and written, as they are without the pins.)  Returns the lines read and the lines kept per
+    query contig (a contig with none kept is not in the second) """
     # a contig whose alignments are all filtered out here vanishes from everything downstream: it
     # reaches neither rgfa-split's coverage map nor any chromosome, so it is never assigned, never
     # binned ambiguous, and never logged.  count what goes in and what survives so it can be said
     # out loud rather than inferred from a missing output fasta at the end of the run.
     query_line_counts = {}
     query_kept_counts = {}
-    with open(paf_path, 'r') as paf_file, open(filter_paf_path, 'w') as filter_paf_file:
+    with open(paf_path, 'r') as paf_file, open(filter_paf_path, 'w') as filter_paf_file, \
+         open(pinned_paf_path or os.devnull, 'w') as pinned_paf_file:
         for line in paf_file:
             toks = line.split('\t')
             query_name = toks[0]
@@ -1627,6 +1837,10 @@ def filter_paf(job, paf_id, config, reference=None):
             is_ref = reference and query_name.startswith('id={}|'.format(reference)) and query_name != target_name
             mapq = int(toks[11])
             query_len = int(toks[1])
+            # a contig with an end pin has a minimum block length of its own (which matters if it is longer than
+            # the others': up to that, a contig is exempt as it is)
+            is_pinned = query_len > min_block and query_name in pinned
+            line_min_block = pin_min_block if is_pinned else min_block
             ident = float(toks[9]) / (float(toks[10]) + 0.00000001)
             bl = None
             score = None
@@ -1651,10 +1865,52 @@ def filter_paf(job, paf_id, config, reference=None):
                 dist = target_start - query_end if query_start < target_start else query_start - target_end
                 if block_length > 0 and dist > 0:
                     collapse_ratio = dist / block_length
-            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= min_block or bl >= min_block) and ident >= min_ident and \
+            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= line_min_block or bl >= line_min_block) and ident >= min_ident and \
                           (score is None or score >= min_score) and (collapse_ratio is None or collapse_ratio <= max_collapse_ratio)):
-                filter_paf_file.write(line)
+                (pinned_paf_file if is_pinned and pinned_paf_path else filter_paf_file).write(line)
                 query_kept_counts[query_name] = query_kept_counts.get(query_name, 0) + 1
+
+    return query_line_counts, query_kept_counts
+
+# Seconds per GB of PAF for filter_paf: gaffilter is measured at 1475s on the 34.4 GiB whole-panel
+# PAF and 270s worst case on the 2.2 GiB per-chromosome ones, and the python line-by-line pass that
+# always runs adds about as much again at ~60 MB/s.  Lives here, next to the job, because
+# cactus-graphmap-split and cactus-align both schedule it.
+FILTER_PAF_SECS_PER_GB = 60
+
+def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
+    """ run basic paf-filtering.  these are quick filters that are best to do on-the-fly when reading the paf and
+        as such, they are called by cactus-graphmap-split and cactus-align, not here
+
+        both callers must pass the same arguments: depending on --noSplit and on how a step-by-step
+        run is driven, this may run before the split, before cactus-align, or both, and those three
+        need to agree
+
+        seq_id_map: the sanitized sequences, which both callers give where the contigs with an end pin
+        have a minimum block length of their own (filter_paf_needs_sequences()); they are read to find them """
+    work_dir = job.fileStore.getLocalTempDir()
+    paf_path = os.path.join(work_dir, 'mg.paf')
+    filter_paf_path = os.path.join(work_dir, 'mg.paf.filter')
+    job.fileStore.readGlobalFile(paf_id, paf_path)
+
+    min_block = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minGAFBlockLength", typeFn=int, default=0)
+    min_mapq = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minMAPQ", typeFn=int, default=0)
+    min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
+    min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
+    max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
+    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+    # input cut at anchors (<graphmap endPins>): a contig that gets a pin is a piece, cut at an anchor it shares with
+    # the reference.  Its mapping blocks are short because it is, and because the cut is near a rearrangement, so
+    # they are kept from endPinMinGAFBlockLength on.  The other contigs are filtered as they are without the pins
+    pinned = set()
+    pin_min_block = pinned_block_length(findRequiredNode(config.xmlRoot, "graphmap"))
+    if pin_min_block is not None and seq_id_map and reference:
+        pinned = end_pinned_queries(job, seq_id_map, config, reference)
+        RealtimeLogger.info("PAF filter: minBlock={} for the {} contigs with an end pin".format(pin_min_block, len(pinned)))
+    pinned_paf_path = filter_paf_path + '.pinned' if pinned else None
+    query_line_counts, query_kept_counts = filter_paf_lines(
+        paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio, reference=reference,
+        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path)
 
     eliminated = sorted(q for q, n in query_line_counts.items() if not query_kept_counts.get(q))
     if eliminated:
@@ -1674,9 +1930,55 @@ def filter_paf(job, paf_id, config, reference=None):
         cactus_call(parameters=['gaffilter', filter_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
                                 '-b', str(min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                     outfile=overlap_filter_paf_path, job_memory=job.memory)
+        if pinned_paf_path and os.path.getsize(pinned_paf_path) > 0:
+            # gaffilter's -b is the length from which a block may put another out, and the filter is within a
+            # query contig, so the pinned contigs' lines go through it on their own, with their own length
+            cactus_call(parameters=['gaffilter', pinned_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
+                                    '-b', str(pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                        outfile=overlap_filter_paf_path, outappend=True, job_memory=job.memory)
         filter_paf_path = overlap_filter_paf_path
+    elif pinned_paf_path:
+        with open(pinned_paf_path, 'rb') as pinned_paf_file, open(filter_paf_path, 'ab') as filter_paf_file:
+            shutil.copyfileobj(pinned_paf_file, filter_paf_file)
 
-    return job.fileStore.writeGlobalFile(filter_paf_path)    
+    return job.fileStore.writeGlobalFile(filter_paf_path)
+
+def end_pinned_queries(job, seq_id_map, config, reference):
+    """ the PAF query names (id=EVENT|CONTIG) of the contigs with an end that end pins pin to the reference
+    (end_pins.pinned_contigs()), read from the sanitized sequences """
+    from cactus.refmap.end_pins import pinned_contigs
+    graphmap_node = findRequiredNode(config.xmlRoot, "graphmap")
+    mg_event = getOptionalAttrib(graphmap_node, 'assemblyName', default='_MINIGRAPH_')
+    # the minigraph genome has no contigs to pin
+    seq_paths = {event: job.fileStore.readGlobalFile(seq_id) for event, seq_id in seq_id_map.items() if event != mg_event}
+    contigs = pinned_contigs(seq_paths, reference, minigraph_event=mg_event,
+                             min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
+                             max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
+                             threads=job.cores)
+    queries = set()
+    for event, contig in contigs:
+        prefix = 'id={}|'.format(event)
+        queries.add(contig if contig.startswith(prefix) else prefix + contig)
+    return queries
+
+# Seconds per GB of fasta for end_pinned_queries(), which reads every sequence once for its contigs' ends
+END_PIN_SCAN_SECS_PER_GB = 20
+
+def filter_paf_needs_sequences(config, reference):
+    """ whether cactus-graphmap-split and cactus-align are to schedule filter_paf() through filter_paf_end_pins(),
+    after the job that sanitizes the sequences, rather than as a job sized off the PAF alone: so where the contigs
+    with an end pin have a minimum block length of their own (<graphmap endPins> and endPinMinGAFBlockLength) """
+    return bool(reference) and pinned_block_length(findRequiredNode(config.xmlRoot, "graphmap")) is not None
+
+def filter_paf_end_pins(job, paf_id, paf_size, config, reference, seq_id_map):
+    """ filter_paf() with the sequences, sized off them too: whoever schedules it holds a promise for them """
+    mg_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), 'assemblyName', default='_MINIGRAPH_')
+    seq_size = sum(getattr(seq_id, 'size', 0) for event, seq_id in seq_id_map.items() if event != mg_event)
+    return job.addChildJobFn(filter_paf, paf_id, config, reference=reference, seq_id_map=seq_id_map,
+                             disk=paf_size * 10 + seq_size, memory=cactus_clamp_memory(max(paf_size * 10, 2**32)),
+                             walltime=cactus_walltime(60 + (FILTER_PAF_SECS_PER_GB * paf_size +
+                                                            END_PIN_SCAN_SECS_PER_GB * seq_size) / 1e9,
+                                                      io_bytes=2 * paf_size + seq_size)).rv()
 
 def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, filter_query_size_threshold, max_remove=None, min_support=None):
     """ run filter-paf-deletions on a paf to break out giant-snarl-making edges """

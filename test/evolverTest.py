@@ -529,6 +529,11 @@ class TestCase(unittest.TestCase):
             for ext in ['.paf', '.gaf.gz', '.sv.gfa.fa.gz']:
                 self.assertTrue(os.path.exists(os.path.join(out_dir, out_name + '.refonly' + ext)),
                                 'first-pass {} not published under the .refonly prefix'.format(ext))
+            # the first pass bins by k-mers what it can (<graphmap_split kmerBinning>, on by default), and
+            # logs those decisions with rgfa-split's
+            with open(os.path.join(out_dir, 'chrom-subproblems', 'minigraph.split.log')) as split_log:
+                self.assertTrue(any(' by k-mers: ' in line for line in split_log),
+                                'the --mgSplit first pass binned nothing by k-mers')
             # the second pass built each chromosome's graph on the whole reference, zipped it and
             # cut it back to the chromosome in the separation pass
             self._check_pruned_chrom_minigraphs(out_dir)
@@ -732,8 +737,9 @@ class TestCase(unittest.TestCase):
         fa_path = os.path.join(self.tempDir, 'yeast.sv.gfa.fa')
         # with the exact GAF overlap filter turned off (<graphmap GAFOverlapFilterExact="0">), for the
         # stock gaffilter rule, whole-record deletion.  the tests run through cactus-pangenome keep
-        # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>) stays
-        # on, as it is by default
+        # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>), the
+        # divergent-stretch filter (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts
+        # (<graphmap PAFDivergentStretchRehome>) stay on, as they are by default
         stock_filter_config_path = self._write_pangenome_config('stockfilter', graphmap_attribs={'GAFOverlapFilterExact': '0'})
         subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), seq_file_path, mg_path, paf_path,
                                '--outputFasta', fa_path, '--delFilter', '2000000', '--configFile', stock_filter_config_path,
@@ -2208,15 +2214,24 @@ class TestCase(unittest.TestCase):
 
     def testYeastPangenomeStepByStepLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset step by step, mapping
-        with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">) and with the
-        target-space one-to-one filter (<graphmap PAFOneToOneFilter>, on by default) """
+        with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">), with the
+        target-space one-to-one filter (<graphmap PAFOneToOneFilter>), the divergent-stretch filter
+        (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts (<graphmap
+        PAFDivergentStretchRehome>), all on by default """
         name = "local"
         self._run_yeast_pangenome_step_by_step(name)
 
-        # paf-one-to-one ran, once, on the merged PAF: it logs what it read and what it cut
+        # paf-unalign ran, once, on the merged PAF, with both of its steps: each logs what it read and what it cut
         with open(self._yeast_log_path()) as log_file:
-            summaries = [line for line in log_file if '[paf-one-to-one]: ' in line and ' lines in ' in line]
-        self.assertEqual(len(summaries), 1, 'expected one paf-one-to-one summary in the cactus-graphmap log')
+            log_lines = log_file.readlines()
+        for step in ('one-to-one', 'divergent'):
+            summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line and ' lines in ' in line]
+            self.assertEqual(len(summaries), 1, 'expected one paf-unalign {} summary in the cactus-graphmap log'.format(step))
+        # and the rehome step, after them in the same run, says how many stretches it was given and what it re-homed
+        rehome_lines = [line for line in log_lines if '[paf-unalign rehome]: ' in line]
+        for what in (' stretches cut on ', 're-homed '):
+            self.assertEqual(len([line for line in rehome_lines if what in line]), 1,
+                             'expected one paf-unalign rehome "{}" line in the cactus-graphmap log'.format(what.strip()))
 
         # the step-by-step join runs standalone without --inputContigSizes, so it writes no
         # clipping report -- only the baseline-free stats
@@ -2771,6 +2786,79 @@ class TestCase(unittest.TestCase):
         self.assertEqual(file_sha256(os.path.join(out_path, 'yeast.gbz')),
                          file_sha256(os.path.join(again_path, 'yeast.gbz')))
 
+    def _check_centrolign(self, binariesMode, references):
+        """ cactus-graphmap-join --pgrealign --centrolign on two of the chromosome graphs of a
+        cactus-pangenome run, with a BED of one target for centrolign: chrVIII's CUP1 array, a tandem
+        repeat long enough for each haplotype's copy of it to be found.  pgrealign leaves the target
+        to centrolign and realigns the rest.  The full phase fails the join unless every path spells
+        what it did before, after each of the two (pgrealignVerify, centrolignVerify), so what is
+        left to check here is that centrolign aligned the target, and reported what it did.
+
+        A haplotype's ends stay on the nodes that half the array's haplotypes visit (pgrealign extract's
+        trim-shared, in centrolignExtractOptions).  Here only four haplotypes reach the array and two
+        hold a copy of it, one of them on such nodes from end to end, which would leave nothing to
+        align: so the nodes that all four visit are the ones kept, and both copies are aligned """
+        import json
+        import tarfile
+
+        join_path = os.path.join(self.tempDir, 'join')
+        chroms = ['chrI', 'chrVIII']
+        bed_path = os.path.join(self.tempDir, 'centrolign-targets.bed')
+        with open(bed_path, 'w') as bed_file:
+            bed_file.write('chrVIII\t205000\t240000\n')
+        config_path = os.path.join(self.tempDir, 'config.centrolign.xml')
+        xml_root = ET.parse('src/cactus/cactus_progressive_config.xml').getroot()
+        join_elem = xml_root.find('graphmap_join')
+        self.assertIn('--trim-shared 0.5', join_elem.attrib['centrolignExtractOptions'])
+        join_elem.attrib['centrolignExtractOptions'] = join_elem.attrib['centrolignExtractOptions'].replace(
+            '--trim-shared 0.5', '--trim-shared 1')
+        ET.ElementTree(xml_root).write(config_path)
+        out_path = os.path.join(self.tempDir, 'centrolign-bed')
+        subprocess.check_call(['cactus-graphmap-join', self._job_store(binariesMode) + '-centrolign-bed', '--vg'] +
+                              [os.path.join(join_path, 'chrom-alignments', c + '.raw.vg') for c in chroms] +
+                              ['--outDir', out_path, '--outName', 'yeast', '--reference'] + references +
+                              ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path, '--configFile', config_path,
+                               '--centrolignMaxGroup', '0', '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
+                               '--maxCores', '4', '--indexCores', '4'])
+        self.assertTrue(os.path.isfile(os.path.join(out_path, 'yeast.full.gbz')))
+
+        def read_stats(name):
+            with open(os.path.join(out_path, 'yeast.stats', name)) as stats_file:
+                header = stats_file.readline().lstrip('#').split()
+                return {line.split('\t')[0]: dict(zip(header, line.rstrip('\n').split('\t'))) for line in stats_file}
+
+        rows = read_stats('centrolign-stats.tsv')
+        self.assertEqual(sorted(rows), chroms)
+        # nothing to do on the chromosome without a target
+        self.assertEqual((rows['chrI']['targets'], rows['chrI']['aligned']), ('0', '0'))
+        self.assertEqual(rows['chrI']['length_before'], rows['chrI']['length_after'])
+        # the target is one region, whose alleles centrolign aligned
+        row = rows['chrVIII']
+        self.assertEqual((row['targets'], row['regions_ok'], row['extract_ok'], row['aligned'], row['not_aligned']),
+                         ('1', '1', '1', '1', '0'))
+        self.assertGreaterEqual(int(row['alleles']), 2)
+        self.assertGreater(int(row['nodes_added']), 0)
+        with tarfile.open(os.path.join(out_path, 'yeast.stats', 'centrolign.chrVIII.tar.gz')) as archive:
+            names = set(archive.getnames())
+            summary = json.load(archive.extractfile('chrVIII.centrolign/summary.json'))
+        for name in ['regions.tsv.gz', 'msas.jsonl.gz', 'extract/packages.tsv']:
+            self.assertIn('chrVIII.centrolign/' + name, names)
+        self.assertEqual(summary['centrolign'], {'ok': 1})
+        # and their ends were left on the nodes every haplotype visits
+        self.assertGreater(summary['extract']['shared']['cut_bp'], 0)
+        self.assertEqual(summary['extract']['shared']['all_shared'], 0)
+        self.assertEqual(summary['centrolign_alleles'], int(row['alleles']))
+        self.assertEqual(sum(sum(groups) for groups in summary['centrolign_groups']), int(row['alleles']))
+        self.assertEqual((summary['length_before'], summary['length_after']),
+                         (int(row['length_before']), int(row['length_after'])))
+
+        # pgrealign ran first, on both chromosomes, and centrolign started from the graphs it wrote
+        pg_rows = read_stats('pgrealign-stats.tsv')
+        self.assertEqual(sorted(pg_rows), chroms)
+        for chrom in chroms:
+            self.assertGreater(int(pg_rows[chrom]['realigned']), 0)
+            self.assertEqual(pg_rows[chrom]['length_after'], rows[chrom]['length_before'])
+
     def testYeastPangenomeMgSplitLocal(self):
         """ Run the pangenome pipeline on yeast with --mgSplit and wholeGenomeRef="0" in
         <graphmap_split>, so that each chromosome's graph is built on that chromosome's reference
@@ -2782,8 +2870,9 @@ class TestCase(unittest.TestCase):
         first pass and runs on each all-sample chromosome graph, which is exported as it was zipped,
         so the bp each zip logs must be exactly the non-reference bp its chromosome's graph lost.
 
-        It also realigns the tandem repeats with --pgrealign (_check_pgrealign).  The graph checks
-        it shares with the other yeast tests are ranges that the realignment stays within. """
+        It also realigns the tandem repeats with --pgrealign (_check_pgrealign), and one of them with
+        --centrolign (_check_centrolign).  The graph checks it shares with the other yeast tests are
+        ranges that the realignment stays within. """
         name = "local"
         self._run_yeast_pangenome(name, mgSplit=True, wholeGenomeRef=False, pgrealign=True)
 
@@ -2800,6 +2889,9 @@ class TestCase(unittest.TestCase):
 
         # its tandem repeats were realigned with pgrealign
         self._check_pgrealign(name, ['S288C', 'DBVPG6044'])
+
+        # and a tandem repeat with centrolign
+        self._check_centrolign(name, ['S288C', 'DBVPG6044'])
 
     def testYeastPangenomeSplitLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset using cactus-pangenome.

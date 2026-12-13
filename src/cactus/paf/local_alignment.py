@@ -25,6 +25,7 @@ from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
 from cactus.preprocessor.cactus_preprocessor import clean_if_different
 from cactus.shared.common import cactus_clamp_memory
+from cactus.shared.common import fasta_raw_size
 from cactus.shared.common import getLogLevelString
 
 def get_divergence_class(distance, params):
@@ -475,7 +476,7 @@ def chunked_alignment_memory(genome_a, genome_b, params):
     fastga = getOptionalAttrib(blast_node, 'mapper', typeFn=str) == 'fastga'
     chunk_attr = 'bigChunkSize' if gpu or fastga else 'chunkSize'
     return cactus_clamp_memory(max(1.2 * float(blast_node.attrib[chunk_attr]),
-                                   genome_a.size, genome_b.size))
+                                   fasta_raw_size(genome_a), fasta_raw_size(genome_b)))
 
 
 # Seconds of faffy chunk per GB of input fasta.  The 577-way blast logs have 8040 chunk calls
@@ -488,8 +489,9 @@ def chunked_alignment_walltime(genome_a, genome_b):
     """ Walltime for a make_chunked_alignments job: one faffy chunk pass over each genome, then a
     writeGlobalFile per chunk.  Both terms scale with the two genomes, which are real FileIDs at
     every call site -- where unmasking has replaced them with promises, pass the pre-unmask sizes,
-    which are the same bytes since unmasking only changes case. """
-    seq_size = genome_a.size + genome_b.size
+    which are the same bytes since unmasking only changes case.  Uncompressed: the whole genomes
+    are kept bgzipped. """
+    seq_size = fasta_raw_size(genome_a) + fasta_raw_size(genome_b)
     return cactus_walltime(CHUNK_SECS_PER_GB * seq_size / 1e9, io_bytes=2 * seq_size)
 
 
@@ -542,7 +544,7 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
     dechunks = min(len(chunked_alignment_files), 2 * dechunk_batch_size)
     return job.addFollowOnJobFn(combine_chunks, chunked_alignment_files, dechunk_batch_size,
                                 walltime=cactus_walltime(DECHUNK_SECS_PER_CHUNK * dechunks,
-                                                         io_bytes=8 * (genome_a.size + genome_b.size))).rv()  # Combine the chunked alignment files
+                                                         io_bytes=8 * (fasta_raw_size(genome_a) + fasta_raw_size(genome_b)))).rv()  # Combine the chunked alignment files
 
 
 def invert_alignments(job, alignment_file):
@@ -565,8 +567,8 @@ def make_ingroup_to_outgroup_alignments_0(job, ingroup_event, outgroup_events, e
     # is a promise here, so estimate it from the sequence that went into it: on a repeat-rich
     # genome the ingroup-to-outgroups paf runs to several times the sequence, and this job
     # otherwise falls back on the 2 Gi default and overruns it by orders of magnitude.
-    alignment_seq_size = (event_names_to_sequences[ingroup_event.iD].size +
-                          sum(event_names_to_sequences[outgroup.iD].size for outgroup in outgroup_events))
+    alignment_seq_size = (fasta_raw_size(event_names_to_sequences[ingroup_event.iD]) +
+                          sum(fasta_raw_size(event_names_to_sequences[outgroup.iD]) for outgroup in outgroup_events))
     alignment_disk = 10 * alignment_seq_size
     # The walltime uses the same proxy for the same reason: paffy invert ran at 65 s/GB of paf at
     # p90 across the 1726 inverts in the 577-way blast logs, and the paf is about 2x its sequence
@@ -589,14 +591,15 @@ def make_ingroup_to_outgroup_alignments_1(job, ingroup_event, outgroup_events, e
                                        ingroup_event.iD, event_names_to_sequences[ingroup_event.iD], distances[ingroup_event, outgroup], params,
                                        memory=chunked_alignment_memory(event_names_to_sequences[outgroup.iD],
                                                                        event_names_to_sequences[ingroup_event.iD], params),
-                                       disk=4*(event_names_to_sequences[ingroup_event.iD].size+event_names_to_sequences[outgroup.iD].size),
+                                       disk=4*(fasta_raw_size(event_names_to_sequences[ingroup_event.iD]) +
+                                               fasta_raw_size(event_names_to_sequences[outgroup.iD])),
                                        walltime=chunked_alignment_walltime(event_names_to_sequences[outgroup.iD],
                                                                            event_names_to_sequences[ingroup_event.iD])).rv()
 
     #  post process the alignments and recursively generate alignments to remaining outgroups
     # Memory: paffy to_bed creates SequenceCountArray (2 bytes per base) for query (ingroup) sequences
-    ingroup_size = event_names_to_sequences[ingroup_event.iD].size
-    outgroup_size = event_names_to_sequences[outgroup.iD].size
+    ingroup_size = fasta_raw_size(event_names_to_sequences[ingroup_event.iD])
+    outgroup_size = fasta_raw_size(event_names_to_sequences[outgroup.iD])
     return root_job.addFollowOnJobFn(make_ingroup_to_outgroup_alignments_2, alignment, ingroup_event, outgroup_events[1:],
                                      event_names_to_sequences, distances, params,
                                      disk=4*(ingroup_size + outgroup_size),
@@ -860,6 +863,42 @@ def concat_global_files(job, file_ids, output_path, delete=True):
 # worst case is a 1.7 GB input, i.e. it is the fixed cost showing through rather than a slow rate.
 CHAIN_SECS_PER_GB = 400
 
+# Memory for the same pipeline: bytes per byte of input paf, plus bytes per base of the paf's query sequences.
+#
+# The paf: paffy chain and paffy tile each hold every record, one feeding the other.  Sampling the resident
+# memory of the whole pipeline (which is what a batch system limits; the peak cactus logs is that of its
+# largest process) gave 2.8 - 3.8 bytes per byte of paf on alignments of vertebrate genomes as the aligner
+# writes them, at 240 - 340 bytes a record, and 5.0 on synthetic records of 145 bytes.
+#
+# The query sequences: paffy tile keeps a 16-bit count for every base of every query sequence in its input
+# (get_alignment_count_array), however few the alignments.  That is 0.5 Gi for a human chr1 and 8.8 Gi for a
+# paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
+# five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.2 and 4.7 Gb of
+# queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
+# resident only where alignments touch them, which was from 30% of them to all of them on such alignments, so
+# this term is a ceiling that is often reached.
+CHAIN_MEM_PER_PAF_BYTE = 4
+CHAIN_MEM_PER_QUERY_BASE = 2
+
+
+def paf_query_bases(paf_path):
+    """ The total length of the query sequences in the paf at paf_path, each sequence counted once.
+
+    A pass over the file, at 1 - 3 s per GB. """
+    query_lengths = {}
+    with open(paf_path, 'rb') as paf_file:
+        for line in paf_file:
+            toks = line.split(b'\t', 2)
+            if len(toks) > 2:
+                query_lengths[toks[0]] = int(toks[1])
+    return sum(query_lengths.values())
+
+
+def chain_memory(paf_path):
+    """ Memory for a chain_tile_trim_filter_one_contig job on the paf at paf_path """
+    return cactus_clamp_memory(CHAIN_MEM_PER_PAF_BYTE * os.path.getsize(paf_path) +
+                               CHAIN_MEM_PER_QUERY_BASE * paf_query_bases(paf_path))
+
 
 def chain_alignments(job, alignment_files, alignment_names, reference_event_name, params,
                      include_inverted_alignments=True, total_sequence_size=0, delete_inputs=True):
@@ -885,11 +924,12 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
 
     if merged_size <= chain_split_min_size:
         # Small input: run the full pipeline in a single job, no split overhead
+        merged_memory = chain_memory(merged_path)
         merged_file_id = job.fileStore.writeGlobalFile(merged_path)
         return job.addChildJobFn(
             chain_tile_trim_filter_one_contig, merged_file_id, reference_event_name, params,
             disk=4 * merged_size,
-            memory=cactus_clamp_memory(4 * merged_size),
+            memory=merged_memory,
             walltime=cactus_walltime(CHAIN_SECS_PER_GB * merged_size / 1e9, io_bytes=2 * merged_size)
         ).rv()
 
@@ -908,11 +948,12 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
     processed_rvs = []
     for split_path in split_paths:
         split_size = os.path.getsize(split_path)
+        split_memory = chain_memory(split_path)
         split_file_id = job.fileStore.writeGlobalFile(split_path)
         processed_rvs.append(
             job.addChildJobFn(chain_tile_trim_filter_one_contig, split_file_id, reference_event_name, params,
                               disk=4 * split_size,
-                              memory=cactus_clamp_memory(4 * split_size),
+                              memory=split_memory,
                               walltime=cactus_walltime(CHAIN_SECS_PER_GB * split_size / 1e9,
                                                        io_bytes=2 * split_size)).rv()
         )
@@ -1066,8 +1107,8 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
     logger.info("Got ingroup events: {} for ancestor event: {}".format(" ".join([i.iD for i in ingroup_events]),
                                                                        ancestor_event_string))
 
-    # Calculate the total sequence size
-    total_sequence_size = sum(event_names_to_sequences[event.iD].size for event in get_leaves(event_tree))
+    # Calculate the total sequence size, uncompressed: the whole genomes are kept bgzipped
+    total_sequence_size = sum(fasta_raw_size(event_names_to_sequences[event.iD]) for event in get_leaves(event_tree))
 
     lastz_params_node = params.find("blast")
 
@@ -1167,7 +1208,7 @@ def trim_unaligned_sequences(job, sequences, alignments, params, has_resources=F
     # query and target sequences. faffy extract and paffy upconvert are streaming.
 
     if not has_resources:
-        seq_size = sum([seq.size for seq in sequences])
+        seq_size = sum([fasta_raw_size(seq) for seq in sequences])
         # paffy to_bed --includeInverted over the paf, which is the heavier both-ends variant of the
         # 99 s/GB-of-paf p99 measured in the 577-way blast logs, then one faffy extract per sequence
         # and a paffy upconvert, both of which stream at a few s/GB

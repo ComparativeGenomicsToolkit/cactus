@@ -110,6 +110,8 @@ find . -name "Makefile*" | xargs sed -ie "s/-Werror//g"
 sed -ie 's/cflags =/cflags = ${CFLAGS}/g' inc/common.mk
 # and sonLib path
 sed -ie  "s#sonLibPath = .*#sonLibPath = ${CWD}/submodules/sonLib/lib#g" inc/common.mk
+# sonLib reads gzipped fasta, so whatever links it needs zlib: add -lz after -lm on every link line
+find . -name "Makefile*" | xargs sed -i -e 's/\${lm}$/${lm} -lz/' -e 's/ -lm$/ -lm -lz/'
 make
 for mt in `ls bin/maf*`; do
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd ${mt} | grep so | wc -l) -eq 0 ]]

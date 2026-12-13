@@ -25,6 +25,8 @@ from cactus.shared.common import getOptionalAttrib, findRequiredNode
 from cactus.shared.common import runGetChunks
 from cactus.shared.common import makeURL
 from cactus.shared.common import readGlobalFileWithoutCache
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, FastaFileID, fasta_is_gzipped
+from cactus.shared.common import fasta_gzip_secs, FASTA_BGZIP_BYTES_PER_SEC
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.progressive.seqFile import SeqFile
@@ -63,15 +65,16 @@ FASTA_PASS_SECS_PER_GB = 40
 # Seconds per GB of a --maskFile.  See the call site in maskJobOverride below for provenance.
 MASK_FILE_SECS_PER_GB = 300
 
-def fasta_pass_walltime(size, passes=1, io_multiple=2):
+def fasta_pass_walltime(size, passes=1, io_multiple=2, extra_secs=0):
     """ Walltime for a job that makes `passes` linear passes over a fasta of `size` bytes and
-    stages `io_multiple` times that size through the jobstore.
+    stages `io_multiple` times that size through the jobstore, plus extra_secs (to get it in
+    and out of bgzip, see fasta_gzip_secs()).
 
     size is None where the input is still a promise, which has no size at scheduling time; that
     gives no estimate at all rather than a wrong one, leaving the job on --defaultWalltime. """
     if not size:
         return cactus_walltime(None)
-    return cactus_walltime(passes * FASTA_PASS_SECS_PER_GB * size / 1e9,
+    return cactus_walltime(passes * FASTA_PASS_SECS_PER_GB * size / 1e9 + extra_secs,
                            io_bytes=io_multiple * size)
 
 class PreprocessorOptions:
@@ -115,43 +118,52 @@ class CheckUniqueHeaders(RoundedJob):
     Check that the headers of the input file meet certain naming requirements.
     """
     def __init__(self, prepOptions, inChunkID):
-        disk = 2*inChunkID.size
-        memory = max(prepOptions.memory, inChunkID.size)
+        # sized uncompressed: unchunked, the chunk is the whole genome, which cactus keeps bgzipped
+        in_size = fasta_raw_size(inChunkID)
+        disk = 2*in_size
+        memory = max(prepOptions.memory, in_size)
         RoundedJob.__init__(self, memory=memory, cores=prepOptions.cpu, disk=disk,
                      preemptable=True,
-                     walltime=fasta_pass_walltime(inChunkID.size))
+                     walltime=fasta_pass_walltime(in_size,
+                                                  extra_secs=fasta_gzip_secs(inChunkID, prepOptions.cpu)))
         self.prepOptions = prepOptions
         self.inChunkID = inChunkID
 
     def run(self, fileStore):
-        inChunk = fileStore.readGlobalFile(self.inChunkID)
+        inChunk = os.path.join(fileStore.getLocalTempDir(), 'in.fa')
+        gzipped = read_fasta_plain(fileStore, self.inChunkID, inChunk)
         outChunk = fileStore.getLocalTempFile()
         with open(inChunk) as inFile, open(outChunk, 'w') as outFile:
             checkUniqueHeaders(inFile, outFile, self.prepOptions.eventName, checkAssemblyHub=self.prepOptions.checkAssemblyHub)
         # We re-write the file here so that the output's lifecycle
         # matches the other chunked jobs, which usually write a new
         # chunk. 
-        return fileStore.writeGlobalFile(outChunk)
+        return write_fasta_like(fileStore, outChunk, gzipped, threads=self.cores)
 
 class MergeChunks(RoundedJob):
-    def __init__(self, prepOptions, chunkIDList):
+    def __init__(self, prepOptions, chunkIDList, gzipped=False):
         RoundedJob.__init__(self, preemptable=True, walltime=cactus_walltime())
         self.prepOptions = prepOptions
         self.chunkIDList = chunkIDList
+        self.gzipped = gzipped
 
     def run(self, fileStore):
-        return self.addFollowOn(MergeChunks2(self.prepOptions, self.chunkIDList)).rv()
+        return self.addFollowOn(MergeChunks2(self.prepOptions, self.chunkIDList, self.gzipped)).rv()
 
 class MergeChunks2(RoundedJob):
-    """merge a list of chunks into a fasta file"""
-    def __init__(self, prepOptions, chunkIDList):
+    """merge a list of chunks into a fasta file, bgzipped if gzipped (as the genome they were cut from was)"""
+    def __init__(self, prepOptions, chunkIDList, gzipped=False):
         total_size = sum([chunkID.size for chunkID in chunkIDList])
         disk = 2*total_size
         RoundedJob.__init__(self, cores=prepOptions.cpu, memory=prepOptions.memory, disk=disk,
                      preemptable=True,
-                     walltime=fasta_pass_walltime(total_size))
+                     walltime=fasta_pass_walltime(total_size,
+                                                  extra_secs=total_size / (FASTA_BGZIP_BYTES_PER_SEC *
+                                                                           max(1, prepOptions.cpu))
+                                                  if gzipped else 0))
         self.prepOptions = prepOptions
         self.chunkIDList = chunkIDList
+        self.gzipped = gzipped
 
     def run(self, fileStore):
         chunkList = [readGlobalFileWithoutCache(fileStore, fileID) for fileID in self.chunkIDList]
@@ -163,13 +175,14 @@ class MergeChunks2(RoundedJob):
                     parameters=["faffy", "merge"])
         for chunkID in self.chunkIDList:
             fileStore.deleteGlobalFile(chunkID)
-        return fileStore.writeGlobalFile(outSequencePath)
+        return write_fasta_like(fileStore, outSequencePath, self.gzipped, threads=self.cores)
 
 class PreprocessSequence(RoundedJob):
     """Cut a sequence into chunks, process, then merge
     """
     def __init__(self, prepOptions, inSequenceID, chunksToCompute=None):
-        in_size = inSequenceID.size if hasattr(inSequenceID, "size") else None
+        # uncompressed: cactus keeps the whole genomes bgzipped
+        in_size = fasta_raw_size(inSequenceID) if hasattr(inSequenceID, "size") else None
         disk = 3*in_size if in_size else None
         # in the default unchunked config this job is only a genome-sized jobstore round trip,
         # but Toil chains its single mask-job child into it whenever the child's memory, cores
@@ -178,7 +191,8 @@ class PreprocessSequence(RoundedJob):
         # it has to carry that child's fasta pass and its output as well as our own staging.
         RoundedJob.__init__(self, memory=prepOptions.memory, disk=disk,
                      preemptable=True,
-                     walltime=fasta_pass_walltime(in_size, passes=2, io_multiple=3))
+                     walltime=fasta_pass_walltime(in_size, passes=2, io_multiple=3,
+                                                  extra_secs=fasta_gzip_secs(inSequenceID)))
         self.prepOptions = prepOptions
         self.inSequenceID = inSequenceID
         self.chunksToCompute = chunksToCompute
@@ -245,6 +259,9 @@ class PreprocessSequence(RoundedJob):
         logger.info("Preparing sequence for preprocessing")
 
         inSequence = fileStore.readGlobalFile(self.inSequenceID)
+        # the chunks are plain (faffy chunk reads gzip and writes plain), but the genome merged back out of
+        # them is stored as this one is
+        gzipped = fasta_is_gzipped(inSequence)
 
         if self.prepOptions.chunkSize <= 0:
             # In this first case we don't need to break up the sequence
@@ -261,6 +278,9 @@ class PreprocessSequence(RoundedJob):
         logger.info("Chunks = %s" % inChunkList)
 
         inChunkIDList = [fileStore.writeGlobalFile(chunk, cleanup=True) for chunk in inChunkList]
+        if not chunked:
+            # the whole genome, as it was: keep its size uncompressed for the step's resources
+            inChunkIDList = [FastaFileID.with_raw_size(inChunkIDList[0], fasta_raw_size(self.inSequenceID))]
         outChunkIDList = []
         #For each input chunk we create an output chunk, it is the output chunks that get concatenated together.
         if not self.chunksToCompute:
@@ -285,7 +305,7 @@ class PreprocessSequence(RoundedJob):
 
         if chunked:
             # Merge results of the chunking process back into a genome-wide file
-            return self.addFollowOn(MergeChunks(self.prepOptions, outChunkIDList)).rv()
+            return self.addFollowOn(MergeChunks(self.prepOptions, outChunkIDList, gzipped)).rv()
         else:
             # Didn't chunk--we have a genome-wide fasta file
             return outChunkIDList[0]
@@ -305,12 +325,13 @@ class BatchPreprocessor(RoundedJob):
         self.inSequenceID = inSequenceID
         self.iteration = iteration
         if inSequenceSize is None and hasattr(inSequenceID, "size"):
-            inSequenceSize = inSequenceID.size
+            inSequenceSize = fasta_raw_size(inSequenceID)
         # not the coordination tier: a preprocessor with unmask="1" -- dna-brnn in the default
         # config, and whichever masker unmasking.py picks in remask mode -- reads the whole
         # genome out of the jobstore, uppercases it in python and writes it back
         RoundedJob.__init__(self, preemptable=True,
-                            walltime=fasta_pass_walltime(inSequenceSize))
+                            walltime=fasta_pass_walltime(inSequenceSize,
+                                                         extra_secs=fasta_gzip_secs(inSequenceID)))
 
     def run(self, fileStore):
         # Parse the "preprocessor" config xml element
@@ -320,7 +341,7 @@ class BatchPreprocessor(RoundedJob):
 
         prepNode = self.prepXmlElems[self.iteration]
         checkJob = None
-        inSize = self.inSequenceID.size if hasattr(self.inSequenceID, "size") else None
+        inSize = fasta_raw_size(self.inSequenceID) if hasattr(self.inSequenceID, "size") else None
         if getOptionalAttrib(prepNode, "active", typeFn = bool, default=True):
             prepOptions = PreprocessorOptions(chunkSize = int(prepNode.get("chunkSize", default="-1")),
                                               preprocessJob=prepNode.attrib["preprocessJob"],
@@ -347,11 +368,12 @@ class BatchPreprocessor(RoundedJob):
                                               inputBedID = getOptionalAttrib(prepNode, "inputBedID", typeFn=str, default=None))
 
             if prepOptions.unmask:
-                inSequence = fileStore.readGlobalFile(self.inSequenceID)
+                inSequence = os.path.join(fileStore.getLocalTempDir(), 'in.fa')
+                gzipped = read_fasta_plain(fileStore, self.inSequenceID, inSequence)
                 unmaskedInputFile = fileStore.getLocalTempFile()
                 unmaskFasta(inSequence, unmaskedInputFile)
                 fileStore.deleteGlobalFile(self.inSequenceID)
-                self.inSequenceID = fileStore.writeGlobalFile(unmaskedInputFile)
+                self.inSequenceID = write_fasta_like(fileStore, unmaskedInputFile, gzipped, threads=self.cores)
 
             ppJob = self.addChild(PreprocessSequence(prepOptions, self.inSequenceID))
             outSeqID = ppJob.rv()
@@ -363,7 +385,9 @@ class BatchPreprocessor(RoundedJob):
                                              prepOptions.preprocessJob, prepOptions.eventName,
                                              prepOptions.dnabrnnAction,
                                              disk=3*inSize if inSize else None,
-                                             walltime=fasta_pass_walltime(inSize))
+                                             walltime=fasta_pass_walltime(
+                                                 inSize, extra_secs=2 * fasta_gzip_secs(self.inSequenceID,
+                                                                                        rewrite=False)))
             checkJob.addFollowOnJobFn(clean_if_different, self.inSequenceID, outSeqID,
                                       walltime=cactus_walltime())
         else:
@@ -418,7 +442,7 @@ class CactusPreprocessor(RoundedJob):
     """Modifies the input genomes, doing things like masking/checking, etc.
     """
     def __init__(self, inputSequenceIDs, configNode, eventNames=[]):
-        in_bytes = sum([id.size for id in inputSequenceIDs if hasattr(id, 'size')])
+        in_bytes = sum([fasta_raw_size(id) for id in inputSequenceIDs if hasattr(id, 'size')])
         # run() only deepcopies the config and adds one child per genome -- it stages nothing.
         # In the VGP 577-way preprocess log this job was issued at 20:58:28 and its 577 children
         # at 21:00:05: 97 s covering the Slurm queue, worker startup and 577 child
@@ -469,8 +493,9 @@ class CactusPreprocessor2(RoundedJob):
         # into its predecessor when the successor's memory, cores and disk fit, and these two
         # both take the defaults -- so this has to cover a BatchPreprocessor iteration, which
         # reads and rewrites the whole genome when the preprocessor it runs has unmask="1"
-        in_size = inputSequenceID.size if hasattr(inputSequenceID, "size") else None
-        RoundedJob.__init__(self, preemptable=True, walltime=fasta_pass_walltime(in_size))
+        in_size = fasta_raw_size(inputSequenceID) if hasattr(inputSequenceID, "size") else None
+        RoundedJob.__init__(self, preemptable=True,
+                            walltime=fasta_pass_walltime(in_size, extra_secs=fasta_gzip_secs(inputSequenceID)))
         self.inputSequenceID = inputSequenceID
         self.configNode = configNode
 

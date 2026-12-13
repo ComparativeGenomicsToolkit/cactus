@@ -1008,6 +1008,16 @@ def add_panpatch_jobs(job, options, run, full_vg_ids, vg_names, ref_size, exclud
                       target_error_bed_ids, error_bed_id):
     """ add the per-chromosome panpatch jobs as children of job, and the gather and export as its
     follow-ons.  ref_size is the genome size gather is scaled by.  returns gather's output-file map """
+    # reference-free, each chromosome graph holds one target contig, and the target's others are binned as
+    # chrOther (or left out of every graph): give each panpatch job those (--other-contigs), so a gap fill that puts
+    # in the sequence of one of them takes it in whole (and gather leaves its own record out) or is not made
+    parent, other_contigs_id = job, None
+    if run.get('referenceFree') and target_fasta_ids:
+        oc_bytes = sum(fid.size for fid in target_fasta_ids.values()) * 2 + 2**30
+        oc_job = job.addChildJobFn(make_other_contigs, run, target_fasta_ids, vg_names,
+                                   disk=oc_bytes, walltime=cactus_walltime(0, io_bytes=oc_bytes))
+        parent, other_contigs_id = oc_job, oc_job.rv()
+
     # one single-threaded panpatch job per chromosome graph.  each needs memory for just its own
     # graph, and --indexMemory (if given) caps the estimate
     chrom_jobs = []
@@ -1015,11 +1025,11 @@ def add_panpatch_jobs(job, options, run, full_vg_ids, vg_names, ref_size, exclud
         mem = cactus_clamp_memory(max(2**32, vg_id.size * 8))
         if options.indexMemory:
             mem = min(mem, options.indexMemory)
-        cj = job.addChildJobFn(run_panpatch_chrom, options, run, vg_id, vg_name, exclude_bed_id,
-                               target_error_bed_ids, error_bed_id,
-                               cores=1, memory=mem, disk=vg_id.size * 4 + 2**30,
-                               walltime=cactus_walltime(vg_id.size / PANPATCH_BYTES_PER_SEC,
-                                                        io_bytes=vg_id.size))
+        cj = parent.addChildJobFn(run_panpatch_chrom, options, run, vg_id, vg_name, exclude_bed_id,
+                                  target_error_bed_ids, error_bed_id, other_contigs_id,
+                                  cores=1, memory=mem, disk=vg_id.size * 4 + 2**30,
+                                  walltime=cactus_walltime(vg_id.size / PANPATCH_BYTES_PER_SEC,
+                                                           io_bytes=vg_id.size))
         chrom_jobs.append(cj)
 
     # gather the per-chromosome outputs, rescue dropped contigs, and bgzip.  the concatenated fastas
@@ -1101,7 +1111,41 @@ def tag_report_gap_origin(job, report_path, target_error_bed_ids, end_margin=0, 
     with open(report_path, 'w') as f:
         f.writelines(out_lines)
 
-def run_panpatch_chrom(job, options, run, vg_id, vg_name, exclude_bed_id, target_error_bed_ids, error_bed_id=None):
+def make_other_contigs(job, run, target_fasta_ids, vg_names):
+    """ panpatch's --other-contigs for a reference-free run: the target's contigs that are no chromosome graph's own
+    (the graphs are named for them), ie the small ones minigraph-cactus bins as chrOther and any it left out of every
+    graph, as one plaintext fasta.  each is named as its graph names its path (SAMPLE#HAP#CONTIG), so panpatch matches a
+    gap fill only against its own haplotype's contigs, and a "moved" row names a contig as the rest of the report does.
+    returns the fasta's file id, None if there are none """
+    chrom_contigs = set(n[:-len('.full.vg')] if n.endswith('.full.vg') else os.path.splitext(n)[0] for n in vg_names)
+    work_dir = job.fileStore.getLocalTempDir()
+    out_path = os.path.join(work_dir, 'other_contigs.fa')
+    names = []
+    with open(out_path, 'w') as out:
+        for hap in sorted(target_fasta_ids):
+            in_fa = os.path.join(work_dir, 'target_{}.fa'.format(hap))
+            job.fileStore.readGlobalFile(target_fasta_ids[hap], in_fa)
+            with open(in_fa, 'rb') as fh:
+                opener = gzip.open if fh.read(2) == b'\x1f\x8b' else open
+            keep = False
+            with opener(in_fa, 'rt') as inp:
+                for line in inp:
+                    if line.startswith('>'):
+                        # sanitized as cactus sanitized it for the graph, so the name is its path's
+                        contig = sanitize_contig_name(line[1:])
+                        keep = contig not in chrom_contigs
+                        if keep:
+                            out.write('>{}#{}#{}\n'.format(run['samples'][0], hap, contig))
+                            names.append(contig)
+                    elif keep:
+                        out.write(line)
+            os.remove(in_fa)
+    RealtimeLogger.info('{}: {} contig(s) outside the chromosome graphs, checked against each gap fill: {}{}'.format(
+        run['name'], len(names), ', '.join(names[:10]), ' ...' if len(names) > 10 else ''))
+    return job.fileStore.writeGlobalFile(out_path) if names else None
+
+def run_panpatch_chrom(job, options, run, vg_id, vg_name, exclude_bed_id, target_error_bed_ids, error_bed_id=None,
+                       other_contigs_id=None):
     """ run single-threaded panpatch on one chromosome graph.  returns the per-haplotype fastas, the
     bed and report, and the set of target contigs this graph held (for the dropped-contig rescue) """
     work_dir = job.fileStore.getLocalTempDir()
@@ -1153,6 +1197,10 @@ def run_panpatch_chrom(job, options, run, vg_id, vg_name, exclude_bed_id, target
         error_bed_path = os.path.join(work_dir, 'errors.bed')
         job.fileStore.readGlobalFile(error_bed_id, error_bed_path)
         cmd += ['--error-bed', error_bed_path]
+    if other_contigs_id:
+        other_contigs_path = os.path.join(work_dir, 'other_contigs.fa')
+        job.fileStore.readGlobalFile(other_contigs_id, other_contigs_path)
+        cmd += ['--other-contigs', other_contigs_path]
     if options.panpatchOptions:
         cmd += shlex.split(options.panpatchOptions)
 
@@ -1360,6 +1408,93 @@ def missing_target_contigs(input_contigs, record_names, bed_path, report_path, t
                 take(f2[idx['donor']])
     return [c for c in input_contigs if c not in accounted]
 
+def path_key(path):
+    """ (SAMPLE, HAP, CONTIG) of a graph path name (SAMPLE#HAP#CONTIG, maybe with a [START-END] subrange or a
+    trailing #0 phase block), None for anything else """
+    fields = path.split('[')[0].split('#')
+    return tuple(fields[:3]) if len(fields) >= 3 else None
+
+def moved_contigs(report_path, target_sample):
+    """ {(HAP, CONTIG)} of the target contigs that a gap fill took in whole (panpatch --other-contigs): its accepted
+    "moved" rows.  one a later revert of its patched contig rejected is not moved: that contig stays """
+    moved = set()
+    idx = None
+    with open(report_path) as f:
+        for line in f:
+            s = line.rstrip('\n')
+            if not s or s.startswith('#'):
+                continue
+            if idx is None:
+                idx = {c: i for i, c in enumerate(s.split('\t'))}
+                continue
+            f2 = s.split('\t')
+            if f2[idx['type']] != 'moved' or f2[idx['decision']] != 'accepted':
+                continue
+            k = path_key(f2[idx['target']])
+            if k and k[0] == target_sample:
+                moved.add((k[1], k[2]))
+    return moved
+
+def drop_moved_fasta_records(fasta_path, moved, target_sample):
+    """ leave the moved contigs' own records (as panpatch wrote them through) out of a fasta, in place.  returns the
+    names of those it left out """
+    dropped = []
+    tmp = fasta_path + '.tmp'
+    with open(fasta_path) as inp, open(tmp, 'w') as out:
+        keep = True
+        for line in inp:
+            if line.startswith('>'):
+                name = line[1:].split()[0]
+                k = path_key(name)
+                keep = not (k and k[0] == target_sample and (k[1], k[2]) in moved)
+                if not keep:
+                    dropped.append(name)
+            if keep:
+                out.write(line)
+    os.replace(tmp, fasta_path)
+    return dropped
+
+def drop_moved_bed_blocks(bed_path, moved, target_sample):
+    """ leave the moved contigs' own blocks (a passthrough block of the one contig) out of a panpatch bed, in place """
+    with open(bed_path) as f:
+        blocks = f.read().split('\n\n')
+    kept = []
+    for b in blocks:
+        lines = [l for l in b.split('\n') if l]
+        segs = [l for l in lines if not l.startswith('#')]
+        if lines and lines[0].startswith('#Passthrough') and len(segs) == 1:
+            k = path_key(segs[0].split('\t')[0])
+            if k and k[0] == target_sample and (k[1], k[2]) in moved:
+                continue
+        kept.append(b)
+    with open(bed_path, 'w') as f:
+        f.write('\n\n'.join(kept))
+
+def drop_moved_report_rows(report_path, moved, target_sample):
+    """ leave the moved contigs' passthrough rows out of a (per-chromosome) panpatch report, in place: the "moved"
+    row says what became of each """
+    with open(report_path) as f:
+        lines = f.readlines()
+    idx = None
+    out = []
+    for line in lines:
+        s = line.rstrip('\n')
+        if not s or s.startswith('#'):
+            out.append(line)
+            continue
+        if idx is None:
+            idx = {c: i for i, c in enumerate(s.split('\t'))}
+            out.append(line)
+            continue
+        f2 = s.split('\t')
+        if f2[idx['type']] == 'passthrough':
+            k = path_key(f2[idx['target']])
+            if k and k[0] == target_sample and (k[1], k[2]) in moved:
+                continue
+        out.append(line)
+    with open(report_path, 'w') as f:
+        f.writelines(out)
+
 def gather_panpatch(job, options, run, chrom_results, target_fasta_ids, target_error_bed_ids):
     """ concatenate the per-chromosome panpatch outputs (in chromosome order, as panpatch itself would),
     rescue any target contig the pangenome dropped, bgzip and index, and return the output file map """
@@ -1419,6 +1554,17 @@ def gather_panpatch(job, options, run, chrom_results, target_fasta_ids, target_e
         chrom_report_paths.append(p)
     concat_reports(chrom_report_paths, [], report_out)
 
+    # the target contigs a gap fill took in whole ("moved" rows, from --other-contigs): their own records, bed
+    # blocks and passthrough rows are left out, and the rescue below must not write them back.  each is accounted
+    # for by its accepted "moved" row
+    moved = moved_contigs(report_out, run['samples'][0])
+    if moved:
+        for p in chrom_report_paths:
+            drop_moved_report_rows(p, moved, run['samples'][0])
+        concat_reports(chrom_report_paths, [], report_out)
+        drop_moved_bed_blocks(bed_out, moved, run['samples'][0])
+    moved_seen = set('{}#{}'.format(h, c) for h, c in moved)
+
     def t2t_count(lines):
         return sum(1 for l in lines if contig_is_t2t(l))
 
@@ -1437,11 +1583,17 @@ def gather_panpatch(job, options, run, chrom_results, target_fasta_ids, target_e
                     with open(chrom_fa, 'rb') as f:
                         shutil.copyfileobj(f, out)
                     os.remove(chrom_fa)
+        if moved:
+            dropped = drop_moved_fasta_records(combined, moved, run['samples'][0])
+            if dropped:
+                RealtimeLogger.info('{}: {} contig(s) a gap fill took in whole, their own records left out: {}'.format(
+                    label, len(dropped), ', '.join(dropped)))
 
         # rescue any target contig the pangenome dropped, appending it verbatim from the input assembly, and
-        # describe it in the report and the bed like any other record written as it is
+        # describe it in the report and the bed like any other record written as it is (but not one a gap fill
+        # took in whole)
         if hap in target_fasta_ids:
-            rescued = rescue_dropped_contigs(job, combined, target_fasta_ids[hap], seen_contigs,
+            rescued = rescue_dropped_contigs(job, combined, target_fasta_ids[hap], seen_contigs | moved_seen,
                                              run['samples'][0], hap, label=label)
             with open(bed_out, 'a') as bed:
                 for contig, length in rescued:
@@ -1641,7 +1793,8 @@ def summarize_report(report_path):
             if d is None or d >= len(f2):
                 continue
             typ = f2[t] if t is not None and t < len(f2) else ''
-            if f2[d] == 'rejected' and typ != 'passthrough':
+            # (a "moved" row is no candidate patch: one rejected only says its patched contig reverted)
+            if f2[d] == 'rejected' and typ not in ('passthrough', 'moved'):
                 rejected += 1
             if f2[d] != 'accepted':
                 continue

@@ -21,10 +21,10 @@ import timeit, time
 from operator import itemgetter
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, FastaFileID, fasta_raw_size
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper
-from cactus.shared.common import makeURL, catFiles, pangenome_seqfile_name
+from cactus.shared.common import makeURL, pangenome_seqfile_name
 from cactus.shared.common import RAW_VG_SUFFIX
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
@@ -50,7 +50,8 @@ from cactus.refmap.cactus_graphmap import minigraph_workflow, minigraph_batch_wo
 from cactus.refmap.cactus_graphmap import apply_mgsplit_filter_overrides, add_separate_ref_contigs_job
 from cactus.refmap.cactus_graphmap import check_overlap_filter_config, check_overlap_filter_tools
 from cactus.refmap.telomere_anchors import config_motifs
-from cactus.refmap.cactus_graphmap_split import graphmap_split_workflow, export_split_data
+from cactus.refmap.cactus_graphmap_split import graphmap_split_workflow, export_split_data, kmer_bin_workflow
+from cactus.refmap.cactus_graphmap_split import check_kmer_bin_tool
 from cactus.setup.cactus_align import make_batch_align_jobs, batch_align_jobs
 from cactus.refmap.cactus_graphmap_join import graphmap_join_workflow, export_join_data, graphmap_join_options, graphmap_join_validate_options, graphmap_join_config_overrides, vcflib_checks
 from cactus.refmap.cactus_graphmap_join import graphmap_join_resolve_references
@@ -123,6 +124,14 @@ def pangenome_options(parser):
 
     # cactus-graphmap options
     parser.add_argument("--collapseRefPAF", help ="Incorporate given reference self-alignments in PAF format")
+
+    # cactus-graphmap and cactus-align options
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
+                        "on the same nodes as the reference's.  The pinned contigs also keep their mapping blocks under minGAFBlockLength, "
+                        "and minigraph maps with its gc-rescue option whatever the config's mapping options, which keeps the alignment of a "
+                        "contig end that lies beyond a rearrangement.  For input that was cut at shared anchors, to be aligned piece by piece "
+                        "and put back together (sets endPins in <graphmap> in config)")
 
     parser.add_argument("--branchScale", type=float, default=1.0,
                         help="Scale default branch length. This option is more relevant for progressive cactus but larger values can be used here to reduce chaining thresholds in cactus_consolidated.")
@@ -269,11 +278,17 @@ def pangenome_config_overrides(options, config_node):
 
     if options.collapse:
         findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
+    if getattr(options, 'pinEnds', False):
+        findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
 
     # with --mgSplit, each chromosome's second-pass graph is built against the whole primary
     # reference unless <graphmap_split wholeGenomeRef="0">; the workflow reads the result
     options.mgSplitWholeGenomeRef = getattr(options, 'mgSplit', False) and getOptionalAttrib(
         findRequiredNode(config_node, "graphmap_split"), "wholeGenomeRef", typeFn=bool, default=True)
+    # and its first pass bins contigs by k-mers, mapping only those that leaves, unless
+    # <graphmap_split kmerBinning="0">
+    options.mgSplitKmerBin = getattr(options, 'mgSplit', False) and getOptionalAttrib(
+        findRequiredNode(config_node, "graphmap_split"), "kmerBinning", typeFn=bool, default=True)
 
     # written here, before the --mgSplit deep-copy below, so that the one flag reaches all three
     # consumers: gaffilter -i in cactus-graphmap, and the filter_paf line filter in both
@@ -367,10 +382,6 @@ def main():
             leaves = set([seqFile.tree.getName(node) for node in seqFile.tree.getLeaves()])
             for (genome, seq) in input_seq_map.items():
                 if genome != graph_event and genome in leaves:
-                    if os.path.isdir(seq):
-                        tmpSeq = getTempFile()
-                        catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                        seq = tmpSeq
                     seq = makeURL(seq)
                     input_seq_id_map[genome] = toil.importFile(seq)
                     input_path_map[genome] = seq
@@ -455,43 +466,33 @@ def split_reference_ids(job, seq_id_map, references):
     and 335 in chr21.  samples never do this -- they come in pre-split by chromosome, and the
     off-chromosome part of a sample contig is dropped rather than kept in a second subproblem.
 
-    they are already sanitized, and they must also bypass sanitize_fasta_headers_batch below: that
-    deletes its input (sanitize_fasta_header in checkUniqueHeaders.py), and every chromosome shares
-    one file id here, so the first chromosome to sanitize would destroy the reference the other
-    chromosomes' construct jobs are still waiting on """
+    they are already sanitized, as are the per-chromosome fastas the second pass reads alongside them,
+    which the split cut from them.  every chromosome shares one file id here, which is why they are held
+    back from the cleanup that follows the split rather than cleaned up with each chromosome """
     refs = set(references)
     return {k: v for k, v in seq_id_map.items() if k in refs}, \
            {k: v for k, v in seq_id_map.items() if k not in refs}
 
 def export_split_wrapper(job, wf_output, out_dir, config_node):
-    """ toil job wrapper for cactus_graphmap_split's exporter """
+    """ toil job wrapper for cactus_graphmap_split's exporter: the files go out in child jobs, one per reference
+    contig """
     if not out_dir.startswith('s3://') and not os.path.isdir(out_dir):
         os.makedirs(out_dir)
-    export_split_data(job.fileStore, wf_output[0], wf_output[1], wf_output[2], wf_output[3], out_dir, config_node)
+    export_split_data(job.fileStore, wf_output[0], wf_output[1], wf_output[2], wf_output[3], out_dir, config_node,
+                      export_job=job)
 
-def import_minigraph_batch_wrapper(job, options, config_wrapper, chromfile_path):
-    """ import some data for minigraph batch from the graphmap split chromfile """
+def import_minigraph_batch_wrapper(job, options, config_wrapper, chromfile_path, split_id_map=None):
+    """ import some data for minigraph batch from the graphmap split chromfile.  split_id_map is the split's
+    chrom -> {'fa' : event -> fasta id, ...}: its fastas carry the size they have uncompressed (FastaFileID),
+    which the imports of the same files are given, as everything downstream sizes itself by it """
     input_seqfiles = read_chromfile(chromfile_path)
     input_map = minigraph_construct_import_sequences(options, config_wrapper, input_seqfiles, job.fileStore)
+    for chrom, (seq_id_map, seq_order) in input_map.items():
+        split_fa_ids = split_id_map[chrom].get('fa', {}) if split_id_map and chrom in split_id_map else {}
+        for event, fa_id in seq_id_map.items():
+            if event in split_fa_ids:
+                seq_id_map[event] = FastaFileID.with_raw_size(fa_id, fasta_raw_size(split_fa_ids[event]))
     return input_seqfiles, input_map
-
-def sanitize_fasta_headers_batch(job, chromfile_id_map):
-    """ run santize fasta headers on each chromsome """
-    out_id_map = {}
-    for chrom, value in chromfile_id_map.items():
-        # minigraph_importer makes a map of chrom -> seq_id_map, seq_order
-        # so we resolve that here
-        if type(value) in [list, tuple]:
-            value = list(value)
-            seq_id_map = value[0]
-        else:
-            seq_id_map = value
-        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
-        if type(value) is list:
-            out_id_map[chrom] = [sanitize_job.rv()] + value[1:]
-        else:
-            out_id_map[chrom] = sanitize_job.rv()
-    return out_id_map
             
 def export_minigraph_batch_wrapper(job, options, config_node, input_seqfiles, input_seqid_map, minigraph_batch_results,
                                    scores_id=None):
@@ -658,6 +659,8 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     # a cactus-gfa-tools without the exact overlap filter would otherwise only fail once construction
     # is done and the mapping starts
     check_overlap_filter_tools(config_node)
+    if options.mgSplitKmerBin:
+        check_kmer_bin_tool()
 
     # Every file this pipeline exports -- the GFA, the PAF, the seqfile, the whole join output --
     # is produced by a job further down and reaches its export site as a promise, which has no
@@ -674,23 +677,24 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     root_job = vcflib_checks(root_job, options, config_node)
     
     # sanitize headers (once here, skip in all workflows below)
-    sanitize_job = root_job.addFollowOnJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+    sanitize_job = root_job.addFollowOnJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
     seq_id_map = sanitize_job.rv()
 
     # snapshot the input contig sizes while the sanitized fastas still exist: they are the baseline
     # the exclusion report measures the output graphs against, and they are cleaned out of the
-    # jobstore once splitting is done.  chained (rather than run alongside) so it cannot race that
-    # cleanup.  the graph event isn't in seq_id_map yet -- update_seqfile adds it further down.
+    # jobstore once splitting is done.  it is made a child of the minigraph construction job below,
+    # so it runs alongside construction (rather than holding it up: 12 min in the HPRC v2.1 run)
+    # but still finishes before anything that follows construction, that cleanup included.
+    # the graph event isn't in seq_id_map yet -- update_seqfile adds it further down.
     # skipped when the join output is discarded (cactus-panpatch), where no report is written and
     # this would be one faidx per genome for nothing.
     contig_sizes_id = None
-    prev_job = sanitize_job
+    sizes_job = None
     if not options.noJoinExport:
-        prev_job = sanitize_job.addFollowOnJobFn(
-            contig_sizes_job, seq_id_map,
-            getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName",
-                              default="_MINIGRAPH_"), walltime=cactus_walltime())
-        contig_sizes_id = prev_job.rv()
+        sizes_job = Job.wrapJobFn(contig_sizes_job, seq_id_map,
+                                  getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName",
+                                                    default="_MINIGRAPH_"), walltime=cactus_walltime())
+        contig_sizes_id = sizes_job.rv()
 
     assert type(options.reference) == list
 
@@ -717,13 +721,20 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     if options.mgSplit:
         split_config_node = copy.deepcopy(config_node)
         apply_mgsplit_filter_overrides(split_config_node)
+        if options.mgSplitKmerBin:
+            # what this pass maps is then pools of the contigs k-mer binning left, which there is no sense in
+            # self-aligning.  its self-alignments only ever reach its own split, which the second pass does
+            # not read
+            findRequiredNode(split_config_node, "graphmap").attrib["collapse"] = "none"
         split_config_wrapper = ConfigWrapper(split_config_node)
     else:
         split_config_node = config_node
         split_config_wrapper = config_wrapper
     # scores_id: a --scoresFile model, for the mapping zipWalks="gaf" runs before the zip
-    minigraph_job = prev_job.addFollowOnJobFn(minigraph_construct_workflow, mg_options, split_config_node, seq_id_map, seq_order, sv_gfa_path, sanitize=False,
-                                              in_gfa_id=in_gfa_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    minigraph_job = sanitize_job.addFollowOnJobFn(minigraph_construct_workflow, mg_options, split_config_node, seq_id_map, seq_order, sv_gfa_path, sanitize=False,
+                                                  in_gfa_id=in_gfa_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    if sizes_job:
+        minigraph_job.addChild(sizes_job)
     sv_gfa_id = minigraph_job.rv(0)
     pansn_sv_gfa_id = minigraph_job.rv(1)
     if not last_scores_id:
@@ -745,9 +756,22 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
     gm_options = copy.deepcopy(options)
     if options.mgSplit:
         gm_options.collapse = False
+    # with k-mer binning, only the contigs it leaves are mapped.  it needs nothing but the sequences, so it
+    # runs alongside the construction of the graph they are mapped to
+    map_seq_id_map = seq_id_map
+    kmer_bin_job = None
+    kmer_bins = None
+    if options.mgSplitKmerBin:
+        kmer_bin_job = sanitize_job.addFollowOnJobFn(kmer_bin_workflow, split_config_wrapper, seq_id_map, options.reference[0],
+                                                     options.permissiveContigFilter, walltime=cactus_walltime())
+        map_seq_id_map, kmer_bins = kmer_bin_job.rv(0), kmer_bin_job.rv(1)
     # with --mgSplit this is the reference-only splitting pass, which trains no model: it only gets one from --scoresFile
-    graphmap_job = minigraph_wrapper_job.addFollowOnJobFn(minigraph_workflow, gm_options, split_config_wrapper, seq_id_map, sv_gfa_id, graph_event, False, ref_collapse_paf_id, pansn_gfa_input=False,
-                                                          in_gaf_id=in_gaf_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    graphmap_job = Job.wrapJobFn(minigraph_workflow, gm_options, split_config_wrapper, map_seq_id_map, sv_gfa_id, graph_event, False,
+                                 None if options.mgSplitKmerBin else ref_collapse_paf_id, pansn_gfa_input=False,
+                                 in_gaf_id=in_gaf_id, scores_id=last_scores_id, walltime=cactus_walltime())
+    minigraph_wrapper_job.addFollowOn(graphmap_job)
+    if kmer_bin_job:
+        kmer_bin_job.addFollowOn(graphmap_job)
     paf_id, gfa_fa_id, gaf_id, unfiltered_paf_id, paf_filter_log = graphmap_job.rv(0), graphmap_job.rv(1), graphmap_job.rv(2), graphmap_job.rv(3), graphmap_job.rv(4)
     graphmap_export_job = graphmap_job.addFollowOnJobFn(export_graphmap_wrapper, options, paf_id, paf_path, gaf_id, unfiltered_paf_id, paf_filter_log,
                                                         junctions_id=graphmap_job.rv(6),
@@ -766,15 +790,20 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         # nothing is binned or dropped without a split, so the exclusion report has no split log
         # to attribute causes with
         split_log_id = None
+        split_id_map = None
     else:
         # cactus_graphmap_split
         split_job = update_seqfile_job.addFollowOnJobFn(graphmap_split_workflow, options, split_config_wrapper, seq_id_map, seq_name_map, sv_gfa_id,
-                                                        sv_gfa_path, paf_id, paf_path, sanitize=False, pansn_gfa_input=False, walltime=cactus_walltime())
+                                                        sv_gfa_path, paf_id, paf_path, sanitize=False, pansn_gfa_input=False,
+                                                        kmer_bins=kmer_bins, walltime=cactus_walltime())
         wf_output = split_job.rv()
         split_log_id = split_job.rv(2)
+        # each chromosome's files, its fastas carrying the size they have uncompressed
+        split_id_map = split_job.rv(1)
         split_out_path = os.path.join(options.outDir, 'chrom-subproblems')
+        # the sequences themselves are exported by its children, which size their own walltimes
         split_export_job = split_job.addFollowOnJobFn(export_split_wrapper, wf_output, split_out_path, split_config_wrapper,
-                                                      walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
+                                                      walltime=cactus_walltime())
         chromfile_path = os.path.join(split_out_path, 'chromfile.txt')
 
     # with mgSplitWholeGenomeRef the second pass builds each chromosome's graph against the whole
@@ -788,22 +817,25 @@ def pangenome_end_to_end_workflow(job, options, config_wrapper, seq_id_map, seq_
         split_export_job = split_ref_job
 
     # clean out some jobstore files we no longer need
-    clean_jobstore_job = split_export_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[clean_seq_id_map] if not options.noSplit else None,
+    clean_id_maps = [clean_seq_id_map] if not options.noSplit else []
+    if options.mgSplitKmerBin:
+        # the fastas of the contigs k-mer binning left for mapping
+        clean_id_maps.append(map_seq_id_map)
+    clean_jobstore_job = split_export_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=clean_id_maps if clean_id_maps else None,
                                                            file_ids=[sv_gfa_id, paf_id], walltime=cactus_walltime())
 
     options.batch = True
     minigraph_pansn_sv_gfa_ids = []
     if options.mgSplit:
         # rerun cactus_minigraph but on a per-chromosome basis
+        # the fastas are not sanitized again: they were cut from the sanitized genomes by the split
         minigraph_batch_import_job = clean_jobstore_job.addFollowOnJobFn(import_minigraph_batch_wrapper, options, config_wrapper,
-                                                                         chromfile_path,
+                                                                         chromfile_path, split_id_map,
                                                                          walltime=cactus_walltime(0, io_bytes=2 * input_seq_bytes))
         input_seqfiles = minigraph_batch_import_job.rv(0)
-        raw_input_map = minigraph_batch_import_job.rv(1)
-        sanitize_job = minigraph_batch_import_job.addFollowOnJobFn(sanitize_fasta_headers_batch, raw_input_map, walltime=cactus_walltime())
-        input_map = sanitize_job.rv()
+        input_map = minigraph_batch_import_job.rv(1)
         options.outputGFA=''
-        minigraph_batch_job = sanitize_job.addFollowOnJobFn(minigraph_construct_batch_workflow, options, config_node,
+        minigraph_batch_job = minigraph_batch_import_job.addFollowOnJobFn(minigraph_construct_batch_workflow, options, config_node,
                                                             input_map, None,  sanitize=False,
                                                             construct_ref_id_map=wg_ref_id_map,
                                                             scores_id=last_scores_id if options.scoresFile else None,

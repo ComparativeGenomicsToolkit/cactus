@@ -9,12 +9,13 @@
 
 import os
 import copy
+import shutil
 import sys
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.conversions import bytes2human
 from sonLib.nxnewick import NXNewick
 from cactus.shared.common import makeURL
-from cactus.shared.common import cactus_call
+from cactus.shared.common import cactus_call, fasta_raw_size
 from cactus.shared.common import system, getLogLevelString
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import findRequiredNode, getOptionalAttrib
@@ -100,7 +101,8 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # compute resource requirements
     total_sequence_size = 0
     for seq_name, seq_id in seq_id_map.items():
-        seq_size = seq_id.size
+        # uncompressed: a pangenome's are bgzipped (FastaFileID)
+        seq_size = fasta_raw_size(seq_id)
         if seq_name in outgroups:
             seq_size = int(seq_size * (og_size_scale / 100.))
         total_sequence_size += seq_size
@@ -158,7 +160,7 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     big_window = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenome', typeFn=int, default=0) if poa_node is not None else 0
     big_threshold = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenomeThreshold', typeFn=float, default=0) if poa_node is not None else 0
     if big_window > 0 and big_threshold > 0:
-        biggest_genome = max([seq_id.size for seq_id in seq_id_map.values()] or [0])
+        biggest_genome = max([fasta_raw_size(seq_id) for seq_id in seq_id_map.values()] or [0])
         if biggest_genome >= big_threshold and big_window < poa_window:
             RealtimeLogger.info('cactus_consolidated({}): largest genome is {}, at or above the {} threshold, so the poa window drops from {} to {}'.format(
                 name, bytes2human(biggest_genome), bytes2human(int(big_threshold)), poa_window, big_window))
@@ -353,6 +355,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     # telomere motif is the one of telomereMotifs that the job's contig ends choose, or the only one given
     graphmap_node = config_node.find('graphmap')
     mg_event = getOptionalAttrib(graphmap_node, 'assemblyName', default='_MINIGRAPH_')
+    telomere_ends = set()   # the contig ends that the telomere anchors take
+    mg_changed = False      # whether the minigraph genome's fasta got targets added
     if mg_event in seq_path_map and getOptionalAttrib(graphmap_node, 'telomereAnchors', typeFn=bool, default=False):
         from cactus.refmap.telomere_anchors import anchor_telomeres, anchor_summary, config_motifs
         anchored_paf_path = os.path.join(work_dir, f'{ancestor_event}.anchored.paf')
@@ -379,14 +383,41 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
             paf_path = anchored_paf_path
             # replaced, not written through: the fasta read above may be a link into the file store's cache
             os.replace(anchored_mg_path, seq_path_map[mg_event])
-            # the HAL's minigraph genome now has the targets, so the fasta it is validated against needs them too
-            seq_id_map = dict(seq_id_map)
-            seq_id_map[mg_event] = job.fileStore.writeGlobalFile(seq_path_map[mg_event])
+            mg_changed = True
+            telomere_ends = {(a['contig'], a['end']) for a in anchors}
         else:
             # with nothing anchored the outputs are copies of the inputs
             os.remove(anchored_paf_path)
             os.remove(anchored_mg_path)
         job.fileStore.logToMaster(f'telomere anchors ({label}): {anchor_summary(anchors)}')
+
+    # In a pangenome alignment of input that was cut at anchors, pin the contig ends that are exact copies of an end
+    # of a reference contig to it, through a target for that end added to the minigraph genome (see <graphmap
+    # endPins>).  The pins are constraints too, written to a file of their own, which joins the others below.  The
+    # ends the telomere anchors took are left to them
+    pins_paf_path = None
+    if mg_event in seq_path_map and getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):
+        from cactus.refmap.end_pins import pin_ends, pin_summary
+        pins_paf_path = os.path.join(work_dir, f'{ancestor_event}.pins.paf')
+        pinned_mg_path = os.path.join(work_dir, f'{mg_event}.pinned.fa')
+        label = chrom_name or ancestor_event
+        pins = pin_ends(label, seq_path_map, pins_paf_path, pinned_mg_path,
+                        getOptionalAttrib(config_node.find('bar'), 'poaReferenceEvent') or None,
+                        minigraph_event=mg_event,
+                        min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
+                        max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
+                        skip_ends=telomere_ends, threads=job.cores)
+        if pins:
+            os.replace(pinned_mg_path, seq_path_map[mg_event])
+            mg_changed = True
+        else:
+            pins_paf_path = None
+        job.fileStore.logToMaster(f'end pins ({label}): {pin_summary(pins)}')
+
+    if mg_changed:
+        # the HAL's minigraph genome now has the targets, so the fasta it is validated against needs them too
+        seq_id_map = dict(seq_id_map)
+        seq_id_map[mg_event] = job.fileStore.writeGlobalFile(seq_path_map[mg_event])
 
     # Split the alignments file into primary and secondary
     primary_alignment_file = os.path.join(work_dir, f'{ancestor_event}_primary.paf')
@@ -400,6 +431,9 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     # Alignments tagged ct:i:1 are constraints, which caf keeps whatever the length of the chain they end up in
     constraint_alignment_file = os.path.join(work_dir, f'{ancestor_event}_constraint.paf')
     system(f"grep {constraint_tag} {paf_path} > {constraint_alignment_file} || [ $? -eq 1 ]")
+    if pins_paf_path:
+        with open(pins_paf_path, 'rb') as pins_file, open(constraint_alignment_file, 'ab') as constraint_file:
+            shutil.copyfileobj(pins_file, constraint_file)
     if os.path.getsize(constraint_alignment_file) == 0:
         constraint_alignment_file = None
 
@@ -415,6 +449,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     # Optionally copy the alignments to a specified location for debug purposes
     if config_node.find("caf").attrib["writeInputAlignmentsTo"]:
         system(f'cp {paf_path} {config_node.find("caf").attrib["writeInputAlignmentsTo"]}/{ancestor_event}.paf')
+        if pins_paf_path:
+            system(f'cat {pins_paf_path} >> {config_node.find("caf").attrib["writeInputAlignmentsTo"]}/{ancestor_event}.paf')
 
     # Temporary place to store the output c2h file
     tmpHal = os.path.join(work_dir, f'{ancestor_event}.c2h')

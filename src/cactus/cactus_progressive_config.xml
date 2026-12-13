@@ -461,7 +461,7 @@
 	<!-- matchingAlgorithm the matching algorithm used to pick the adjacencies between the stub ends of the top level problem: edmonds (an exact maximum weight matching), greedy, maxWeight or maxCardinality (the last two run matchGraph.py). blossom5, the old default, is a deprecated alias of edmonds. -->
 	<!-- theta each pair of bases connected in a sequence by a gap of k bases contributes score proportional to (1-theta)**k the adjacency.-->
 	<!-- numberOfNs is the number of Ns to insert into an ancestral sequence when an adjacency is uncertain, think of its as the Ns in a scaffold gap -->
-	<!-- minNumberOfSequencesToSupportAdjacency is the number of sequences needed to bridge an adjacency [THIS SET TO 0, SO NO ADJACENCIES WILL BE BROKEN] -->
+	<!-- minNumberOfSequencesToSupportAdjacency is the number of sequences needed to bridge an adjacency: an adjacency that fewer sequences cross directly is broken, where the flower allows it (see the next two attributes) and both of its ends are in groups without a nested flower. 0: no adjacencies are broken -->
 	<!-- makeScaffolds is a boolean that enables the bridging of uncertain adjacencies in an ancestral sequence providing the larger scale problem (parent flower in cactus), bridges the path. -->
 	<!-- minimumNestedBasesToBreakAdjacency The minimum number of bases a flower must contain for its
 	     adjacencies to be considered for breaking, irrespective of if it is nested in a longer chain. -->
@@ -540,9 +540,14 @@
 	<!-- GAFOverlapFilterExactOptions: further gaffilter -x options, passed as they are (see gaffilter's usage: for example min-remainder, min-remainder-ident, id-floor, skip-onetoone, each with a double dash) -->
 	<!-- PAFOverlapFilterRatio: Same as GAFOverlapFilterRatio, but applied after conversion to PAF -->
 	<!-- PAFOverlapFilterMinLengthRatio: Same as GAFOverlapFilterMinLengthRatio, but applies after conversion to PAF -->
-	<!-- PAFOneToOneFilter: make each haplotype's mappings one-to-one in the graph's coordinates (paf-one-to-one), which the overlap filters above only do in the haplotype's. A haplotype here is a query name up to its first "|", so an input genome. Wherever two or more stretches of one haplotype are mapped to the same position of the same minigraph node, those whose local mismatch rate is less than PAFOneToOneFilterMargin above the best one's are kept, and the stretch is cut out of the others, exactly; the rest of each mapping is kept. Two copies about as close to the node as each other (a real duplication) both stay, while a paralog placed on the wrong copy, which shows by its mismatches, goes. Runs once, on the merged PAF, after delFilter. The first reference is never cut, and mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
+	<!-- PAFOneToOneFilter: make each haplotype's mappings one-to-one in the graph's coordinates (paf-unalign's one-to-one step), which the overlap filters above only do in the haplotype's. A haplotype here is a query name up to its first "|", so an input genome. Wherever two or more stretches of one haplotype are mapped to the same position of the same minigraph node, those whose local mismatch rate is less than PAFOneToOneFilterMargin above the best one's are kept, and the stretch is cut out of the others, exactly; the rest of each mapping is kept. Two copies about as close to the node as each other (a real duplication) both stay, while a paralog placed on the wrong copy, which shows by its mismatches, goes. Runs once, on the merged PAF, after delFilter. The first reference is never cut, and mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
 	<!-- PAFOneToOneFilterMargin: how much above the best mismatch rate (mismatches / aligned bases, measured over the contested stretch and 25 kb either side) a mapping may be and still keep a stretch that another mapping of its haplotype also covers. 0.005 is one more mismatch per 200 bases -->
-	<!-- PAFOneToOneFilterOptions: further paf-one-to-one options, passed as they are (see its usage) -->
+	<!-- PAFOneToOneFilterOptions: further options of paf-unalign's one-to-one step, passed as they are (see its usage) -->
+	<!-- PAFDivergentStretchFilter: un-align the divergent stretches of a contig that lie beside a strand switch (paf-unalign's divergent step). Where an inversion's breakpoints were placed inside its flanking inverted repeats, a contig that carries it has the repeat arms mapped forward, each to the copy it does not come from, at the divergence between the two copies, and every mismatch becomes a variant at the wrong place. A stretch is a run of 500 bp bins of a contig, on one strand, each at 2% mismatch or more, of at least 3 such bins and PAFDivergentStretchFilterMinRate together. It is cut out of the mappings, exactly, when it is on the contig's minority strand (the one with fewer matching bases), or within PAFDivergentStretchFilterMaxDistance of a mapping of at least 1 kb on it; the rest of each mapping is kept, and a divergent stretch with no strand switch near it is left alone. Runs with PAFOneToOneFilter, after it, on what it leaves. The first reference is never cut, and mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
+	<!-- PAFDivergentStretchFilterMinRate: the mismatch rate (mismatches / aligned bases) a stretch needs over its bins to be un-aligned -->
+	<!-- PAFDivergentStretchFilterMaxDistance: how far along the contig, in bases, a stretch on the majority strand may be from a minority-strand mapping and still be un-aligned -->
+	<!-- PAFDivergentStretchFilterOptions: further options of paf-unalign's divergent step, passed as they are (see its usage) -->
+	<!-- PAFDivergentStretchRehome: with PAFDivergentStretchFilter on, give each stretch it cut the alignment it should have had (paf-unalign's rehome step). The stretch is mapped with minimap2 to the reference contig, and a hit on the other strand is kept where it continues the mapping of that strand beside it (the inversion), is clearly better than what was cut, and is not aligned already; it is written as new mappings to the graph's reference segments. A stretch with no such hit stays un-aligned. The step reads the graph and the sequences of every input genome, so its job holds them all on disk. Its own options (the rehome options in paf-unalign's usage) go in PAFDivergentStretchFilterOptions. mgSplit's reference-only pass does not run it. [0: off, 1: on (default)] -->
 	<!-- maskFilter: any softmasked sequence intervals > than this many bp will be hardmasked before being read by the minigraph mapper [negative value = disable]-->
 	<!-- delFilter: any deletions implied by split-read mappings greater than this are removed from the paf (by removing all lines of the smallest block bordering deletion)-->
 	<!-- delFilterThreshold: only remove deletion if it costs < delFilterThreshold * deletion-size matches. must be in range (0, 1] -->
@@ -566,6 +571,11 @@
 	<!-- telomereAnchors: in each pangenome alignment (cactus-align, and so cactus-pangenome), find the telomere array at every contig end and align it to a synthetic telomere for its chromosome arm (tel_CONTIGp or tel_CONTIGq, added to the assemblyName genome, CONTIG being the reference contig that the rc:Z: tags of the contig's mappings mostly put it on, or for the reference, its own name), as constraints that caf keeps whatever its minimum chain length.  Telomeres then align across haplotypes whatever subtelomere they hang off, and clipping keeps them, along with the subtelomere tips that ggs-ends (minigraphConstructOptions) adds.  The reference's array (bar's poaReferenceEvent) is aligned one repeat unit further in, so that the haplotypes' paths pass through the reference's chromosome end, as vg haplotypes needs in order to sample them there.  An array is a run of the job's telomere motif (telomereMotifs) that starts within telomereMaxOuter bp of the contig end, is at least telomereMinArray bp long and has telomereMinRun bp of perfect repeat, which interstitial telomeric repeats lack; the two lengths were set on human data.  A job of several reference contigs (cactus-pangenome noSplit, the chrOther bin, or cactus-align without batch) gets a pair of targets for each.  0 turns it off. -->
 	<!-- telomereSupportWindow, telomereSupportMin: a contig end's telomere array is anchored only if the contig's alignments to its reference contig (after the PAF filters, so not those pruned to another reference contig, dropped by minMAPQ, minGAFBlockLength or minIdentity, or never mapped) cover at least telomereSupportMin bp of the telomereSupportWindow bp inward of the array.  Otherwise the telomere would be the only part of its end aligned to the arm's end, as at most acrocentric p arms, whose subtelomeres map to other acrocentrics: the clip graph keeps it as a path fragment cut off from the rest of its contig, and the full graph a bubble from the telomere to wherever the contig aligns again, megabases in.  The reference is anchored regardless.  Either at 0 turns this off. -->
 	<!-- telomereMotifs: the telomere repeat units that telomereAnchors looks for, comma-separated, each as conventionally written, on the G strand (which runs 5' to 3' toward the chromosome end): 5-12 bp, not a repeat of a shorter unit, and no two a rotation of one another or of one another's reverse complement.  With one, every alignment job takes it.  With several, each job takes the one with a perfect run (of at least 12 units and telomereMinRun bp, starting within telomereMaxOuter bp of the end) at the most contig ends, read inward, if those are at least 2, at least 4 times as many as have one read the other way (as a satellite would) and at least 3 times as many as any other unit has; otherwise the job anchors nothing, and says so in the log.  The default covers vertebrates and most animals (TTAGGG), plants (TTTAGGG), most insects (TTAGG), nematodes (TTAGGC), beetles (TCAGG, TTGGG), green algae (TTTTAGGG), Cestrum (TTTTTTAGGG), ciliates (TTGGGG, TTTTGGGG) and Allium (CTCGGTTATGGG). -->
+	<!-- endPins: for input that was cut at anchors (sequences that every haplotype shares exactly) so that each piece of the genome can be aligned on its own and the graphs put back together.  In each pangenome alignment (cactus-align, and so cactus-pangenome), every contig end that is an exact copy of an end of a contig of the reference (the first one, if there are several) is aligned to it, as a constraint that caf keeps whatever its minimum chain length, through a target for that reference end (pin_CONTIG_5p or pin_CONTIG_3p) added to the assemblyName genome.  The pinned contigs' paths then begin, or end, on the same nodes as the reference's.  A contig end matches a reference end if the two start with the same endPinMinLength bp, read from the end inward, on either strand, and is pinned over the longest stretch they share exactly, up to endPinMaxLength bp and half of either contig.  Not pinned to: a reference end whose first endPinMinLength bp have an N, are a repeat of a short unit, or are those of another reference end, and one that telomereAnchors anchored.  Not pinned: the two ends of one contig, or two contigs of one genome, that match the same reference end.  Contig ends that match no reference end are left alone.  The contigs are mapped with minigraph's gc-rescue option whatever minigraphMapOptions is (endPinRescue), and those that get a pin keep their mapping blocks under minGAFBlockLength (endPinMinGAFBlockLength).  The pinEnds option (with a double dash) of cactus-pangenome, cactus-graphmap, cactus-graphmap-split and cactus-align sets it.  0 (default) turns it off. -->
+	<!-- endPinRescue: with endPins, add gc-rescue (with a double dash) to minigraphMapOptions if it is not there (it is, above), so that minigraph keeps the alignments its graph chaining otherwise loses although they overlap no other alignment of the contig.  A pin stops at the first difference from the reference, and the rest of the contig's end still has to be mapped: where the input was cut a few kb from a rearrangement, minigraph drops the alignment of the stretch between the two, and nothing later can align it.  It needs the minigraph of the cactus builds (the glennhickey/minigraph fork, from b6a4990): an older one exits on the option, and 0 then keeps the pins without it. [0: off, 1: on] -->
+	<!-- endPinMinGAFBlockLength: with endPins, the minGAFBlockLength of the contigs that get a pin; the other contigs keep minGAFBlockLength.  A piece cut at anchors has short mapping blocks where the whole chromosome has long ones: the block between a cut and a rearrangement near it, and every block of a piece with a rearrangement in it.  Under minGAFBlockLength, a piece longer than that would lose them, its ends among them, and one with no block that long would drop out of the graph altogether.  The PAF filter (in cactus-graphmap-split and cactus-align) reads the sequences to find the contigs that get a pin, so input that was not cut is filtered as it is without endPins.  The overlap filter of the mapping stage (GAFOverlapFilterRatio, GAFOverlapFilterExact) still goes by minGAFBlockLength alone: there, a pinned contig's blocks under it trim no other block, and it is the PAF overlap filter (PAFOverlapFilterRatio) that settles their overlaps, with this length.  A contig no longer than minGAFBlockLength is not affected: all of its blocks count at every stage, as they do without endPins.  Set it to minGAFBlockLength's value to filter the pinned contigs like the others. -->
+	<!-- endPinMinLength: the bp from its end that a contig end must share exactly with a reference end to be pinned to it (endPins): no more than the shortest anchor. -->
+	<!-- endPinMaxLength: the most bp of a contig end that endPins pins: no less than the longest anchor, if the whole anchor is to be shared. -->
 	<graphmap
 		 assemblyName="_MINIGRAPH_"
 		 dotHaplotypes="1"
@@ -593,6 +603,11 @@
 		 PAFOneToOneFilter="1"
 		 PAFOneToOneFilterMargin="0.005"
 		 PAFOneToOneFilterOptions=""
+		 PAFDivergentStretchFilter="1"
+		 PAFDivergentStretchFilterMinRate="0.03"
+		 PAFDivergentStretchFilterMaxDistance="100000"
+		 PAFDivergentStretchFilterOptions=""
+		 PAFDivergentStretchRehome="1"
 		 maskFilter="-1"
 		 delFilter="10000000"
 		 delFilterThreshold="0.01"
@@ -621,6 +636,11 @@
 		 telomereSupportWindow="50000"
 		 telomereSupportMin="1000"
 		 telomereMotifs="TTAGGG,TTTAGGG,TTAGG,TTAGGC,TCAGG,TTGGG,TTTTAGGG,TTTTTTAGGG,TTGGGG,TTTTGGGG,CTCGGTTATGGG"
+		 endPins="0"
+		 endPinRescue="1"
+		 endPinMinGAFBlockLength="0"
+		 endPinMinLength="20"
+		 endPinMaxLength="10000"
 		 />
 	<!-- cactus-graphmap-split options -->
 	<!-- minQueryCoverages: (space-separated) At least this fraction of input contig must align to reference contig for it to be assigned. -->
@@ -638,6 +658,7 @@
 	<!-- otherContigName: When determining refContigs automatically, other contigs get lumped into a graph with this name. This affects the file structure but has zero bearing on whole-genome graphs/indexes -->
 	<!-- wholeGenomeRef: with cactus-pangenome's mgSplit option, build each chromosome's second-pass minigraph against the whole primary reference genome rather than just that chromosome, so off-chromosome mappings can compete and be filtered the way they are in the whole-genome pipeline. The off-chromosome material is cut back out (by the separation pass) before cactus-align. Set to 0 to build each chromosome's graph on that chromosome's reference only (as the step-by-step interface does). Ignored without mgSplit. [0: off, 1: on (default)] -->
 	<!-- pruneOtherContigs: with wholeGenomeRef, prune each chromosome's second-pass minigraph right after construction, before it is zipped (zipAlleles) or mapped to, so that its only variation is what that chromosome's haplotypes added to that chromosome's reference: the non-reference components attached only to other reference contigs go, as do the sample edges that touch another contig's reference (deletions and translocations).  Every reference segment and reference edge stays, so the other contigs are still in the graph, as linear reference, for mappings to compete for.  The separation pass cuts what lies on other contigs out before cactus-align either way, but until then it distorts the mapping: copies of a repeat array added to another chromosome's push the array's minimizers past minigraph's occurrence cap, so that the haplotypes' own arrays cannot be mapped, and a deletion edge added to another chromosome gives blocks a path to chain onto it.  It changes MAPQ too: a chromosome's own reference carries its haplotypes' variation and the others carry none, so a near-tie between near-identical paralogs on different chromosomes goes to the chromosome the first pass assigned the contig to.  In a full-scale HPRC test build (CHM13 reference) it took the T2T contig ends whose mappings had a gap of 20 kb or more from 562 to 482 of 12,340, all of them on the acrocentric p arms and chrY, opened no new one, and returned the chr21 p-arm blocks that a deletion edge on chr13 had pulled onto chr13.  The otherContigName bin is pruned back to its own reference contigs.  Ignored without wholeGenomeRef. [0: off, 1: on (default)] -->
+	<!-- kmerBinning: with cactus-pangenome's mgSplit option, bin each contig to a reference contig by k-mers (rgfa-bin), with the minQueryCoverages, minQueryCoverageThresholds and minQueryUniqueness above applied to the fraction of its k-mers found once in the reference, on that contig.  Only the contigs this leaves are mapped to the reference graph to be binned by rgfa-split, so the first pass's PAF and GAF hold only those (and the reference).  Set to 0 to map every contig -->
   	<graphmap_split
 		 minQueryCoverages="0.75 0.5 0.25"
 		 minQueryCoverageThresholds="100000 1000000"
@@ -650,10 +671,12 @@
 		 otherContigName="chrOther"
 		 wholeGenomeRef="1"
 		 pruneOtherContigs="1"
+		 kmerBinning="1"
 		 />
 	<!-- cactus-graphmap-join options -->
 	<!-- maxNodeLength: chop graphs so that nodes have at most this many bases. set to 0 to disable chopping. if this value exceeds 1024 then vg-based files will have different node id spaces than GFA (GBZ will contain translation) -->
-	<!-- gfaffix: toggle gfaffix normalization on/off -->
+	<!-- gfaffix: toggle affix normalization on/off: in the full graph, collapse the prefixes and suffixes that sibling nodes share, without changing the sequence any path spells -->
+	<!-- affixTool: what collapses the affixes when gfaffix is on.  "vg" (vg mod collapse-affixes) does it on the graph in memory, and leaves the first reference's nodes as they are.  "gfaffix" runs GFAffix on a GFA of the graph, which takes far longer and much more memory on big graphs, and also collapses some affixes that vg leaves because a reference node shares them -->
 	<!-- pathNormalize: toggle path normalization (merge equivalent paths through same site) on/off -->
 	<!-- clipNonMinigraph: clip out regions if the don't align to minigraph (if disabled, clip if they don't align to anything) -->
 	<!-- clipFlank: trim the fringe an aligner leaves where it extended anchors into a repeat, outward from each clipped interval by up to this many bp, for as long as unaligned sequence stays dense.  0 disables -->
@@ -684,9 +707,22 @@
 	<!-- pgrealignRealignOptions: options to pgrealign realign (select, centre, max-excess, max-cells, max-work, min-share, scores).  Its limits are sizes of the alignment, never of the machine, so the realigned graph depends only on the input and the config: max-cells is the largest alignment run unbanded, and max-work bounds the cells of a region's alignments in all.  A region too big for them is left as it is.  realign's jobs and max-memory come from the cores and memory of its job, which asks for what realign's plan says it needs; a run that cannot have the memory of its largest region stops rather than realign less -->
 	<!-- pgrealignVerify: check that every path of each realigned graph spells what it did before (pgrealign verify), failing the job if not -->
 	<!-- pgrealignQC: measure each realigned region's alignment, and the graph's before it, against optimal pairwise alignments (pgrealign qc), into the archive of reports.  Off by default: it can take longer than the realignment -->
+	<!-- centrolignMinArray: the shortest array, in bp, that the centrolign option realigns when it is given no BED -->
+	<!-- centrolignArrayGap: stretches of an array at most this many bp apart are one array, when the centrolign option is given no BED -->
+	<!-- centrolignMinScore: given no BED, the centrolign option realigns the tandem arrays that the graph's haplotypes go around on sequence of their own: over an array's 10 kb windows, the share of the haplotypes spanning a window that go around it, each weighted by the share of its detour on nodes no other haplotype visits, must be at least this on average -->
+	<!-- centrolignMinSingleCopy: given no BED, an array is realigned only when at least this share of its 31-mers occur once in it, as copies with almost nothing to tell them apart are not ones centrolign can place -->
+	<!-- centrolignRegionsOptions: options to pgrealign regions, which anchors each array of the centrolign option on the reference -->
+	<!-- centrolignExtractOptions: options to pgrealign extract, which collects the haplotypes of each array of the centrolign option -->
+	<!-- centrolignTrimMargin: bp kept on either side of each haplotype's copy of an array, which is what the centrolign option aligns.  A negative value aligns each haplotype's whole sequence between the array's anchors -->
+	<!-- centrolignGroupSimilarity: the centrolign option aligns an array's haplotypes in groups, clustered by the share of rare 31-mers they have in common: two clusters that share less than this are not merged -->
+	<!-- centrolignMaxGroup: the most haplotypes in a group, which is one centrolign job.  0 for no limit.  The centrolignMaxGroup command line option overrides it -->
+	<!-- centrolignMaxGroupBp: the most bases of haplotype sequence in a group.  0 for no limit -->
+	<!-- centrolignOptions: extra options to centrolign -->
+	<!-- centrolignVerify: check that every path of a graph the centrolign option realigned spells what it did before, failing the job if not -->
 	<graphmap_join
 		 maxNodeLength="1024"
 		 gfaffix="1"
+		 affixTool="vg"
 		 pathNormalize="1"
 		 clipNonMinigraph="1"
 		 clipFlank="50000"
@@ -719,6 +755,18 @@
 		 pgrealignRealignOptions=""
 		 pgrealignVerify="1"
 		 pgrealignQC="0"
+		 centrolignMinArray="100000"
+		 centrolignArrayGap="20000"
+		 centrolignMinScore="0.25"
+		 centrolignMinSingleCopy="0.003"
+		 centrolignRegionsOptions="--max-span 10000000 --max-bypass 0.1"
+		 centrolignExtractOptions="--max-internal-bp 10000000 --allow-inversions --exit-edges --keep-fragments --trim-shared 0.5"
+		 centrolignTrimMargin="20000"
+		 centrolignGroupSimilarity="0.2"
+		 centrolignMaxGroup="128"
+		 centrolignMaxGroupBp="0"
+		 centrolignOptions=""
+		 centrolignVerify="1"
 		 />
 	<!-- hal2vg options -->
 	<!-- includeMinigraph: include minigraph node sequences as paths in output (note that cactus-graphmap-join will still remove them by default) -->
