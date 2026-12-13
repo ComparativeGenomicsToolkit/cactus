@@ -50,11 +50,7 @@ static void checkOrder(CuTest *testCase, MedianProblem *problem, int64_t nodeNum
  */
 static void testMedianReference_outgroupDecides(CuTest *testCase) {
     for (int64_t withOutgroup = 0; withOutgroup < 2; withOutgroup++) {
-        MedianProblem *problem = medianProblem_construct(6, 0.0);
-        int64_t sizes[] = { 8567, 4567, 358990, 35582 };
-        for (int64_t i = 0; i < 4; i++) {
-            medianProblem_setNodeSize(problem, i + 1, sizes[i]);
-        }
+        MedianProblem *problem = medianProblem_construct(6);
         medianProblem_addInterval(problem, -5, 6);
         int64_t first = medianProblem_addGenome(problem, 0.90);
         int64_t second = medianProblem_addGenome(problem, 0.93);
@@ -84,7 +80,7 @@ static void testMedianReference_outgroupDecides(CuTest *testCase) {
  * those that do not.
  */
 static void testMedianReference_missingNodes(CuTest *testCase) {
-    MedianProblem *problem = medianProblem_construct(7, 0.0);
+    MedianProblem *problem = medianProblem_construct(7);
     medianProblem_addInterval(problem, -6, 7);
     int64_t walk1[] = { 6, 1, 2, 3, 4, 5, 7 }, walk2[] = { 6, 1, 3, 5, 7 }, walk3[] = { 6, 1, -4, -3, 5, 7 };
     addWalk(problem, medianProblem_addGenome(problem, 1.0), 5, walk1, 7, 0);
@@ -136,7 +132,7 @@ static void testMedianReference_random(CuTest *testCase) {
         int64_t rearrangementNumber = st_random() < 0.3 ? 0 : st_randomInt(1, 5);
         // And in some they all have every node, and only the last of them is rearranged
         bool oneRearranged = rearrangementNumber > 0 && genomeNumber >= 3 && st_random() < 0.5;
-        MedianProblem *problem = medianProblem_construct(nodeNumber, st_random() < 0.5 ? 0.0 : 1000.0);
+        MedianProblem *problem = medianProblem_construct(nodeNumber);
 
         // The order the genomes come from: the chains shared out among the intervals
         int64_t *trueOrder = st_malloc(sizeof(int64_t) * nodeNumber);
@@ -144,7 +140,6 @@ static void testMedianReference_random(CuTest *testCase) {
         int64_t *chains = st_malloc(sizeof(int64_t) * chainNumber);
         for (int64_t i = 0; i < chainNumber; i++) {
             chains[i] = (i + 1) * (st_random() < 0.5 ? -1 : 1);
-            medianProblem_setNodeSize(problem, i + 1, st_randomInt(1, 5000));
         }
         for (int64_t i = chainNumber - 1; i > 0; i--) {
             int64_t j = st_randomInt(0, i + 1), k = chains[i];
@@ -268,15 +263,10 @@ static void testMedianReference_small(CuTest *testCase) {
         // The same problem twice: to be solved by trying every order, and without
         MedianProblem *problems[2];
         for (int64_t i = 0; i < 2; i++) {
-            problems[i] = medianProblem_construct(nodeNumber, test % 2 == 0 ? 0.0 : 1000.0);
+            problems[i] = medianProblem_construct(nodeNumber);
             medianProblem_addInterval(problems[i], -firstStub, lastStub);
         }
         medianProblem_setExactLimit(problems[1], 0);
-        for (int64_t node = 1; node <= chainNumber; node++) {
-            int64_t size = st_randomInt(1, 5000);
-            medianProblem_setNodeSize(problems[0], node, size);
-            medianProblem_setNodeSize(problems[1], node, size);
-        }
         for (int64_t genome = 0; genome < genomeNumber; genome++) {
             double weight = 0.2 + st_random(), keep = 0.5 + 0.5 * st_random();
             medianProblem_addGenome(problems[0], weight);

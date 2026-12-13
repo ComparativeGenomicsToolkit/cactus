@@ -28,18 +28,9 @@
 
 typedef struct _MedianProblem MedianProblem;
 
-/*
- * sizeScale: a pair of adjacent nodes counts in full when both are at least this size, and in
- * proportion to the smaller when not (stubs have no size).  Zero or less: all pairs count alike.
- */
-MedianProblem *medianProblem_construct(int64_t nodeNumber, double sizeScale);
+MedianProblem *medianProblem_construct(int64_t nodeNumber);
 
 void medianProblem_destruct(MedianProblem *problem);
-
-/*
- * A node's size is the largest it is given.
- */
-void medianProblem_setNodeSize(MedianProblem *problem, int64_t node, int64_t size);
 
 /*
  * Returns the index of the new genome.

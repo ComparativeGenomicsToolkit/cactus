@@ -480,8 +480,6 @@
 	     the true ancestors: rearrangements of 5kb or more between a leaf and an ancestor found with precision 1.00 and recall 0.92
 	     (0.78 and 0.72 with "pairs"), no false joins of 5kb or more in any ancestor (13 with "pairs"), and the cow-dog ancestor in
 	     1 contig, not 20.  No difference on evolver primates, which have no rearrangements that size. -->
-	<!-- medianSizeScale for ordering="median": if greater than 0, a pair of chains counts in full when both have at least this many
-	     bases, and in proportion to the smaller when not.  0 (all pairs count alike) did as well or better on the simulations. -->
 	<!-- pangenomeOrdering the ordering pangenome mode (cactus-pangenome, and cactus-align in pangenome mode) uses in place of ordering:
 	     "median" has only been tested on progressive alignments. -->
 	<reference
@@ -500,7 +498,6 @@
 		maximumChainBasesToBreakAdjacency="5000"
 		makeScaffolds="1"
 		ordering="median"
-		medianSizeScale="0"
 		pangenomeOrdering="pairs"
 	>
 	</reference>

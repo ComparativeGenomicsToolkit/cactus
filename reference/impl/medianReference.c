@@ -7,10 +7,9 @@
  *
  * See medianReference.h for what is found.  How:
  *
- * (1) The nodes are put into the order one at a time, largest first.  A node goes next to one
- * of the nodes a genome has beside it (of those already in the order), wherever that scores
- * most: unless it would score as much somewhere else, when it waits for other nodes to go in.
- * The order is thus settled by the large nodes before the small ones are fitted in.
+ * (1) The nodes are put into the order one at a time, in turn.  A node goes next to one of the
+ * nodes a genome has beside it (of those already in the order), wherever that scores most:
+ * unless it would score as much somewhere else, when it waits for other nodes to go in.
  *
  * (2) The order is then improved for as long as it can be: for each pair of nodes that a
  * genome has together and the order does not, the changes that would bring them together
@@ -67,8 +66,6 @@ typedef struct _Item {
 
 struct _MedianProblem {
     int64_t nodeNumber;
-    double sizeScale;
-    int64_t *sizes; // of each node
     int64_t genomeNumber;
     double *weights; // of each genome
     Item *items;
@@ -90,17 +87,14 @@ struct _MedianProblem {
     int64_t exactLimit;
 };
 
-MedianProblem *medianProblem_construct(int64_t nodeNumber, double sizeScale) {
+MedianProblem *medianProblem_construct(int64_t nodeNumber) {
     MedianProblem *p = st_calloc(1, sizeof(MedianProblem));
     p->nodeNumber = nodeNumber;
-    p->sizeScale = sizeScale;
-    p->sizes = st_calloc(nodeNumber + 1, sizeof(int64_t));
     p->exactLimit = 1000000;
     return p;
 }
 
 void medianProblem_destruct(MedianProblem *p) {
-    free(p->sizes);
     free(p->weights);
     free(p->items);
     free(p->threadStarts);
@@ -115,13 +109,6 @@ void medianProblem_destruct(MedianProblem *p) {
     free(p->positions);
     free(p->intervalOf);
     free(p);
-}
-
-void medianProblem_setNodeSize(MedianProblem *p, int64_t node, int64_t size) {
-    assert(node >= 1 && node <= p->nodeNumber);
-    if (size > p->sizes[node]) {
-        p->sizes[node] = size;
-    }
 }
 
 int64_t medianProblem_addGenome(MedianProblem *p, double weight) {
@@ -202,25 +189,11 @@ static bool adjacent(MedianProblem *p, int64_t genome, int64_t end1, int64_t end
     return 0;
 }
 
-static double pairWeight(MedianProblem *p, int64_t node1, int64_t node2) {
-    if (p->sizeScale <= 0.0) {
-        return 1.0;
-    }
-    double size = p->sizeScale;
-    if (p->kinds[node1] == CHAIN && p->sizes[node1] < size) {
-        size = p->sizes[node1];
-    }
-    if (p->kinds[node2] == CHAIN && p->sizes[node2] < size) {
-        size = p->sizes[node2];
-    }
-    return size / p->sizeScale;
-}
-
 static double junction(MedianProblem *p, int64_t genome, int64_t term1, int64_t term2) {
     /*
      * What a genome scores for term2 coming after term1, with none of its nodes between.
      */
-    return adjacent(p, genome, -term1, term2) ? p->weights[genome] * pairWeight(p, llabs(term1), llabs(term2)) : 0.0;
+    return adjacent(p, genome, -term1, term2) ? p->weights[genome] : 0.0;
 }
 
 /*
@@ -439,16 +412,14 @@ static void buildOrder(MedianProblem *p) {
         }
     }
 
-    // The other nodes, largest first
+    // The other nodes, in turn
     int64_t pendingNumber = 0;
-    SizedNode *pending = st_malloc(sizeof(SizedNode) * (n + 1));
+    int64_t *pending = st_malloc(sizeof(int64_t) * (n + 1));
     for (int64_t node = 1; node <= n; node++) {
         if (p->kinds[node] == CHAIN) {
-            pending[pendingNumber].size = p->sizes[node];
-            pending[pendingNumber++].node = node;
+            pending[pendingNumber++] = node;
         }
     }
-    qsort(pending, pendingNumber, sizeof(SizedNode), cmpSizedNodes);
 
     /*
      * Put the nodes into the order.  A node that would score as much in another place is left
@@ -462,7 +433,7 @@ static void buildOrder(MedianProblem *p) {
         double nextForcedGain = 0.0;
         bool progress = 0;
         for (int64_t i = 0; i < pendingNumber; i++) {
-            int64_t node = pending[i].node;
+            int64_t node = pending[i];
 
             // Into the threads
             for (int64_t j = b->nodeItemStarts[node]; j < b->nodeItemStarts[node + 1]; j++) {
@@ -989,7 +960,6 @@ static void searchOrders(MedianProblem *p) {
                 goesOn[genome] = 0;
             }
         }
-        s.potential[node] *= pairWeight(p, node, node);
     }
     free(goesOn);
     s.left = 0.0;

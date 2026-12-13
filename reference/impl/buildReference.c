@@ -400,12 +400,12 @@ typedef enum {
 } OrderingAlgorithm;
 
 static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, stHash *eventWeighting,
-        double sizeScale, refOrdering *ref) {
+        refOrdering *ref) {
     /*
      * Puts the nodes of the flower into the intervals of the reference, in the order that is the
      * weighted breakpoint median of the flower's sequences (see medianReference.h).
      */
-    MedianProblem *problem = medianProblem_construct(nodeNumber, sizeScale);
+    MedianProblem *problem = medianProblem_construct(nodeNumber);
     stHash *eventsToGenomes = stHash_construct2(NULL, (void (*)(void *)) stIntTuple_destruct);
     Flower_EndIterator *endIt = flower_getEndIterator(flower);
     End *end;
@@ -433,9 +433,6 @@ static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t n
                             Cap *cap2 = stList_get(caps, i);
                             ends[i] = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap2))), 0);
                             leaving[i] = !cap_getSide(cap2);
-                            if (sizeScale > 0.0) {
-                                medianProblem_setNodeSize(problem, llabs(ends[i]), calculateZP2(cap2, endsToNodes));
-                            }
                         }
                         medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends, leaving, length);
                         free(ends);
@@ -1096,7 +1093,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         double theta, double phi, int64_t maxWalkForCalculatingZ,
         bool ignoreUnalignedGaps, double wiggle, int64_t numberOfNsForScaffoldGap, int64_t minNumberOfSequencesToSupportAdjacency, bool makeScaffolds,
         int64_t minimumNestedBasesToBreakAdjacency, int64_t maximumChainBasesToBreakAdjacency,
-        OrderingAlgorithm ordering, double medianSizeScale) {
+        OrderingAlgorithm ordering) {
     /**
      * @brief Constructs the reference sequence paths for a given flower.
      *
@@ -1234,7 +1231,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     int64_t badAdjacenciesAfterGreedy = 0, badAdjacenciesAfterGreedySampling = 0, badAdjacenciesAfterNudging = 0;
     int64_t nudgePermutations = 100;
     if (ordering == ORDERING_MEDIAN) {
-        makeReferenceByMedian(flower, endsToNodes, nodeNumber, eventWeighting, medianSizeScale, ref);
+        makeReferenceByMedian(flower, endsToNodes, nodeNumber, eventWeighting, ref);
     } else {
         void *zArgs[2] = { &theta, eventWeighting };
         refAdjList *aL = calculateZ(flower, endsToNodes, nodeNumber, maxWalkForCalculatingZ, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs);
@@ -1417,8 +1414,6 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
         }
         free(orderingString);
     }
-    double medianSizeScale = cactusParams_has(params, 2, "reference", "medianSizeScale") ?
-            cactusParams_get_float(params, 2, "reference", "medianSizeScale") : 0.0;
 
     /*st_logDebug("The reference event string: %s\n", referenceEventString);
     st_logDebug("The theta parameter has been set to %lf\n", theta);
@@ -1470,7 +1465,7 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
                               phi, maxWalkForCalculatingZ, ignoreUnalignedGaps, wiggle, numberOfNsForScaffoldGap,
                               minNumberOfSequencesToSupportAdjacency, makeScaffolds,
                               minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
-                              ordering, medianSizeScale);
+                              ordering);
         cactusDisk_popNameInterval(cactusDisk);
     }
     free(nameOffsets);
