@@ -17,8 +17,9 @@ from operator import itemgetter
 
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.pipeline.cactus_workflow import cactus_cons_with_resources
-from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_ancestor_scaled_tree
+from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_alignment_trees, get_cons_genome_order
 from cactus.progressive.cactus_progressive import export_hal
+from cactus.paf.local_alignment import prepare_cons_inputs
 from cactus.shared.common import makeURL, catFiles, resolve_pangenome_name
 from cactus.shared.common import RAW_VG_SUFFIX
 from cactus.shared.common import enableDumpStack
@@ -46,7 +47,6 @@ from toil.statsAndLogging import set_logging_from_options
 from cactus.shared.common import cactus_cpu_count
 from cactus.progressive.cactus_prepare import human2bytesN
 
-from sonLib.nxnewick import NXNewick
 from sonLib.bioio import getTempDirectory, getTempFile
 
 # How much bigger a PAF gets when it is unzipped.  Measured over the 576 VGP 577-way
@@ -541,27 +541,20 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
         paf_id = paf_filter_job.rv()
 
     # apply tree scaling to reflect branch scaling and/or uncertainty in ancestor placement/sequences
-    scaled_tree = mc_tree
-    # ancestral reconstruction (bases and adjacencies) takes --branchScale but not the upweighting,
-    # which is for alignment sensitivity only
-    reconstruction_tree = mc_tree if branch_scale == 1.0 else \
-        get_ancestor_scaled_tree(mc_tree, root_name, None, branch_scale=branch_scale)
-    findRequiredNode(config_wrapper.xmlRoot, 'reference').set('reconstructionTree', NXNewick().writeString(reconstruction_tree))
-    upweight_ancestors = getOptionalAttrib(config_wrapper.xmlRoot.find('constants').find('divergences'),
-                                           'upweightAncestorDistances', typeFn=bool, default=False)
-    if branch_scale != 1.0 or upweight_ancestors:
-        max_div = float(config_wrapper.xmlRoot.find('constants').find('divergences').attrib['five'])
-        scaled_tree = get_ancestor_scaled_tree(mc_tree, root_name, max_div,
-                                               branch_scale=branch_scale,
-                                               upweight_ancestors=upweight_ancestors)
+    scaled_tree = get_alignment_trees(mc_tree, config_wrapper.xmlRoot, branch_scale=branch_scale)
 
     # get the spanning tree (which is what consolidated wants)
     spanning_tree = get_spanning_subtree(scaled_tree, root_name, config_wrapper, og_map)
 
+    # order the sequences and trim the outgroups (if <blast trimOutgroups>) as cactus does.  A pangenome keeps its order
+    genome_order = None if is_pangenome else get_cons_genome_order(mc_tree, root_name, config_wrapper, og_map)
+    inputs_job = head_job.addFollowOnJobFn(prepare_cons_inputs, new_seq_id_map, paf_id, genome_order,
+                                           og_map.get(root_name, []), config_wrapper.xmlRoot, walltime=cactus_walltime())
+
     # run consolidated
-    cons_job = head_job.addFollowOnJobFn(cactus_cons_with_resources, spanning_tree, root_name, config_wrapper.xmlRoot, new_seq_id_map, og_map, paf_id,
-                                         cons_cores = cons_cores, cons_memory=cons_memory, chrom_name=chrom_name,
-                                         cons_retain_pages=cons_retain_pages, walltime=cactus_walltime())
+    cons_job = inputs_job.addFollowOnJobFn(cactus_cons_with_resources, spanning_tree, root_name, config_wrapper.xmlRoot, inputs_job.rv(0), og_map,
+                                           inputs_job.rv(1), cons_cores = cons_cores, cons_memory=cons_memory, chrom_name=chrom_name,
+                                           cons_retain_pages=cons_retain_pages, walltime=cactus_walltime())
     results = {root_name : (cons_job.rv(1), cons_job.rv(2))}
 
     # get the immediate subtree (which is all export_hal can use)
@@ -579,7 +572,7 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
                                         walltime=cactus_walltime())
 
     # clean out some of the  intermediate jobstore files
-    hal_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[new_seq_id_map, cons_job.rv(4)], file_ids=[paf_id], walltime=cactus_walltime())
+    hal_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[new_seq_id_map, cons_job.rv(4)], file_ids=[paf_id, inputs_job.rv(1)], walltime=cactus_walltime())
 
     # optionally create the VG
     if doVG or doGFA:

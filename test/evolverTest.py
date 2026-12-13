@@ -1963,6 +1963,40 @@ class TestCase(unittest.TestCase):
         self._check_stats(self._out_hal("docker"), delta_pct=2.5, subset=['simMouse_chr6', 'simRat_chr6', 'Anc0'])
         self._check_coverage(self._out_hal("docker"), delta_pct=0.20, subset=['simMouse_chr6', 'simRat_chr6', 'Anc0'], columns=1)
 
+    def testEvolverDecomposedMatchesWholeLocal(self):
+        """ cactus-prepare's plan (cactus-blast and cactus-align one ancestor at a time) makes the same ancestors as
+        one cactus run: the same outgroups, trimmed alike (<blast trimOutgroups>), with the branches to them scaled
+        alike (--branchScale, and the upweighting of ancestors) """
+        whole, steps = 'whole', 'steps'
+        seq_file = './examples/evolverMammals.txt'
+        common = ['--branchScale', '1.5']
+        subprocess.check_call(['cactus', self._job_store(whole), seq_file, self._out_hal(whole), '--binariesMode', 'local',
+                               '--workDir', self.tempDir] + common)
+        out_dir = os.path.join(self.tempDir, 'output-steps')
+        script_file = os.path.join(self.tempDir, 'steps.sh')
+        with open(script_file, 'w') as script:
+            subprocess.check_call(['cactus-prepare', seq_file, '--outDir', out_dir,
+                                   '--outSeqFile', os.path.join(out_dir, 'evolverMammals.txt'), '--outHal', self._out_hal(steps),
+                                   '--jobStore', self._job_store(steps), '--script', '--noValidate',
+                                   '--cactusOptions', '--binariesMode local'] + common, stdout=script)
+        subprocess.check_call(['bash', script_file])
+
+        def genomes(hal_path):
+            return popenCatch('halStats --genomes {}'.format(hal_path)).split()
+
+        def sequence(hal_path, genome):
+            fa_path = os.path.join(self.tempDir, '{}.{}.fa'.format(os.path.basename(hal_path), genome))
+            subprocess.check_call(['hal2fasta', hal_path, genome, '--outFaPath', fa_path])
+            with open(fa_path) as fa_file:
+                return fa_file.read()
+
+        self.assertEqual(genomes(self._out_hal(whole)), genomes(self._out_hal(steps)))
+        ancestors = [g for g in genomes(self._out_hal(whole)) if not g.startswith('sim')]
+        self.assertEqual(len(ancestors), 4)
+        differing = [genome for genome in genomes(self._out_hal(whole))
+                     if sequence(self._out_hal(whole), genome) != sequence(self._out_hal(steps), genome)]
+        self.assertEqual(differing, [], 'genomes that differ between cactus and cactus-prepare\'s steps')
+
     def testEvolverPrepareNoOutgroupLocal(self):
 
         # run cactus step by step via the plan made by cactus-prepare
