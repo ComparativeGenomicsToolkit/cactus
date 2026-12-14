@@ -141,6 +141,32 @@ def cactus_slurm_max_memory(options):
     # node's full RealMemory can otherwise sit pending forever.
     return int(max_mb * 1024 * 1024 * 0.95)
 
+def cactus_slurm_max_cores(options):
+    """ The most CPUs of any node a job could be scheduled onto on the Slurm cluster, or None if it can't be
+    determined: the cores analogue of cactus_slurm_max_memory(), narrowed to the --slurmPartition partition
+    when there is one.  A job that asks for more CPUs than every node has cannot be submitted at all.  sinfo
+    writes a partition whose nodes differ as 256+, the fewest of them, which is taken as is """
+    try:
+        from toil.batchSystems.slurm import SlurmBatchSystem
+        partitions = SlurmBatchSystem.PartitionSet().all_partitions
+    except Exception as e:
+        logger.warning('Unable to query Slurm for node CPUs ({}); not clamping job cores'.format(e))
+        return None
+    partition_max_cpus = {}
+    for partition in partitions or []:
+        try:
+            cpus = int(str(partition.cpus).rstrip('+'))
+        except (ValueError, TypeError):
+            continue
+        if cpus > 0:
+            partition_max_cpus[partition.partition_name] = max(partition_max_cpus.get(partition.partition_name, 0), cpus)
+    if not partition_max_cpus:
+        return None
+    target_partition = getattr(options, 'slurm_partition', None)
+    if target_partition and target_partition in partition_max_cpus:
+        return partition_max_cpus[target_partition]
+    return max(partition_max_cpus.values())
+
 def cactus_slurm_max_walltime(options):
     """ Query the Slurm cluster for the longest walltime any reachable partition will accept,
     in seconds, or None if it can't be determined (or if some partition takes unlimited jobs).
@@ -244,6 +270,16 @@ def cactus_override_toil_options(options):
             max_mem = min(max_mem, slurm_max_mem)
     os.environ['CACTUS_MAX_MEMORY'] = str(max_mem)
     os.environ['CACTUS_DEFAULT_MEMORY'] = str(human2bytes(str(options.defaultMemory)) if options.defaultMemory else 2**31)
+    # and the most cores, for the jobs that size their cores to the work rather than to an option (the batched
+    # minigraph mapping): --maxCores, the machine on single_machine, the biggest node on Slurm
+    max_cores = int(options.maxCores) if options.maxCores else sys.maxsize
+    if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+        max_cores = min(max_cores, cactus_cpu_count())
+    elif options.batchSystem.lower() == 'slurm':
+        slurm_max_cores = cactus_slurm_max_cores(options)
+        if slurm_max_cores:
+            max_cores = min(max_cores, slurm_max_cores)
+    os.environ['CACTUS_MAX_CORES'] = str(max_cores)
 
     # store the walltime knobs here so cactus_walltime() can get at them without carrying
     # options around, and so they propagate to workers just like the memory limits above
