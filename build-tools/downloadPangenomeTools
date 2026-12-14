@@ -143,8 +143,7 @@ pushd minigraph
 # rearrangement (off by default in minigraph; cactus's config turns it on for mapping).
 # xggs-speedup: graph generation indexes the parts of the graph that no input file changes only once,
 # and runs graph chaining's DP in parallel with the same result.  Opt-in --ggs-pieces maps a long
-# contig as pieces, in parallel, cut at anchors unique in the graph (cactus's config turns it on);
-# opt-in --ggs-skip leaves BED intervals of the reference out (not used by cactus).
+# contig as pieces, in parallel, cut at anchors unique in the graph (cactus's config turns it on).
 # xggs-pr: the same graphs as xggs-speedup, in less time: the unchanged index kept between input files,
 # a contig's pieces mapped with a shared pool of threads, a faster GWFA and shortest-k, and the long
 # base alignments split across threads, longest gaps first and wide wavefronts in parallel.  With no
@@ -152,9 +151,8 @@ pushd minigraph
 # third of the time on a chromosome.  Opt-in flags, off by default: --q-anchor-max (a minimizer whose
 # query copies x graph copies exceed NUM counts as repetitive) and --wfa-n-run (an anchor gap across a
 # long run of N in the target: left unaligned in mapping; in graph generation aligned without the run
-# where the rest is similar enough, left unaligned otherwise), both of which cactus's config turns on,
-# and --gdp-first and --gdp-lag-first (other orders of the GWFA searches), which it does not.
-git checkout 4301460cff643ebbfeaba0b7170dac337bab247c
+# where the rest is similar enough, left unaligned otherwise), both of which cactus's config turns on.
+git checkout ffdab9c179fd7063ce82a071f5f618a04834e927
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
