@@ -7,7 +7,7 @@
             by the rest of cactus)
 
 """
-import os, sys, re
+import os, sys, re, math
 import gzip
 from argparse import ArgumentParser
 import xml.etree.ElementTree as ET
@@ -1126,8 +1126,8 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # per-chromosome pass (batch) is grouped: there every job loads and indexes the same whole-genome
     # graph to map a few contigs on mostly idle cores
     batch_jobs = {}
-    batch_bytes, batch_cores = minigraph_map_batch_config(config.xmlRoot, mg_cores)
-    if batch_bytes > 0 and options.batch:
+    batch_bytes, batch_cores = minigraph_map_batch_config(config.xmlRoot, mg_cores) if options.batch else (0, 1)
+    if batch_bytes > 0:
         # Toil refuses a job that asks for more than --maxCores or --maxDisk, on any batch system
         if options.maxCores:
             batch_cores = min(batch_cores, int(options.maxCores))
@@ -1464,21 +1464,26 @@ MINIGRAPH_MAP_BATCH_MAX_GENOMES = 500
 
 def minigraph_map_batch_config(config_node, default_cores=1):
     """ (<graphmap minigraphMapBatchBytes>, <graphmap minigraphMapBatchCores>): the most bytes of fasta per batched
-    minigraph call, 0 for none, and its cores, default_cores without the attribute.  Either may be written as a
-    float (4e9).  A value that is not a number, or is out of range, raises: called up front by the commands that
-    can batch, so that a typo fails at once rather than after the construction before the mapping """
+    minigraph call, 0 for none, and its cores, default_cores (at least 1) without the attribute.  The bytes may be
+    written as a float (4e9) and are taken in whole bytes; the cores must be a whole number.  Anything else raises,
+    whether or not batching is on: called up front by the commands that can batch, so that a typo fails at once
+    rather than after the construction before the mapping.  Both are checked whatever default_cores is, so the
+    mapping, which passes the cores it maps a genome with, can only raise where that check did """
     graphmap_node = findRequiredNode(config_node, "graphmap")
-    values = []
-    for name, default, low in (('minigraphMapBatchBytes', 0, 0), ('minigraphMapBatchCores', default_cores, 1)):
-        text = getOptionalAttrib(graphmap_node, name, typeFn=str, default=str(default))
+    def parse(name, default, ok, what):
+        text = getOptionalAttrib(graphmap_node, name, typeFn=str, default=None)
+        if text is None:
+            return default
         try:
-            value = int(float(text))
-        except (ValueError, OverflowError):
-            value = None
-        if value is None or value < low:
-            raise RuntimeError('<graphmap {}> must be a number >= {}, not "{}"'.format(name, low, text))
-        values.append(value)
-    return tuple(values)
+            value = float(text)
+        except ValueError:
+            value = math.nan
+        if not (math.isfinite(value) and ok(value)):
+            raise RuntimeError('<graphmap {}> must be {}, not "{}"'.format(name, what, text))
+        return int(value)
+    return (parse('minigraphMapBatchBytes', 0, lambda v: v == 0 or v >= 1, 'a number of bytes, 0 or at least 1'),
+            parse('minigraphMapBatchCores', max(1, int(default_cores)), lambda v: v >= 1 and v == int(v),
+                  'a whole number of cores, at least 1'))
 
 def minigraph_map_batch_memory(gfa_bytes, fa_sizes, cores):
     """ memory for a minigraph_map_batch() job: the graph and its index, which every job pays once, and the
