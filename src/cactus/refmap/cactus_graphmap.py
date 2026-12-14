@@ -1112,6 +1112,13 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     if getattr(options, 'mgSplit', False) and not options.batch:
         gfa_coefficient = 8
         fa_coefficient = 20
+    def one_genome_memory(fa_size):
+        """ the memory of a minigraph_map_one() job, before cactus_clamp_memory() """
+        mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
+        if options.batch:
+            # the memory heuristc seems to drastically underestimate some chromosomes in batch mode...
+            return 2 * mem
+        return max(mem, min_unbatched_gfa_coefficient*gfa_id.size)
 
     # every genome whose contigs can name a step in the GAF's paths, which is more than the
     # genomes being mapped: --refFromGFA takes the reference out of the sequence map
@@ -1135,7 +1142,12 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
             batch_cores = min(batch_cores, int(options.maxCores))
         if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
             batch_cores = min(batch_cores, cactus_cpu_count())
-        batch_cores = max(1, min(batch_cores, int(os.environ.get('CACTUS_MAX_CORES', sys.maxsize))))
+        max_cores = int(os.environ.get('CACTUS_MAX_CORES', sys.maxsize))
+        if max_cores >= 2**20:
+            # no limit known (another batch system, without --maxCores): no more cores than the one-genome jobs
+            # a batch stands in for, which ask for mg_cores
+            max_cores = mg_cores
+        batch_cores = max(1, min(batch_cores, max_cores))
         max_disk = int(options.maxDisk) if getattr(options, 'maxDisk', None) else sys.maxsize
         # the most memory a job may ask for (cactus_clamp_memory)
         max_memory = int(os.environ.get('CACTUS_MAX_MEMORY', sys.maxsize))
@@ -1146,18 +1158,22 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
             fa_sizes = [fasta_raw_size(fa_id) for fa_id in fa_ids]
             fa_bytes = sum(fa_sizes)
             batch_name = '{}.batch{}of{}'.format(options.mg_chrom_name, i + 1, len(batches))
-            # a batch the run may not ask enough memory for maps fewer genomes at once, on fewer cores
-            cores = minigraph_map_batch_fit_cores(gfa_id.size, fa_sizes, batch_cores, max_memory)
+            # a batch the run may not ask enough memory for maps fewer genomes at once, on fewer cores.  with no
+            # limit known (another batch system, without --maxMemory), no more than the biggest of the one-genome
+            # jobs it stands in for would ask
+            batch_max_memory = max_memory if max_memory < sys.maxsize else max(one_genome_memory(s) for s in fa_sizes)
+            cores = minigraph_map_batch_fit_cores(gfa_id.size, fa_sizes, batch_cores, batch_max_memory)
             if cores == 0:
                 RealtimeLogger.info('{} would need {} bytes of memory even on one core, more than a job may ask for ({}): '
                                     'its {} genomes are mapped one per job instead'.format(
-                                        batch_name, minigraph_map_batch_memory(gfa_id.size, fa_sizes, 1), max_memory, len(batch)))
+                                        batch_name, minigraph_map_batch_memory(gfa_id.size, fa_sizes, 1), batch_max_memory,
+                                        len(batch)))
                 continue
             if cores < batch_cores:
                 RealtimeLogger.info('{} maps on {} cores rather than {}, which would need {} bytes of memory: more than a '
                                     'job may ask for ({})'.format(batch_name, cores, batch_cores,
                                                                  minigraph_map_batch_memory(gfa_id.size, fa_sizes, batch_cores),
-                                                                 max_memory))
+                                                                 batch_max_memory))
             batch_job = top_job.addChildJobFn(minigraph_map_batch, config, batch_name, batch, fa_ids, gfa_id, scores_id=scores_id,
                                               gaf_only=gaf_only, reference=reference,
                                               cores=cores,
@@ -1180,13 +1196,9 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
             continue
         # the fasta's size uncompressed: a pangenome's are bgzipped
         fa_size = fasta_raw_size(fa_id)
-        mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
-        if not options.batch:
-            mem = max(mem, min_unbatched_gfa_coefficient*gfa_id.size)
+        mem = one_genome_memory(fa_size)
         event_name = event
         if options.batch:
-            # the memory heuristc seems to drastically underestimate some chromosomes in batch mode...
-            mem *= 2
             event_name = '{}.{}'.format(event, options.mg_chrom_name)
         if in_gaf_map and event in in_gaf_map:
             # no minigraph: gaf2unstable/gaffilter/gaf2paf against the new graph is the whole job.
