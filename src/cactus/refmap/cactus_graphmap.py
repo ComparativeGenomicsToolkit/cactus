@@ -1459,7 +1459,7 @@ MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
 
 # the most genomes in one minigraph_map_batch() call, whatever their bytes: the job reads each genome's fasta and
 # writes three files for each, none of which the walltime estimate counts.  It only binds on the smallest
-# chromosomes (all of chrM is a few MB), which it cuts into even batches like any other
+# chromosomes (all of chrM is a few MB), which minigraph_map_batches() shares out like any other
 MINIGRAPH_MAP_BATCH_MAX_GENOMES = 500
 
 def minigraph_map_batch_config(config_node, default_cores=1):
@@ -1500,28 +1500,41 @@ def minigraph_map_batches(sizes, batch_bytes, max_genomes=MINIGRAPH_MAP_BATCH_MA
     """ the genomes of sizes, [(event, fasta bytes)] in mapping order, cut into consecutive batches of
     about equal bytes and at most batch_bytes and max_genomes each (a genome bigger than batch_bytes is a
     batch of its own).  Depends on nothing but the sizes and their order """
-    total = sum(size for _, size in sizes)
     if not sizes:
         return []
-    n = max(1, -(-total // batch_bytes), -(-len(sizes) // max_genomes))
-    target = total / n
-    batches, batch, batch_size = [], [], 0
-    for event, size in sizes:
+    total = sum(size for _, size in sizes)
+    # the batches share out the bytes, or the genomes when there are no bytes
+    weights = [size for _, size in sizes] if total > 0 else [1] * len(sizes)
+    left_bytes, left_weight = total, sum(weights)
+    batches, batch = [], []
+    for i, ((event, size), weight) in enumerate(zip(sizes, weights)):
         # start a new batch when this genome would take the current one past either cap, or more than half
-        # of it past the even share
-        if batch and (batch_size + size > batch_bytes or len(batch) >= max_genomes or batch_size + size / 2 > target):
+        # of it past the batch's share
+        if batch and (batch_size + size > batch_bytes or len(batch) >= max_genomes or batch_weight + weight / 2 > share):
             batches.append(batch)
-            batch, batch_size = [], 0
+            left_bytes -= batch_size
+            left_weight -= batch_weight
+            batch = []
+        if not batch:
+            # a batch's share is an even share of what the batches before it left, among the fewest batches
+            # the caps allow for it.  One share of the whole, cut after cut, piles the cuts' remainders up into
+            # a small extra batch at the end (31 genomes of 100 MB at 1.4e9 were 10, 10, 10 and 1 genomes; now
+            # 10, 11 and 10), as would boundaries at multiples of that share once a genome over the byte cap
+            # has jumped past several of them
+            n = max(1, -(-left_bytes // batch_bytes), -(-(len(sizes) - i) // max_genomes))
+            share = left_weight / n
+            batch_size, batch_weight = 0, 0
         batch.append(event)
         batch_size += size
+        batch_weight += weight
     batches.append(batch)
     return batches
 
 class EventSplitWriter:
-    """ the per-genome files a batch's output is split into, with only one of them open at a time: a batch
-    can hold more genomes than a job may have files open (1024 by default on Linux; chrM is one batch of
-    every genome of the run).  Each file is made empty up front, so a genome without lines still gets one,
-    and lines are appended to it, so a genome whose lines are not contiguous still gets all of them """
+    """ the per-genome files a batch's output is split into, with only one of them open at a time, so that a
+    batch's genomes (up to MINIGRAPH_MAP_BATCH_MAX_GENOMES) never meet the limit on a job's open files (1024 by
+    default on Linux).  Each file is made empty up front, so a genome without lines still gets one, and lines
+    are appended to it, so a genome whose lines are not contiguous still gets all of them """
     def __init__(self, out_paths):
         self.out_paths = out_paths
         for path in out_paths.values():
