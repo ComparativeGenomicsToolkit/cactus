@@ -1483,13 +1483,36 @@ def minigraph_map_batches(sizes, batch_bytes):
     batches.append(batch)
     return batches
 
+class EventSplitWriter:
+    """ the per-genome files a batch's output is split into, with only one of them open at a time: a batch
+    can hold more genomes than a job may have files open (1024 by default on Linux; chrM is one batch of
+    every genome of the run).  Each file is made empty up front, so a genome without lines still gets one,
+    and lines are appended to it, so a genome whose lines are not contiguous still gets all of them """
+    def __init__(self, out_paths):
+        self.out_paths = out_paths
+        for path in out_paths.values():
+            open(path, 'w').close()
+        self.event, self.file = None, None
+
+    def write(self, event, text):
+        if event != self.event:
+            self.close()
+            self.file = open(self.out_paths[event], 'a')
+            self.event = event
+        self.file.write(text)
+
+    def close(self):
+        if self.file:
+            self.file.close()
+        self.event, self.file = None, None
+
 def split_lines_by_event(in_path, prefixes, out_paths, ordered=True, counts=None):
     """ write each line of in_path to out_paths[event], event the one prefixes (id=EVENT| -> EVENT) gives
     its first field (a cactus-named query).  ordered checks that each event's lines are contiguous and
     the events in the order of out_paths, as a GAF or PAF of a batch must have them.  counts, if given,
     gets each event's number of lines """
     order = {event: i for i, event in enumerate(out_paths)}
-    out_files = {event: open(path, 'w') for event, path in out_paths.items()}
+    out_files = EventSplitWriter(out_paths)
     last = -1
     try:
         with open(in_path, 'r') as in_file:
@@ -1502,12 +1525,11 @@ def split_lines_by_event(in_path, prefixes, out_paths, ordered=True, counts=None
                     if order[event] < last:
                         raise RuntimeError('{}: {} comes back after the next genome started'.format(in_path, event))
                     last = order[event]
-                out_files[event].write(line)
+                out_files.write(event, line)
                 if counts is not None:
                     counts[event] = counts.get(event, 0) + 1
     finally:
-        for out_file in out_files.values():
-            out_file.close()
+        out_files.close()
 
 def rebase_junction_rows(in_path, prefixes, out_paths, offsets):
     """ split gaffilter's junction log for a batch into one per genome, as gaffilter writes it for that
@@ -1515,7 +1537,7 @@ def rebase_junction_rows(in_path, prefixes, out_paths, offsets):
     its own order; what differs are the record indices (p_idx, q_idx and the one in a trim:IDX: act),
     which count the batch's GAF: offsets gives the batch index of each genome's first record """
     col = {name: i for i, name in enumerate(JUNCTION_COLUMNS)}
-    out_files = {event: open(path, 'w') for event, path in out_paths.items()}
+    out_files = EventSplitWriter(out_paths)
     try:
         with open(in_path, 'r') as in_file:
             for line in in_file:
@@ -1532,10 +1554,9 @@ def rebase_junction_rows(in_path, prefixes, out_paths, offsets):
                     parts = act.split(':')
                     parts[1] = str(int(parts[1]) - off)
                     toks[col['act']] = ':'.join(parts)
-                out_files[event].write('\t'.join(toks) + '\n')
+                out_files.write(event, '\t'.join(toks) + '\n')
     finally:
-        for out_file in out_files.values():
-            out_file.close()
+        out_files.close()
 
 def minigraph_map_batch(job, config, name, events, fa_file_ids, gfa_file_id, scores_id=None, gaf_only=False, reference=None):
     """ map a batch of genomes with one minigraph call over their fastas, concatenated in the given order,
