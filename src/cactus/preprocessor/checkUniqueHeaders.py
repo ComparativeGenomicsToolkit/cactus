@@ -53,10 +53,11 @@ def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False
         SeqIO.write(seq_record, outputFile, 'fasta')
 
     
-def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, bgzip=False):
+def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, bgzip=False, keep_headers=False):
     """ input must be map of event -> fasta id.  the fastas are sanitized by child jobs of up to
     SANITIZE_BATCH_BYTES of input each.  with bgzip, they are written bgzipped (as FastaFileIDs that carry
-    their size uncompressed), for a pipeline whose every reader of them takes gzip """
+    their size uncompressed), for a pipeline whose every reader of them takes gzip.  with keep_headers, the
+    headers are checked but left as they are (cactus_sanitizeFastaHeaders -k) """
     out_fasta_id_map = {}
     events = list(fasta_id_map.keys())
     for batch in batch_by_size(events, [fasta_id_map[event].size for event in events], SANITIZE_BATCH_BYTES):
@@ -67,7 +68,7 @@ def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, b
         # with bgzip, it is then compressed, up to 4x the input when that was gzipped.
         # the fastas are done one at a time, so memory is for the biggest
         bgzip_secs = 4 * batch_bytes / FASTA_BGZIP_BYTES_PER_SEC if bgzip else 0
-        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats, bgzip,
+        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats, bgzip, keep_headers,
                                       memory=cactus_clamp_memory(max(fasta_id.size for fasta_id in batch_id_map.values()) * 4),
                                       disk=batch_bytes*7,
                                       walltime=cactus_walltime(SANITIZE_SECS_PER_GB * batch_bytes / 1e9 + bgzip_secs,
@@ -76,13 +77,13 @@ def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, b
             out_fasta_id_map[event] = batch_job.rv(event)
     return out_fasta_id_map
 
-def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats, bgzip=False):
+def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats, bgzip=False, keep_headers=False):
     """ sanitize_fasta_header on each fasta of a map of event -> fasta id, returning the same map to the
     sanitized fastas """
-    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip)
+    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip, keep_headers)
             for event, fasta_id in fasta_id_map.items()}
 
-def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=False):
+def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=False, keep_headers=False):
     """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary (or bgzip it, with bgzip:
     see sanitize_fasta_headers).
     This doesn't do the full check above (though it could), but will catch serious errors as well as
@@ -103,7 +104,7 @@ def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=Fals
     with open(in_fa_path, 'rb') as in_fa_file:
         # https://stackoverflow.com/questions/3703276/how-to-tell-if-a-file-is-gzip-compressed
         is_gzipped = in_fa_file.read(2) == b'\x1f\x8b'
-    pg_opts = ['-p'] if pangenome else []
+    pg_opts = (['-p'] if pangenome else []) + (['-k'] if keep_headers else [])
     if is_gzipped:
         cmd = [['gzip', '-dc', in_fa_path], ['cactus_sanitizeFastaHeaders', '-', event] + pg_opts]
     else:
