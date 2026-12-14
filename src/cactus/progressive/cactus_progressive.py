@@ -25,8 +25,6 @@ from toil.realtimeLogger import RealtimeLogger
 from toil.job import Job
 from toil.common import Toil
 
-from cactus.shared.common import getOptionalAttrib
-from cactus.shared.common import findRequiredNode
 from cactus.shared.common import makeURL
 from cactus.shared.common import catFiles
 from cactus.shared.common import cactus_call
@@ -38,13 +36,13 @@ from cactus.shared.common import write_s3
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import clean_jobstore_files
 from cactus.pipeline.cactus_workflow import cactus_cons_with_resources
-from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_ancestor_scaled_tree
+from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_alignment_trees, get_cons_genome_order
 from cactus.preprocessor.cactus_preprocessor import CactusPreprocessor
 from cactus.preprocessor.dnabrnnMasking import loadDnaBrnnModel
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.checkPreprocessedSequence import preprocessed_fasta_id
 from cactus.hal.cactus_validate import fail_hal_validation, validate_hal_export
-from cactus.paf.local_alignment import make_paf_alignments, trim_unaligned_sequences
+from cactus.paf.local_alignment import make_paf_alignments, prepare_cons_inputs
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.shared.common import setupBinaries, importSingularityImage
@@ -181,13 +179,9 @@ def progressive_schedule(job, options, config_node, seq_id_map, tree, og_map, ro
 def progressive_step(job, options, config_node, seq_id_map, tree, og_map, event):
     ''' run the blast -> consolidated workflow on an event'''
 
-    # get our subtree (just ingroups and outgroups)
-    subtree = get_subtree(tree, event, ConfigWrapper(config_node), og_map)
-
-    # get our events
-    subtree_eventmap = {}
-    for leaf in subtree.getLeaves():
-        subtree_eventmap[subtree.getName(leaf)] = seq_id_map[subtree.getName(leaf)]
+    # get our events (just ingroups and outgroups), in the order cactus_consolidated is to have them
+    genome_order = get_cons_genome_order(tree, event, ConfigWrapper(config_node), og_map)
+    subtree_eventmap = {genome : seq_id_map[genome] for genome in genome_order}
 
     # to be consistent with pre-refactor (and work with updating tests), we include the root when its id is input
     if event in seq_id_map and seq_id_map[event]:
@@ -200,35 +194,15 @@ def progressive_step(job, options, config_node, seq_id_map, tree, og_map, event)
     paf_job = job.addChildJobFn(make_paf_alignments, NXNewick().writeString(spanning_tree),
                                 subtree_eventmap, event, config_node, walltime=cactus_walltime()).encapsulate()
 
-    outgroups = og_map[event] if event in og_map else []
-    # trim the outgroups
-    if outgroups and int(config_node.find("blast").attrib["trimOutgroups"]):  # Trim the outgroup sequences
-        trim_sequences = paf_job.addChildJobFn(trim_unaligned_sequences,
-                                               [subtree_eventmap[i] for i in outgroups], paf_job.rv(), config_node,
-                                               walltime=cactus_walltime())
-        cons_job = paf_job.addFollowOnJobFn(progressive_step_2, trim_sequences.rv(), options, config_node, subtree_eventmap,
-                                            spanning_tree, og_map, event, walltime=cactus_walltime())
-        
-    else:  # Without outgroup trimming (or if there are no outgroups to trim)
-        cons_job = paf_job.addChildJobFn(cactus_cons_with_resources, spanning_tree, event, config_node, subtree_eventmap,
-                                         og_map, paf_job.rv(), cons_cores=options.consCores, cons_memory=options.consMemory, cons_retain_pages=getattr(options, 'consRetainPages', None),
-                                         intermediate_results_url=options.intermediateResultsUrl, walltime=cactus_walltime())
+    # order the sequences and trim the outgroups (if <blast trimOutgroups>)
+    inputs_job = paf_job.addFollowOnJobFn(prepare_cons_inputs, subtree_eventmap, paf_job.rv(), genome_order,
+                                          og_map.get(event, []), config_node, walltime=cactus_walltime())
+    cons_job = inputs_job.addFollowOnJobFn(cactus_cons_with_resources, spanning_tree, event, config_node, inputs_job.rv(0),
+                                           og_map, inputs_job.rv(1), cons_cores=options.consCores, cons_memory=options.consMemory, cons_retain_pages=getattr(options, 'consRetainPages', None),
+                                           intermediate_results_url=options.intermediateResultsUrl, walltime=cactus_walltime())
     # erase the paf since its now longer needed
     cons_job.addFollowOnJobFn(clean_jobstore_files, file_ids=[paf_job.rv()], walltime=cactus_walltime())
     return cons_job.rv()
-
-
-def progressive_step_2(job, trimmed_outgroups_and_alignments, options, config_node, subtree_eventmap,
-                       spanning_tree, og_map, event):
-    trimmed_outgroup_seqs, pafs = trimmed_outgroups_and_alignments  # unpack the pafs and outgroup sequences
-    # set the outgroup seqs
-    for outgroup, sequence in zip(og_map[event] if event in og_map else [], trimmed_outgroup_seqs):
-        subtree_eventmap[outgroup] = sequence
-
-    # now do consolidated
-    return job.addChildJobFn(cactus_cons_with_resources, spanning_tree, event, config_node, subtree_eventmap, og_map,
-                             pafs, cons_cores=options.consCores, cons_memory=options.consMemory, cons_retain_pages=getattr(options, 'consRetainPages', None),
-                             intermediate_results_url=options.intermediateResultsUrl, walltime=cactus_walltime()).rv()
 
 
 def export_hal(job, mc_tree, config_node, seq_id_map, og_map, results, event=None, cacheBytes=None,
@@ -370,19 +344,7 @@ def progressive_workflow(job, options, config_node, mc_tree, og_map, input_seq_i
     root_event = options.root if options.root else mc_tree.getRootName()
 
     # apply tree scaling to reflect branch scaling and/or uncertainty in ancestor placement/sequences
-    scaled_tree = mc_tree
-    # ancestral reconstruction (bases and adjacencies) takes --branchScale but not the upweighting,
-    # which is for alignment sensitivity only
-    reconstruction_tree = mc_tree if options.branchScale == 1.0 else \
-        get_ancestor_scaled_tree(mc_tree, root_event, None, branch_scale=options.branchScale)
-    findRequiredNode(config_node, 'reference').set('reconstructionTree', NXNewick().writeString(reconstruction_tree))
-    upweight_ancestors = getOptionalAttrib(config_node.find('constants').find('divergences'),
-                                           'upweightAncestorDistances', typeFn=bool, default=False)
-    if options.branchScale != 1.0 or upweight_ancestors:
-        max_div = float(config_node.find('constants').find('divergences').attrib['five'])
-        scaled_tree = get_ancestor_scaled_tree(mc_tree, root_event, max_div,
-                                               branch_scale=options.branchScale,
-                                               upweight_ancestors=upweight_ancestors)
+    scaled_tree = get_alignment_trees(mc_tree, config_node, branch_scale=options.branchScale)
     # progressive_schedule builds one job per ancestor, and the get_subtree() it does for each
     # is O(tree size): 31 ms per ancestor measured on the 577-way's 1153-node tree, so ~18 s for
     # the whole of it, plus Toil writing out the 576 job descriptions.  Keying off the ancestor
