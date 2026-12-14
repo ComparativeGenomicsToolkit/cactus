@@ -2,11 +2,14 @@ import gzip
 import os
 import random
 import shutil
+import subprocess
 import tempfile
 import unittest
 
 from cactus.preprocessor.checkPreprocessedSequence import check_sequence_preserved
-from cactus.preprocessor.checkPreprocessedSequence import fasta_digest, hardmask_ok
+from cactus.preprocessor.checkPreprocessedSequence import fasta_digest, hardmask_ok, iter_fasta
+
+SANITIZER = shutil.which('cactus_sanitizeFastaHeaders')
 
 """Tests the guard that stops a preprocessor from quietly altering the sequence.
 
@@ -51,6 +54,22 @@ class TestCase(unittest.TestCase):
         return None
 
     # things the preprocessors are allowed to do
+
+    @unittest.skipIf(SANITIZER is None, 'cactus_sanitizeFastaHeaders not on PATH')
+    def testSanitizerKeepingHeaders(self):
+        """ cactus-preprocess runs cactus_sanitizeFastaHeaders -k: the headers as they were, the IUPAC codes made N
+        (case kept) as fold_ambiguity does """
+        records = [('chr1 a description', 'ACGTRYKMSWBDHVNUacgtrykmswbdhvnu'), ('chr2', ''), ('chr3', 'ACGTN')]
+        in_path = self.writeFasta('iupac.fa', records)
+        out_path = os.path.join(self.tempDir, 'iupac.out.fa')
+        with open(out_path, 'w') as out_file:
+            subprocess.check_call([SANITIZER, in_path, 'human', '-k'], stdout=out_file)
+        with open(out_path) as out_file:
+            out = out_file.read().split('\n')
+        # the empty sequence is dropped, as cactus drops it
+        self.assertEqual([line for line in out if line.startswith('>')], ['>chr1 a description', '>chr3'])
+        self.assertEqual(out[1], 'ACGTNNNNNNNNNNNNacgtnnnnnnnnnnnn')
+        self.assertEqual(list(iter_fasta(out_path)), list(iter_fasta(in_path, fold_ambiguity=True))[0::2])
 
     def testIdentical(self):
         self.assertIsNone(self.check('same.fa', self.records))

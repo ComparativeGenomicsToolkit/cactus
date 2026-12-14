@@ -39,7 +39,7 @@ from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
 
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
-from cactus.preprocessor.checkUniqueHeaders import checkUniqueHeaders
+from cactus.preprocessor.checkUniqueHeaders import checkUniqueHeaders, sanitize_fasta_headers
 from cactus.preprocessor.lastzRepeatMasking.cactus_lastzRepeatMask import LastzRepeatMaskJob
 from cactus.preprocessor.lastzRepeatMasking.cactus_lastzRepeatMask import RepeatMaskOptions
 from cactus.preprocessor.dnabrnnMasking import DnabrnnMaskJob, loadDnaBrnnModel
@@ -565,8 +565,13 @@ def stageWorkflow(outputSequenceDir, configNode, inputSequences, toil, restart=F
             toil.exportFile(seqID, makeURL(path))
 
 def unzip_then_pp(job, config_node, input_fa_paths, input_fa_ids, input_event_names, mask_file_path, mask_file_id, mask_file_action, min_length):
-    """ unzip then preprocess """
-    unzip_job = job.addChildJobFn(unzip_gzs, input_fa_paths, input_fa_ids, walltime=cactus_walltime())
+    """ unzip then preprocess.  The unzipping is cactus_sanitizeFastaHeaders, as in cactus, so that the bases
+    are preprocessed as cactus preprocesses them (IUPAC codes made N), but with the headers left as they are """
+    # with the headers kept, the sanitizer only uses the names in its messages
+    names = input_event_names if input_event_names and len(input_event_names) == len(input_fa_ids) else \
+        ['input{}'.format(i) for i in range(len(input_fa_ids))]
+    unzip_job = job.addChildJobFn(sanitize_fasta_headers, dict(zip(names, input_fa_ids)),
+                                  log_stats=False, keep_headers=True, walltime=cactus_walltime())
     if mask_file_id is not None:
         mask_unzip_job = unzip_job.addChildJobFn(unzip_gzs, [mask_file_path], [mask_file_id], walltime=cactus_walltime())
         # a PAF mask file gets one pafcoverage scan of the whole thing; the nearest measured
@@ -578,7 +583,7 @@ def unzip_then_pp(job, config_node, input_fa_paths, input_fa_ids, input_event_na
                                                       disk=mask_file_id.size*20,
                                                       walltime=cactus_walltime(MASK_FILE_SECS_PER_GB * mask_file_id.size / 1e9,
                                                                                io_bytes=4 * mask_file_id.size)).rv()
-    pp_job = unzip_job.addFollowOn(CactusPreprocessor([unzip_job.rv(i) for i in range(len(input_fa_ids))], config_node, eventNames=input_event_names))
+    pp_job = unzip_job.addFollowOn(CactusPreprocessor([unzip_job.rv(name) for name in names], config_node, eventNames=input_event_names))
     zip_job = pp_job.addFollowOnJobFn(zip_gzs, input_fa_paths,  pp_job.rv(), list_elems = [0], walltime=cactus_walltime())
     return zip_job.rv()
     

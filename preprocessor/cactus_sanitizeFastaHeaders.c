@@ -23,13 +23,15 @@
 #include "cactus.h"
 
 void usage() {
-    fprintf(stderr, "cactus_santizeFastaHeaders [fastaFile] [EVENT] (-p)\n");
+    fprintf(stderr, "cactus_santizeFastaHeaders [fastaFile] [EVENT] (-p) (-k)\n");
     fprintf(stderr, "-p: add pangenome-specific processing to strip everything before (up to) last occurrence of # (after any id=EVENT| prefix)\n");
+    fprintf(stderr, "-k: check the headers but write them out unchanged (the bases are still checked, and IUPAC codes still made N)\n");
 }
 
 static stSet* header_set = NULL;
 static bool strip_pounds = false;
 static bool convert_range = false;
+static bool keep_headers = false;
 static char mask_table[256];
 
 void init_mask_table() {
@@ -174,19 +176,21 @@ void addUniqueFastaPrefix(void* destination, const char *fastaHeader, const char
         }
     }
     
-    fastaWrite((char*)string, clipped_header, stdout);
+    fastaWrite((char*)string, keep_headers ? (char*)fastaHeader : clipped_header, stdout);
     free(clipped_header);
 }
 
 int main(int argc, char *argv[]) {
-    if(argc != 3 && argc != 4) {
+    if(argc < 3) {
         usage();
         return 1;
     }
-    if (argc == 4) {
-        if (strcmp(argv[3], "-p") == 0) {
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "-p") == 0) {
             strip_pounds = true;
             convert_range = true;
+        } else if (strcmp(argv[i], "-k") == 0) {
+            keep_headers = true;
         } else {
             usage();
             return 1;
