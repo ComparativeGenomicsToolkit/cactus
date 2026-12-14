@@ -187,6 +187,7 @@ def graph_map(options):
                 findRequiredNode(config_node, "graphmap").attrib["minIdentity"] = str(options.minIdentity)
             # a config whose overlap filter settings cannot work together fails here, not per genome
             check_overlap_filter_config(config_node)
+            minigraph_map_batch_config(config_node)
 
             # apply cpu override                
             if options.mapCores is not None:
@@ -1125,12 +1126,14 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # per-chromosome pass (batch) is grouped: there every job loads and indexes the same whole-genome
     # graph to map a few contigs on mostly idle cores
     batch_jobs = {}
-    graphmap_node = findRequiredNode(config.xmlRoot, "graphmap")
-    batch_bytes = getOptionalAttrib(graphmap_node, "minigraphMapBatchBytes", typeFn=int, default=0)
+    batch_bytes, batch_cores = minigraph_map_batch_config(config.xmlRoot, mg_cores)
     if batch_bytes > 0 and options.batch:
-        batch_cores = getOptionalAttrib(graphmap_node, "minigraphMapBatchCores", typeFn=int, default=mg_cores)
+        # Toil refuses a job that asks for more than --maxCores or --maxDisk, on any batch system
+        if options.maxCores:
+            batch_cores = min(batch_cores, int(options.maxCores))
         if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
-            batch_cores = min(batch_cores, cactus_cpu_count(), int(options.maxCores) if options.maxCores else sys.maxsize)
+            batch_cores = min(batch_cores, cactus_cpu_count())
+        max_disk = int(options.maxDisk) if getattr(options, 'maxDisk', None) else sys.maxsize
         to_map = [(event, fasta_raw_size(fa_id)) for event, fa_id in fa_id_map.items() if not (in_gaf_map and event in in_gaf_map)]
         batches = minigraph_map_batches(to_map, batch_bytes)
         for i, batch in enumerate(batches):
@@ -1142,7 +1145,7 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
                                               cores=batch_cores,
                                               memory=cactus_clamp_memory(minigraph_map_batch_memory(
                                                   gfa_id.size, [fasta_raw_size(fa_id) for fa_id in fa_ids], batch_cores)),
-                                              disk=6*fa_bytes + (2 if left_align and not gaf_only else 1)*gfa_id.size,
+                                              disk=min(max_disk, 6*fa_bytes + (2 if left_align and not gaf_only else 1)*gfa_id.size),
                                               walltime=cactus_walltime(minigraph_map_batch_secs(fa_bytes, batch_cores, gaf_only),
                                                                        io_bytes=2*fa_bytes + gfa_id.size))
             for event in batch:
@@ -1447,6 +1450,29 @@ MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
 MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
 MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
 
+# the most genomes in one minigraph_map_batch() call, whatever their bytes: the job reads each genome's fasta and
+# writes three files for each, none of which the walltime estimate counts.  It only binds on the smallest
+# chromosomes (all of chrM is a few MB), which it cuts into even batches like any other
+MINIGRAPH_MAP_BATCH_MAX_GENOMES = 500
+
+def minigraph_map_batch_config(config_node, default_cores=1):
+    """ (<graphmap minigraphMapBatchBytes>, <graphmap minigraphMapBatchCores>): the most bytes of fasta per batched
+    minigraph call, 0 for none, and its cores, default_cores without the attribute.  Either may be written as a
+    float (4e9).  A value that is not a number, or is out of range, raises: called up front by the commands that
+    can batch, so that a typo fails at once rather than after the construction before the mapping """
+    graphmap_node = findRequiredNode(config_node, "graphmap")
+    values = []
+    for name, default, low in (('minigraphMapBatchBytes', 0, 0), ('minigraphMapBatchCores', default_cores, 1)):
+        text = getOptionalAttrib(graphmap_node, name, typeFn=str, default=str(default))
+        try:
+            value = int(float(text))
+        except (ValueError, OverflowError):
+            value = None
+        if value is None or value < low:
+            raise RuntimeError('<graphmap {}> must be a number >= {}, not "{}"'.format(name, low, text))
+        values.append(value)
+    return tuple(values)
+
 def minigraph_map_batch_memory(gfa_bytes, fa_sizes, cores):
     """ memory for a minigraph_map_batch() job: the graph and its index, which every job pays once, and the
     working memory of the contigs minigraph maps at once, one per thread: at most the biggest genomes of the
@@ -1463,19 +1489,20 @@ def minigraph_map_batch_secs(fa_bytes, cores, gaf_only=False):
         secs += MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB * fa_bytes / 1e9
     return secs
 
-def minigraph_map_batches(sizes, batch_bytes):
+def minigraph_map_batches(sizes, batch_bytes, max_genomes=MINIGRAPH_MAP_BATCH_MAX_GENOMES):
     """ the genomes of sizes, [(event, fasta bytes)] in mapping order, cut into consecutive batches of
-    about equal bytes and at most batch_bytes each (a genome bigger than that is a batch of its own) """
+    about equal bytes and at most batch_bytes and max_genomes each (a genome bigger than batch_bytes is a
+    batch of its own).  Depends on nothing but the sizes and their order """
     total = sum(size for _, size in sizes)
     if not sizes:
         return []
-    n = max(1, -(-total // batch_bytes))
+    n = max(1, -(-total // batch_bytes), -(-len(sizes) // max_genomes))
     target = total / n
     batches, batch, batch_size = [], [], 0
     for event, size in sizes:
-        # start a new batch when this genome would take the current one past the cap, or more than half
+        # start a new batch when this genome would take the current one past either cap, or more than half
         # of it past the even share
-        if batch and (batch_size + size > batch_bytes or batch_size + size / 2 > target):
+        if batch and (batch_size + size > batch_bytes or len(batch) >= max_genomes or batch_size + size / 2 > target):
             batches.append(batch)
             batch, batch_size = [], 0
         batch.append(event)

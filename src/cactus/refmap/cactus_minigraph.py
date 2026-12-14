@@ -120,6 +120,9 @@ def main():
             config_wrapper.substituteAllPredefinedConstantsWithLiterals(options)
             # a zip setting that cannot run should fail here, not after construction
             check_graph_rewrite_config(config_node)
+            # likewise the mapping batches zipWalks="gaf" maps with (cactus_graphmap imports this module)
+            from cactus.refmap.cactus_graphmap import minigraph_map_batch_config
+            minigraph_map_batch_config(config_node)
             # from here on options.lastTrain is the config's say, not the deprecated flag's.  a
             # --refOnly graph is only used for splitting, so no alignment will read its model
             options.lastTrain = last_train_enabled(options, config_node) and not options.refOnly
