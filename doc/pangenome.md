@@ -424,9 +424,9 @@ The `--vcf` option runs `vg deconstruct` to represent the graph as sites of vari
 |--------|------------|------------|
 | `.raw.vcf.gz` | `--vcf` | The `vg deconstruct` output, with sample ploidies padded so they agree across chromosomes. Nested sites are kept, marked with the `LV` (nesting level) and `PS` (parent snarl) tags. |
 | `.vcf.gz` | `--vcf`, `--vcfbub` non-zero | The raw VCF put through [vcfbub](https://github.com/pangenome/vcfbub), which drops sites nested inside a larger site and pops open any site whose **reference** allele is longer than 100kb. **Use this one** unless you want to handle nesting yourself. |
-| `.wave.vcf.gz` | `--vcfwave` | [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md) realigns each alt allele against the reference and breaks it into primitive SNPs and indels. Built from the raw VCF, not from `.vcf.gz`: it runs its own `vcfbub` filtering on the longest **allele** rather than the reference allele, so it pops more sites and drops `INFO/AT`. |
+| `.wave.vcf.gz` | `--vcfwave` (see below) | [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md) realigns each alt allele against the reference and breaks it into primitive SNPs and indels. Built from the raw VCF, not from `.vcf.gz`: it runs its own `vcfbub` filtering on the longest **allele** rather than the reference allele, so it pops more sites and drops `INFO/AT`. |
 | `.L<NN>.vcf.gz`, `.L<NN>.raw.vcf.gz` | `--vcfL` | Allele-clustered copies of the two VCFs above, written *in addition* to them (see below). |
-| `.gref.*` | `--gref` | The same set over again, deconstructed against the synthetic [graph reference paths](#graph-reference-paths---gref) instead of the reference sample. Experimental. |
+| `.gref.*` | `--gref` | The sites on the synthetic [graph reference](#graph-reference-paths---gref) fragments, which the VCFs above lack, in a set of their own (`.gref.raw.vcf.gz`, `.gref.vcf.gz` and so on) for each `--vcf` type whose graph has them, beside the first `--reference`'s VCFs. Experimental. |
 
 Those suffixes attach to a base name that records which graph and which reference the VCF came from:
 
@@ -435,7 +435,7 @@ Those suffixes attach to a base name that records which graph and which referenc
 * `--vcf filter` contributes `d<N>`, where `N` is the `--filter` threshold: `<outName>.d2.vcf.gz`
 * a `--vcfReference SAMPLE` that is *not* the first `--reference` contributes its sample name: `<outName>.SAMPLE.vcf.gz`. VCFs built on the first reference carry no sample component
 
-These combine, so `--reference CHM13 GRCh38 --vcfReference GRCh38 --vcf filter --vcfwave` writes `<outName>.GRCh38.d2.wave.vcf.gz`.
+These combine, so `--reference CHM13 GRCh38 --vcfReference GRCh38 --vcf filter --vcfwave` writes `<outName>.GRCh38.d2.wave.vcf.gz`. The gref VCFs follow the same rule, with `gref` after the graph component: `<outName>.gref.vcf.gz` from the clip graph, `<outName>.full.gref.vcf.gz` from the full one.
 
 Switch off `vcfbub` with `--vcfbub 0` or specify a different threshold with `--vcfbub N`.
 
@@ -445,6 +445,8 @@ Normalization then joins the records at each position that share a REF into one 
 
 Also new in v2.8.2, the `--vcfwave` option writes an additional VCF normalized with [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md), which does a good job of smoothing out small variants in complex regions but can take a while on larger graphs. `vcfwave` is included in the Cactus docker images and binary release. In a source checkout, `build-tools/downloadVCFWave` builds it into `bin/`. Use `--vcfwaveCores` and `--vcfwaveMemory` to set the cores and memory for each `vcfwave` job.
 
+`--vcfwave` takes graph types like `--vcf` does, and each must also be a `--vcf` type, since the wave VCF is made from that graph's raw VCF. Given no types, it waves every `--vcf` type. So `--vcf full clip --vcfwave clip` writes `<outName>.wave.vcf.gz` but no `<outName>.full.wave.vcf.gz`. A gref VCF is waved when its graph type is a `--vcfwave` type.
+
 The experimental `--vcfL` option passes `-L` to `vg deconstruct`, merging alt alleles whose traversals are at least that similar (length-weighted Jaccard). It is lossy: a merged sample is genotyped as the allele it was merged into, possibly the reference allele, and the difference survives only in the `TS`/`TL` FORMAT fields. So it never replaces the ordinary VCFs; clustered copies appear beside them tagged `L<NN>`, e.g. `--vcfL 0.95` gives `<outName>.L95.vcf.gz`. No clustered `.wave.vcf.gz` is written, since `vcfwave` undoes the merging `-L` does.
 
 A normalized VCF then goes through `merge_duplicates.py` (from the [collapse-bubble](https://github.com/glennhickey/collapse-bubble) submodule), which combines records left at the same position by left-alignment, and `vcffixup` to recompute `AC`/`AF`/`AN`. Set `mergeDuplicatesOptions` to `"0"` to skip the merge.
@@ -453,22 +455,36 @@ A normalized VCF then goes through `merge_duplicates.py` (from the [collapse-bub
 
 **Experimental.** Non-reference sequence reaches a reference-based VCF only as ALT alleles, so variation *inside* an insertion or a non-reference SV allele has no reference position of its own: it appears in `.raw.vcf.gz` as nested `LV>0` records, which `vcfbub` then drops from `.vcf.gz`. `--gref` gives that sequence coordinates so it can be addressed directly.
 
-`vg paths -u` computes a *graph reference path cover*: it finds the parts of the graph the reference does not walk, and promotes fragments of the haplotype paths covering them into synthetic reference paths. These form a new sample, `gref_<reference>`, holding a copy of the reference paths plus fragments suffixed `_<N>_alt` (`gref_GRCh38#0#chr1_1_alt`). Deconstructing against that sample puts the non-reference material in the VCF.
+`vg paths -u` computes a *graph reference path cover*: it finds the parts of the graph the reference does not walk, and promotes fragments of the haplotype paths covering them into synthetic reference paths. These form a new sample, `gref_<reference>`, holding a copy of the reference paths plus fragments suffixed `_<N>_alt` (`gref_GRCh38#0#chr1_1_alt`). Deconstructing against that sample gives the non-reference material sites of its own.
 
 ```
 cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference GRCh38 --vcf --gref
 ```
 
-`--gref` takes the graph to build from: `full`, `clip` or `filter`, defaulting to `clip`. `--minGrefLen` sets the minimum fragment length (default `50`, or the `minGrefLen` config attribute). Only the first `--reference` sample is used, as its paths are the ones guaranteed acyclic. `--gref clip` requires clipping to be enabled, `--gref filter` requires filtering to be enabled, and neither can be combined with `--collapse`.
+`--gref` takes the graph type to compute the paths on: `full` (the default), `clip` or `filter`. `--minGrefLen` sets the minimum fragment length (default `50`, or the `minGrefLen` config attribute). Only the first `--reference` sample is used, as its paths are the ones guaranteed acyclic. `--gref clip` requires clipping to be enabled, `--gref filter` requires filtering to be enabled, and `--gref` cannot be combined with `--collapse`.
+
+From there on the gref paths are part of the graph. Every graph type after that one has them, from the clipping that makes it, and so does every output made from those graphs: the GFA, GBZ, `.hapl` and Giraffe indexes, `--chrom-vg` and `--chrom-og` graphs, and `--odgi`. There are no separate gref graphs. `clip-vg` and `vg clip` never count a gref path as support for anything, so a clipped graph is the same with or without them, and they cut one wherever they remove a node or an edge it uses. Each piece keeps its offset into the whole path as a subrange: `gref_GRCh38#0#chr1_1_alt[1200-3400]` in vg's path names, the start and end columns of a GFA W line. A gref coordinate therefore names the same base in every graph of a run. That is why the default is `full`: the full, clip and filter graphs then share one set of gref paths. `--gref clip` instead computes a different cover on the clip graph, with fragments numbered and placed differently, and leaves the full graph without one.
+
+The pieces are not filtered by `--minGrefLen`, so they can be shorter than it, and a fragment that clipping removed entirely has no piece. Take gref sequence from the graph the paths were computed on, where every contig is whole: `vg paths -F` on a cut-down graph writes one record per piece.
+
+The gref paths are reference-sense, like the reference's, and nothing made against the reference changes with them in the graph. Its VCFs are the ones the graph would give without them. vg's `surject` and `giraffe` pick the reference's paths as BAM targets rather than the gref paths, unless asked for them (`vg surject -n gref_<reference>`, `vg giraffe --ref-name gref_<reference>`). The panacus statistics, the clipping statistics in `<outName>.stats`, and the reference gaps among them leave the gref paths out, as they are not a genome of the panel. The `--viz` images show them as one more row.
+
+With `--vgFull`, `--vgClip` or `--vgFilter`, nothing is clipped, so nothing computes gref paths. The graphs keep the ones they were made with, which `--chrom-vg` writes along with the rest. `--gref` then names the first of the types given that has them, and each graph of that type or after it must have them. It decides which types get `.gref` VCFs. To add gref paths to graphs that were made without them, run from `--vg`.
 
 | File | What it is |
 |------|------------|
-| `<outName>.gref.gbz`, `.gref.gfa.gz` | The source graph with the `gref_<reference>` sample added. |
-| `<outName>.gref.vcf.gz` etc. | The VCF set from the [table above](#vcf-output) (`.raw`, `.wave`, `.L<NN>`), deconstructed against `gref_<reference>` rather than the reference sample. |
-| `<outName>.gref.gref-segs.tsv.gz` | Where every synthetic fragment came from (see below). |
-| `<outName>.gref.hapl` | Haplotype sampling index for `gref.gbz`, when the `--gref` source graph is one of the `--haplo` types. |
+| `<outName>.gref.vcf.gz` etc. | The sites on the gref fragments, in a set like the one in the [table above](#vcf-output) (`.raw`, `.wave`, `.L<NN>`), beside the VCFs of each graph type that has gref paths: `<outName>.gref.vcf.gz` beside the clip graph's `<outName>.vcf.gz`, and `<outName>.full.gref.vcf.gz` and `<outName>.d2.gref.vcf.gz` beside the others. |
+| `<outName>.gref.gref-segs.tsv.gz` | Where every synthetic fragment came from (see below). There is one table, for the graph the paths were computed on. A clipped graph's pieces are subranges of its fragments. |
 
-The gref graph adds paths only, no nodes or edges, so it is topologically identical to the base graph. Use the base graph's `<outName>.snarls` and `.dist` with `gref.gbz`; `.gref.snarls` is not produced. The `.hapl` is the exception, because it refers to haplotypes by their numbering in the GBZ and the gref paths change that numbering: use `<outName>.gref.hapl` with `gref.gbz`.
+Up to v4.0.0, `--gref` took one graph type, `clip` by default, and wrote a gref copy of that graph (`<outName>.gref.gbz`, `.gref.gfa.gz`, `.gref.hapl`) beside the graph without them, and a `.gref.vcf.gz` of all the sites of the gref paths.
+
+A `.gref` VCF is deconstructed against `gref_<reference>` and keeps the sites on the fragments. The sites on the copies of the reference contigs are the reference's VCF's, record for record, so the two VCFs together are the whole graph, except for the fragments `vg` could not trace back to a reference contig. It names those after the sample they came from (`gref_<sample>`, with `.` for `ref_contig` in the segment table below), and their sites are in neither VCF. The two VCFs have the same samples, so to get them in one file, concatenate them:
+
+```
+bcftools concat pg.vcf.gz pg.gref.vcf.gz -Oz -o pg.all.vcf.gz
+```
+
+Each fragment contig in the `.gref` header has the length the fragment has in the graph the paths were computed on, which is also its length in the FASTA that normalizes the `.gref` VCFs. With `--vgFull`, `--vgClip` or `--vgFilter`, the lengths and the FASTA both come from the graphs of the `--gref` type. They are the whole lengths if those are the graphs the paths were computed on, and otherwise the most of each fragment that is left in them.
 
 The segment table maps a gref coordinate back onto an assembly one. Tab-separated, one row per fragment, with a header naming the columns; the first six are a valid BED6.
 
@@ -481,11 +497,11 @@ SAMP2#0#chr1   200          700        gref_REF#0#chr1_1_alt   1     +      REF#
 
 Two things to know before joining this table to the VCF. `gref_contig` is a full path name while the VCF's CHROM is the bare contig, so strip the `gref_<SAMPLE>#<HAP>#` prefix to match them. And most fragments have no VCF contig at all: a fragment with no variation among the samples produces no record, and so no `##contig` line. The VCF's gref contigs are a subset of this table's, not the same set.
 
-The gref VCF holds two coordinate systems, and the same sample sequence appears in both: as an ALT allele at a reference-contig site, and as the reference for a gref contig's own records. `RC`/`RS`/`RD` join them, giving the reference-contig site that contains a gref-contig record. `RC=chr22 RS=15470047` on a `chr22_2_alt` record means that fragment sits in the site called at `chr22:15470047`. `RS` is that site's position, not the fragment's own extent, so it can fall before the fragment's `ref_start` in the segment table. The tags survive `vcfbub` and `vcfwave` (`INFO/AT` does not), but the record they name may not be in the file. `vcfbub` may have dropped it, the containing site being the larger one and `--vcfbub` popping sites above its length limit; and a site that only the reference and its own gref copy span has no variant to report, so it never had a record to drop. The tags still give its position either way.
+The two VCFs are two coordinate systems, and the same sample sequence appears in both: as an ALT allele at a site of the reference's VCF, and as the reference for a fragment's own records in the `.gref` VCF. `RC`/`RS`/`RD` join them, giving the reference-contig site that contains a fragment's record. `RC=chr22 RS=15470047` on a `chr22_2_alt` record means that fragment sits in the site called at `chr22:15470047`. `RS` is that site's position, not the fragment's own extent, so it can fall before the fragment's `ref_start` in the segment table. The tags survive `vcfbub` and `vcfwave` (`INFO/AT` does not), but the record they name may not be in the reference's VCF. `vcfbub` may have dropped it, the containing site being the larger one and `--vcfbub` popping sites above its length limit; and a site with no variant among the samples has no record to drop. The tags still give its position either way.
 
-Do not pool reference-contig and gref-contig records when computing allele frequencies or site counts, or that sequence is counted twice. In `.wave.vcf.gz`, match `RS` with a tolerance: realignment can shift the reference-contig record a few bases from where `RS` points.
+So when computing allele frequencies or site counts, do not pool the two VCFs' records, or those of a VCF concatenated from them: that sequence would be counted twice. With `.wave.vcf.gz`, match `RS` with a tolerance: realignment can shift the reference-contig record a few bases from where `RS` points.
 
-`vg` counts `LV` within each reference contig rather than as absolute depth in the snarl tree, so gref-contig sites reach `LV=0` and the whole VCF goes through a single `vcfbub --max-level 0` pass.
+`vg` counts `LV` within each reference contig rather than as absolute depth in the snarl tree, so a fragment's own top-level sites are at `LV=0`, and `vcfbub --max-level 0` keeps the same ones in the `.gref.vcf.gz` that it would keep in a VCF of the whole graph.
 
 ### Realigning Tandem Repeats (`--pgrealign`)
 
