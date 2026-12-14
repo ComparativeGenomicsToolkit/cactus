@@ -1444,8 +1444,15 @@ def minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, sc
 #   --doubleTime are there for that
 # - the one-threaded filter chain took 55-95 s per batch: ~55 s of reading the graph, which MINIGRAPH_MAP_SECS
 #   covers, and ~12 s per GB of fasta
-MINIGRAPH_MAP_BATCH_GFA_MEM = 7
-MINIGRAPH_MAP_BATCH_FA_MEM = 36
+# Memory was then 7x the GFA + 36x the bytes in flight, which a 30-haplotype cactus-pangenome on Slurm (74 batches
+# of up to 1.5 GB on 32 cores) showed to be too little: at 32 threads the graph and its index alone peak at 8.0x the
+# GFA (chrM, 16 genomes of 16.5 kb: 24.9 GB, killed at 21.8 GB on its first try), and chromosomes rich in segmental
+# duplications take up to ~38 bytes per byte in flight (chr22, 30 genomes, 1.46 GB: 80.7 GB where 74.4 was asked;
+# chrY, chr19 and chr14 also reached their request).  10x and 42x ask at least 1.14x every peak measured (median
+# 1.4x): those five batches rerun without a limit, the run's other 69, and 32 chr20 haplotypes on graphs of 30, 864
+# and 2,000 haplotypes
+MINIGRAPH_MAP_BATCH_GFA_MEM = 10
+MINIGRAPH_MAP_BATCH_FA_MEM = 42
 MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
 MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
 MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
