@@ -20,11 +20,11 @@ from toil.lib.accelerators import count_nvidia_gpus
 from toil import physicalMemory
 from toil.statsAndLogging import logger
 
-# The cores of hspZ's lastz job (cactus-hspz --segmentsIn) when --lastzCores is not given.  Its lastz processes,
-# one a core, spread almost perfectly, but each pair's job also has a few minutes of work on one core (unpacking
-# the segments, making the 2bit files, the longest single lastz).  In a busco5 run, human and mouse's on 32 cores
-# kept 70% of them busy for 15 minutes; on 16 that comes to about 83% for 26, in jobs half the size
-HSPZ_LASTZ_CORES = 16
+# The cores of each of hspZ's lastz jobs (cactus-hspz --segmentsIn) when --lastzCores is not given.  A job runs a
+# lastz a core, and each lastz holds a bin of each genome, 8.5 GiB on salamanders: a job of 16 cores asked for 138 GiB,
+# for hours, and waited long for a place on a busy cluster.  Its seeds are dealt out to more jobs of fewer cores
+# instead (<blast hspzBatchSize>), which fit where bigger ones do not, and lose less to a failure
+HSPZ_LASTZ_CORES = 4
 
 class ConfigWrapper:
     defaultOutgroupStrategy = 'none'
@@ -353,20 +353,26 @@ class ConfigWrapper:
             options.lastzMemory = None            
         lastz_cores = options.lastzCores if options.lastzCores else None
 
-        gpu = getOptionalAttrib(findRequiredNode(self.xmlRoot, 'blast'), 'gpu', typeFn=int, default=0)
-        # hspZ's jobs take the cores they are given, so without --lastzCores they get HSPZ_LASTZ_CORES (hspZ's own
-        # job fewer: hspzCpu), up to what there is.  The rules below, for KegAlign and FastGA, still give the
-        # cores of the lastz repeat masker, which runs KegAlign with a GPU
+        blast_node = findRequiredNode(self.xmlRoot, 'blast')
+        gpu = getOptionalAttrib(blast_node, 'gpu', typeFn=int, default=0)
+        # hspZ's jobs take the cores they are given, so without --lastzCores its lastz jobs get HSPZ_LASTZ_CORES, up
+        # to what there is; and hspZ's own job hspzCpu, up to what there is and to --lastzCores if that is given.  The
+        # rules below, for KegAlign and FastGA, still give the cores of the lastz repeat masker, which runs KegAlign
+        # with a GPU
         hspz_cores = None
-        if gpu and not fastga and not lastz_cores:
+        if gpu and not fastga:
             from cactus.paf.local_alignment import get_gpu_aligner
             if get_gpu_aligner(self.xmlRoot) == 'hspz':
-                hspz_cores = HSPZ_LASTZ_CORES
+                there = [lastz_cores] if lastz_cores else []
                 max_cores = getattr(options, 'maxCores', None)
                 if max_cores is not None and max_cores < 2**20:
-                    hspz_cores = min(hspz_cores, max_cores)
+                    there.append(max_cores)
                 if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
-                    hspz_cores = min(hspz_cores, cactus_cpu_count())
+                    there.append(cactus_cpu_count())
+                if not lastz_cores:
+                    hspz_cores = min([HSPZ_LASTZ_CORES] + there)
+                if 'hspzCpu' in blast_node.attrib:
+                    blast_node.attrib['hspzCpu'] = str(min([int(blast_node.attrib['hspzCpu'])] + there))
 
         if gpu or fastga:
             if not lastz_cores:

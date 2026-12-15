@@ -13,6 +13,9 @@ The two halves can be run apart, which is how cactus runs them: hspZ alone where
 the runs in batches (--batchSize), each of which can be given to a lastz half of its own; the alignments of the
 batches, put together in their order, are what one lastz half on all of them would give.
 
+lastz reads the genomes as hspZ binned them (PLAN_FILE): a 2bit file for each bin (BIN_FILE), of which a batch
+has those its runs are of only, which on genomes of many chromosomes is a small part of them.
+
 No HSP is lost without an error: hspZ's segment files must hold as many as it says it found (HSP_COUNT), and the
 lastz half checks that it has every file the hspZ half left, as it left it (MANIFEST_FILE).
 
@@ -20,8 +23,8 @@ The options are lastz's, each given to the stage it belongs to (see usage()), so
 like the one cactus gives lastz itself.
 
 The genomes can be of any size, as hspZ's can, but for their sequences, which must be no longer than lastz takes
-(LASTZ_MAX_SEQUENCE, about 2.1 Gbp).  lastz reads 2bit files of up to 4 GiB, so a bigger genome is cut into several
-for it, and a segment file whose targets come to more than it takes at once is extended a part at a time.
+(LASTZ_MAX_SEQUENCE, about 2.1 Gbp).  A segment file whose targets come to more than that is extended a part at
+a time.
 
 Released under the MIT license, see LICENSE.txt
 """
@@ -65,21 +68,25 @@ TWO_BIT_SIGNATURE = 0x1A412743
 
 # lastz reads 2bit files of version 0 only, whose offsets are of 32 bits, and keeps its place in one in 32 bits too:
 # 4 GiB of 2bit file, which is 16 Gbp of sequence.  A bigger genome is made into a 2bit file of version 1 (faToTwoBit
-# -long), which hspZ reads, and that is cut into files of version 0 of up to this many bytes for lastz
-TWO_BIT_PART_BYTES = 3 * 2**30
-
-# FASTA of more bytes than this, which has no more bases than bytes, could make more than 4 GiB of 2bit file
+# -long), which hspZ reads; lastz reads its bins (BIN_FILE), each a file of version 0.  FASTA of more bytes than this,
+# which has no more bases than bytes, could make more than 4 GiB of 2bit file
 TWO_BIT_LONG_FASTA_BYTES = 14 * 10**9
+
+# Where hspZ writes its plan (hspZ run --dump-plan), in the work directory: a line for each sequence of each genome,
+# "reference" or "query", the bin it put it in, its name and its length.  Its bins are those of its segment files' names
+PLAN_FILE = 'hspz-plan.tsv'
+PLAN_SIDES = {'reference': 'target', 'query': 'query'}
+
+# A bin of a genome as lastz reads it: a 2bit file of version 0 with the bin's sequences, in the genome's order.  A run
+# of lastz is on one bin of each genome, its segment files being of one reference bin and one query bin
+BIN_FILE = '{}.bin{}.2bit'
+BIN_FILE_NAME = re.compile(r'^(target|query)\.bin(\d+)\.2bit$')
 
 # The most bases lastz takes as one sequence: Cactus builds it with 31-bit positions (lastz --version says
 # "sequence=31-bit"), of which it keeps a few for itself.  [multiple] has it put the targets it is given into one
 # sequence, with a base between each two, which is counted here as one more base of each.  The targets of a segment
 # file that come to more than this are extended a part at a time
 LASTZ_MAX_SEQUENCE = 2**31 - 16
-
-# hspZ run --seq-block-size: hspZ puts the reference's sequences into bins of about this many bases, but for one that
-# is longer, which it puts in a bin whole.  The targets of a segment file are of one bin
-HSPZ_SEQ_BLOCK_SIZE = 500000000
 
 # What a lastz holds for each base of its sequences: it keeps each a second time, reversed, which it extends alignments
 # to the left on (copy_reverse_of_string).  2.01 bytes a base of target and query by its maximum resident set, on
@@ -96,14 +103,17 @@ LASTZ_OVERHEAD = 2**27
 RUN_SEGMENT_BYTES = 16 * 2**20
 
 # The seconds a lastz takes for each base of the sequences it reads (3.85 per Gbp measured on salamander chromosomes),
-# and for each byte of segments it extends: 11 us on the salamanders (step 2, ydrop 3000, a pair at 0.034), and on human
-# and mouse as busco5 aligns them (step 1, ydrop 4000) up to 45.  For the walltime of a batch's lastz, which has to be
-# enough, the most
+# and for each byte of segments it extends, which varies tenfold with what the segments are of, and with how many other
+# lastz run beside it.  On salamanders (step 2, ydrop 3000, a pair at 0.034) it was 11 us on some; on pairs of
+# chromosomes 63 to 90 of CPU time for jobs of 2.5 GB of segments on 16 cores, and for runs of one of them 53 to 73
+# alone on a busy node, 75 to 117 sixteen at once, and 88 to 127 eight at once; on human and mouse as busco5 aligns them
+# (step 1, ydrop 4000) up to 45.  For the walltime of a batch's lastz, which has to be enough, about the most a batch's
+# runs come to between them
 LASTZ_SECONDS_PER_BASE = 4e-9
-LASTZ_SECONDS_PER_SEGMENT_BYTE = 45e-6
+LASTZ_SECONDS_PER_SEGMENT_BYTE = 120e-6
 
 # The file --segmentsOut leaves beside hspZ's, with the most memory one lastz of --segmentsIn on them will need, in
-# bytes, for whoever has to give the lastz half its memory
+# bytes, by the bins of its runs: for whoever has to give the lastz half its memory
 LASTZ_MEMORY_FILE = 'lastz-memory'
 
 # The file --segmentsOut leaves beside hspZ's with the work of the lastz half on them, in seconds of one core, by
@@ -114,8 +124,10 @@ LASTZ_WORK_FILE = 'lastz-work'
 RUNS_FILE = 'runs'
 
 # The directories --segmentsOut leaves, one for each batch of runs, in order (batch0, batch1, ...): each is what
-# --segmentsIn takes, with the genomes as lastz reads them in it too (TWO_BIT_FILES)
+# --segmentsIn takes, with the bins of the genomes its runs are of (BIN_FILE) in it too
 BATCH_DIR = 'batch{}'
+
+# The genomes as hspZ reads them, made in the work directory
 TWO_BIT_FILES = ('target.2bit', 'query.2bit')
 
 # What hspZ prints at the end of a run, of the HSPs it found: its segment files hold a line for each
@@ -140,13 +152,13 @@ and lastz for the gapped extension.
   --output=<file>       where to write the alignments (default: stdout)
   --segmentsOut=<dir>   run hspZ only, which is all that uses a GPU: leave its segment files in <dir>, which
                         must not exist, and write no alignments.  They are in batches, <dir>/{batch}, each with
-                        the genomes ({two_bits}), {memory} (the most memory one
-                        lastz of --segmentsIn on it will need, in bytes), {work} (its work, in seconds of
-                        one core) and {manifest} (the size and SHA-256 of each of its files)
+                        the bins of the genomes its runs are of ({bins}), {memory} (the most memory
+                        one lastz of --segmentsIn on it will need, in bytes), {work} (its work, in seconds
+                        of one core) and {manifest} (the size and SHA-256 of each of its files)
   --batchSize=<bytes>   with --segmentsOut: batches of runs of up to that many bytes of segment files each, or of
                         one run where that is more (default: one batch)
   --segmentsIn=<dir>    run lastz only, on a batch --segmentsOut left, once all of it is there as it left it.
-                        It has the genomes: give none
+                        It has the genomes' bins: give no genomes
   --workDir=<dir>       where to make a temporary directory (default: the current directory)
 
 lastz options, by where they go:
@@ -158,7 +170,7 @@ lastz options, by where they go:
 
 hspZ is given --max-hits {max_hits}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
 otherwise (0: as much as the GPU allows).
-""".replace('{batch}', BATCH_DIR.format('<i>')).replace('{two_bits}', ' and '.join(TWO_BIT_FILES)).replace(
+""".replace('{batch}', BATCH_DIR.format('<i>')).replace('{bins}', BIN_FILE.format('target|query', '<n>')).replace(
         '{memory}', LASTZ_MEMORY_FILE).replace('{work}', LASTZ_WORK_FILE).replace('{manifest}', MANIFEST_FILE).format(
         ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), max_hits=MAX_HITS)
 
@@ -208,12 +220,11 @@ def parse_args(argv):
         else:
             raise HspzError('unknown option {}\n\n{}'.format(arg, usage()))
     if opts['segments_in'] is not None:
-        # the genomes are in the batch, as lastz reads them, and covered by its manifest
+        # the genomes' bins are in the batch, as lastz reads them, and covered by its manifest
         if opts['genomes']:
-            raise HspzError('--segmentsIn takes the genomes from the batch, which has them ({}): give none'.format(
-                ' and '.join(TWO_BIT_FILES)))
-        opts['genomes'] = [os.path.join(opts['segments_in'], name) for name in TWO_BIT_FILES]
-    if len(opts['genomes']) != 2:
+            raise HspzError('--segmentsIn takes the genomes from the batch, which has their bins ({}): give none'.format(
+                BIN_FILE.format('target|query', '<n>')))
+    elif len(opts['genomes']) != 2:
         raise HspzError('expected a target and a query, got {}\n\n{}'.format(len(opts['genomes']), usage()))
     if opts['gpus'] < 1 or opts['threads'] < 1:
         raise HspzError('--gpus and --threads must be at least 1')
@@ -273,18 +284,19 @@ class TwoBit:
                 self.lengths.append(length)
                 self.sizes.append(16 + 8 * (n_runs + mask_runs) + (length + 3) // 4)
 
-    def write(self, start, end, path):
-        """ The sequences start to end of this file, as a 2bit file of version 0 of their own at path """
-        names = [name.encode() for name in self.names[start:end]]
+    def write(self, indices, path):
+        """ The sequences of this file that are at indices (in its order), as a 2bit file of version 0 of their own at
+        path, their records byte for byte """
+        names = [self.names[i].encode() for i in indices]
         offset = 16 + sum(1 + len(name) + 4 for name in names)
+        if offset + sum(self.sizes[i] for i in indices) > 2**32:
+            raise HspzError('{} would be too big for a 2bit file of version 0, which is all lastz reads'.format(path))
         with open(path, 'wb') as part_file, open(self.path, 'rb') as two_bit_file:
             part_file.write(struct.pack(self.byte_order + 'IIII', TWO_BIT_SIGNATURE, 0, len(names), 0))
-            for name, size in zip(names, self.sizes[start:end]):
+            for name, i in zip(names, indices):
                 part_file.write(bytes([len(name)]) + name + struct.pack(self.byte_order + 'I', offset))
-                offset += size
-            if offset > 2**32:
-                raise HspzError('{} is too big for a 2bit file of version 0'.format(path))
-            for i in range(start, end):
+                offset += self.sizes[i]
+            for i in indices:
                 two_bit_file.seek(self.offsets[i])
                 left = self.sizes[i]
                 while left:
@@ -295,36 +307,147 @@ class TwoBit:
                     left -= len(data)
 
 
+    def write_fasta(self, path):
+        """ The file's sequences as FASTA at path, as faToTwoBit left them: their runs of N and of lower case as they
+        were, and N for each IUPAC code, as lastz read them.  Each sequence is written in lines of
+        FASTA_LINE_BASES """
+        with open(self.path, 'rb') as two_bit_file, open(path, 'wb') as fasta_file:
+            for name, offset in zip(self.names, self.offsets):
+                two_bit_file.seek(offset)
+                length, n_runs = struct.unpack(self.byte_order + 'II', two_bit_file.read(8))
+                runs = struct.unpack('{}{}I'.format(self.byte_order, 2 * n_runs), two_bit_file.read(8 * n_runs))
+                n_starts, n_sizes = runs[:n_runs], runs[n_runs:]
+                mask_runs = struct.unpack(self.byte_order + 'I', two_bit_file.read(4))[0]
+                runs = struct.unpack('{}{}I'.format(self.byte_order, 2 * mask_runs), two_bit_file.read(8 * mask_runs))
+                mask_starts, mask_sizes = runs[:mask_runs], runs[mask_runs:]
+                two_bit_file.read(4)
+                packed = two_bit_file.read((length + 3) // 4)
+                if len(packed) != (length + 3) // 4:
+                    raise HspzError('{} ends in the record of {}'.format(self.path, name))
+                # four bases a byte, the first in its two highest bits: each of the four by a table of its own
+                sequence = bytearray(4 * len(packed))
+                for i, table in enumerate(TWO_BIT_DECODE):
+                    sequence[i::4] = packed.translate(table)
+                del sequence[length:]
+                for start, size in zip(n_starts, n_sizes):
+                    sequence[start:start + size] = b'N' * size
+                for start, size in zip(mask_starts, mask_sizes):
+                    sequence[start:start + size] = sequence[start:start + size].lower()
+                fasta_file.write(b'>' + name.encode() + b'\n')
+                for start in range(0, length, FASTA_LINE_BASES):
+                    fasta_file.write(sequence[start:start + FASTA_LINE_BASES])
+                    fasta_file.write(b'\n')
+
+
+# A 2bit file's bases, 0 to 3, and for each of the four in a byte, which it has from its highest two bits to its lowest,
+# a table of the base it is by the byte (bytes.translate)
+TWO_BIT_BASES = b'TCAG'
+TWO_BIT_DECODE = [bytes(TWO_BIT_BASES[(byte >> shift) & 3] for byte in range(256)) for shift in (6, 4, 2, 0)]
+
+# The bases on a line of the FASTA that TwoBit.write_fasta writes
+FASTA_LINE_BASES = 2**20
+
+
 def two_bit_names(path):
     """ The names of a 2bit file's sequences, in the order it holds them """
     return TwoBit(path).names
 
 
 class LastzGenome:
-    """ A genome as lastz reads it: in 2bit files of version 0 of up to TWO_BIT_PART_BYTES each, which are its own
-    2bit file if that is one, or else parts of it, which this writes beside it.  sequences gives the place of each
-    of its sequences in the genome, the file it is in and its length """
-    def __init__(self, two_bit, work_dir):
-        if two_bit.version == 0 and os.path.getsize(two_bit.path) <= TWO_BIT_PART_BYTES:
-            self.files = [os.path.basename(two_bit.path)]
-            parts = [0] * len(two_bit.names)
-        else:
-            self.files, parts, start = [], [], 0
-            stem = os.path.splitext(os.path.basename(two_bit.path))[0]
-            while start < len(two_bit.names):
-                end, size = start, 16
-                while end < len(two_bit.names):
-                    entry = 1 + len(two_bit.names[end].encode()) + 4 + two_bit.sizes[end]
-                    if end > start and size + entry > TWO_BIT_PART_BYTES:
-                        break
-                    size += entry
-                    end += 1
-                self.files.append('{}.part{}.2bit'.format(stem, len(self.files)))
-                two_bit.write(start, end, os.path.join(work_dir, self.files[-1]))
-                parts += [len(self.files) - 1] * (end - start)
-                start = end
-        self.sequences = {name: (i, part, length)
-                          for i, (name, part, length) in enumerate(zip(two_bit.names, parts, two_bit.lengths))}
+    """ A genome as lastz reads it, in the bins of it it has (paths, BIN_FILEs of one genome), which it has lastz read
+    in work_dir, where lastz runs.  files are their names, in the order of their bins, and sequences gives the place
+    of each of their sequences, in that order and each bin's, the file it is in and its length """
+    def __init__(self, paths, work_dir):
+        paths = sorted(paths, key=lambda path: int(BIN_FILE_NAME.match(os.path.basename(path)).group(2)))
+        self.files, self.sequences = [], {}
+        for path in paths:
+            name = os.path.basename(path)
+            if os.path.dirname(os.path.abspath(path)) != os.path.abspath(work_dir):
+                os.symlink(os.path.abspath(path), os.path.join(work_dir, name))
+            two_bit = TwoBit(path)
+            if two_bit.version != 0:
+                raise HspzError('{} is a 2bit file of version {}, and lastz reads version 0 only'.format(path, two_bit.version))
+            for sequence, length in zip(two_bit.names, two_bit.lengths):
+                if sequence in self.sequences:
+                    raise HspzError('{} is in two bins of a genome, {} and {}'.format(
+                        sequence, self.files[self.sequences[sequence][1]], name))
+                self.sequences[sequence] = (len(self.sequences), len(self.files), length)
+            self.files.append(name)
+
+
+def lastz_genomes(directory, work_dir):
+    """ The target and the query as lastz reads them, from the bins of them in directory """
+    names = sorted(os.listdir(directory))
+    return [LastzGenome([os.path.join(directory, name) for name in names
+                         if BIN_FILE_NAME.match(name) and BIN_FILE_NAME.match(name).group(1) == genome], work_dir)
+            for genome in ('target', 'query')]
+
+
+class Bins:
+    """ hspZ's bins of the two genomes (target and query, TwoBits of them), by the plan it wrote (plan_path,
+    PLAN_FILE): the sequences of each, by their index in their genome, in its order """
+    def __init__(self, plan_path, target, query):
+        self.genomes = {'target': target, 'query': query}
+        indices = {genome: {name: i for i, name in enumerate(two_bit.names)} for genome, two_bit in self.genomes.items()}
+        self.bins = {'target': {}, 'query': {}}
+        binned = {'target': set(), 'query': set()}
+        with open(plan_path) as plan_file:
+            for line in plan_file:
+                fields = line.rstrip('\n').split('\t')
+                if len(fields) != 4 or fields[0] not in PLAN_SIDES or not fields[1].isdigit() or not fields[3].isdigit():
+                    raise HspzError('{} is not a plan of hspZ\'s: {}'.format(plan_path, line.rstrip('\n')))
+                genome, name = PLAN_SIDES[fields[0]], fields[2]
+                i = indices[genome].get(name)
+                if i is None or i in binned[genome]:
+                    raise HspzError('hspZ\'s plan has {} {} of the {}, which has {}'.format(
+                        'a sequence' if i is None else 'twice', name, genome, 'no such sequence' if i is None else 'one'))
+                if int(fields[3]) != self.genomes[genome].lengths[i]:
+                    raise HspzError('hspZ\'s plan has {} of the {} of {} bases, where it is of {}'.format(
+                        name, genome, fields[3], self.genomes[genome].lengths[i]))
+                binned[genome].add(i)
+                self.bins[genome].setdefault(int(fields[1]), []).append(i)
+        for genome, two_bit in self.genomes.items():
+            if len(binned[genome]) != len(two_bit.names):
+                raise HspzError('hspZ\'s plan has {} of the {} sequences of the {} in no bin'.format(
+                    len(two_bit.names) - len(binned[genome]), len(two_bit.names), genome))
+            for members in self.bins[genome].values():
+                members.sort()
+
+    def bases(self, genome, number):
+        return sum(self.genomes[genome].lengths[i] for i in self.members(genome, number))
+
+    def longest(self, genome, number):
+        return max(self.genomes[genome].lengths[i] for i in self.members(genome, number))
+
+    def members(self, genome, number):
+        if number not in self.bins[genome]:
+            raise HspzError('hspZ has segment files of a {} bin {}, which its plan does not have'.format(
+                'reference' if genome == 'target' else genome, number))
+        return self.bins[genome][number]
+
+    def write(self, genome, number, work_dir):
+        """ The bin as lastz reads it, BIN_FILE in work_dir.  Returns its name """
+        name = BIN_FILE.format(genome, number)
+        try:
+            self.genomes[genome].write(self.members(genome, number), os.path.join(work_dir, name))
+        except HspzError as e:
+            raise HspzError('{}: a smaller hspZ bin (--hspz:seq-block-size, --hspz:query-block-size) would do'.format(e))
+        return name
+
+
+def run_bins(names):
+    """ The bins of the genomes a run of segment files is of, (target, query) """
+    interval, query_bin, target_bin, strand, part = SEGMENT_FILE.match(os.path.basename(names[0])).groups()
+    return int(target_bin), int(query_bin)
+
+
+def write_bins(bins, runs, work_dir, threads):
+    """ The bins the runs are of, as lastz reads them, in work_dir: the file_digest of each, by name """
+    needed = sorted(set((genome, number) for strand, names in runs
+                        for genome, number in zip(('target', 'query'), run_bins(names))))
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as executor:
+        names = list(executor.map(lambda bin: bins.write(bin[0], bin[1], work_dir), needed))
+    return dict(zip(names, digests(work_dir, names, threads)))
 
 
 def check_lengths(two_bit, genome):
@@ -335,40 +458,26 @@ def check_lengths(two_bit, genome):
                 name, genome, length, LASTZ_MAX_SEQUENCE - 1))
 
 
-def bin_bases(two_bit, opts, query=False):
-    """ The most bases one of hspZ's bins of a genome can hold: about the block size (--seq-block-size, and for the
-    query --query-block-size if it is given), which hspZ fills longest sequence first into the least full bin, so
-    that none is over by more than its longest sequence """
-    block = HSPZ_SEQ_BLOCK_SIZE
-    names = ('--seq-block-size', '-B') + (('--query-block-size',) if query else ())
-    for i, arg in enumerate(opts['hspz'][:-1]):
-        if arg in names:
-            block = int(opts['hspz'][i + 1]) or LASTZ_MAX_SEQUENCE
-            if arg == '--query-block-size':
-                break
-    return min(sum(two_bit.lengths), block + max(two_bit.lengths, default=0))
+def lastz_memory(target_bases, longest_query):
+    """ The most memory a lastz of a run will need, in bytes, by the bins it is of: it holds its targets, which are
+    of its reference bin (target_bases, or as many as it takes at once), and one query at a time, each of them twice
+    (LASTZ_BYTES_PER_BASE) """
+    return int(LASTZ_BYTES_PER_BASE * (min(target_bases, LASTZ_MAX_SEQUENCE) + longest_query)) + LASTZ_OVERHEAD
 
 
-def lastz_memory(target, query, opts):
-    """ The most memory one lastz of the lastz half on these genomes will need, in bytes, by their longest
-    sequences: a lastz holds its targets, which are of one of hspZ's reference bins, and one query at a time, each of
-    them twice (LASTZ_BYTES_PER_BASE) """
-    targets = min(bin_bases(target, opts), LASTZ_MAX_SEQUENCE)
-    return int(LASTZ_BYTES_PER_BASE * (targets + max(query.lengths, default=0))) + LASTZ_OVERHEAD
-
-
-def run_work(segment_bytes, target, query, opts):
+def run_work(segment_bytes, target_bases, query_bases):
     """ The work of a lastz on a run of segment files of these many bytes, in seconds of one core: reading its
-    sequences, which are its targets and its queries, of one bin of each genome, and extending the segments """
-    sequences = min(bin_bases(target, opts), LASTZ_MAX_SEQUENCE) + bin_bases(query, opts, query=True)
-    return LASTZ_SECONDS_PER_BASE * sequences + LASTZ_SECONDS_PER_SEGMENT_BYTE * segment_bytes
+    sequences, which are its targets and its queries, at most the bins it is of (target_bases and query_bases), and
+    extending the segments """
+    return LASTZ_SECONDS_PER_BASE * (target_bases + query_bases) + LASTZ_SECONDS_PER_SEGMENT_BYTE * segment_bytes
 
 
 def make_two_bit(genome, name, work_dir):
     """ The genome as work_dir/name, a 2bit file: both hspZ and lastz read FASTA, but lastz reads the sequences
     a segment file names out of a 2bit file directly, where it would read through a whole FASTA file for them,
-    once for every segment file.  2bit holds no IUPAC code but N -- faToTwoBit makes T of the rest.  A big genome
-    is made into a 2bit file of version 1 (see TWO_BIT_PART_BYTES), which lastz cannot read """
+    once for every segment file.  2bit holds no IUPAC code but N -- faToTwoBit makes N of the rest too.  A big genome
+    is made into a 2bit file of version 1 (see TWO_BIT_LONG_FASTA_BYTES), which hspZ reads and lastz cannot: it reads
+    the bins of the genome (Bins) """
     path = os.path.join(work_dir, name)
     if is_two_bit(genome):
         os.symlink(os.path.abspath(genome), path)
@@ -409,11 +518,13 @@ def run_command(command, work_dir, watch=None):
 
 def run_hspz(target_two_bit, query_two_bit, segments_dir, opts, work_dir):
     """ Run hspZ on the two genomes: a segment file per query interval, reference bin and strand it found HSPs
-    for, in segments_dir (not made if it found none).  Returns the seconds it took, and the HSPs it says it found """
+    for, in segments_dir (not made if it found none), and its plan, PLAN_FILE in work_dir.  Returns the seconds it
+    took, and the HSPs it says it found """
     command = ['hspZ', 'run',
                '--reference', os.path.basename(target_two_bit),
                '--query', os.path.basename(query_two_bit),
                '--output', os.path.basename(segments_dir),
+               '--dump-plan', PLAN_FILE,
                '--gpus', str(opts['gpus']),
                '--threads', str(opts['threads'])] + opts['hspz']
     log('running {}'.format(' '.join(command)))
@@ -510,32 +621,35 @@ def link_or_copy(path, link_path):
         shutil.copyfile(path, link_path)
 
 
-def write_batches(segments_dir, segments_out, batches, files, target, query, opts):
+def write_batches(segments_dir, segments_out, batches, files, bins, bin_files, work_dir, opts):
     """ Leave the batches of hspZ's segment files, which are in segments_dir, in segments_out: a directory each with
-    its files, its RUNS_FILE, LASTZ_MEMORY_FILE, LASTZ_WORK_FILE, the TWO_BIT_FILES (target's and query's, linked)
-    and, last, its MANIFEST_FILE.  files has the file_digest of hspZ's files, as check_hsps found them """
+    its files, its RUNS_FILE, LASTZ_MEMORY_FILE, LASTZ_WORK_FILE, the bins of the genomes its runs are of (linked to
+    those in work_dir, whose file_digest bin_files has) and, last, its MANIFEST_FILE.  files has the file_digest of
+    hspZ's files, as check_hsps found them """
     os.mkdir(segments_out)
-    memory = lastz_memory(target, query, opts)
-    two_bits = [target.path, query.path]
-    two_bit_files = dict(zip(TWO_BIT_FILES, digests('/', [os.path.abspath(path) for path in two_bits], 2)))
     for i, runs in enumerate(batches):
         batch_dir = os.path.join(segments_out, BATCH_DIR.format(i))
         os.mkdir(batch_dir)
-        batch_files = dict(two_bit_files)
-        work = 0.0
+        batch_files = {}
+        work, memory = 0.0, LASTZ_OVERHEAD
         for strand, names in runs:
             for name in names:
                 os.replace(os.path.join(segments_dir, name), os.path.join(batch_dir, name))
                 batch_files[name] = files[name]
-            work += run_work(sum(files[name][0] for name in names), target, query, opts)
+            target_bin, query_bin = run_bins(names)
+            work += run_work(sum(files[name][0] for name in names), bins.bases('target', target_bin),
+                             bins.bases('query', query_bin))
+            memory = max(memory, lastz_memory(bins.bases('target', target_bin), bins.longest('query', query_bin)))
+            for name in BIN_FILE.format('target', target_bin), BIN_FILE.format('query', query_bin):
+                if name not in batch_files:
+                    link_or_copy(os.path.join(work_dir, name), os.path.join(batch_dir, name))
+                    batch_files[name] = bin_files[name]
         with open(os.path.join(batch_dir, RUNS_FILE), 'w') as runs_file:
             runs_file.writelines('{}\t{}\n'.format(strand, ' '.join(names)) for strand, names in runs)
         with open(os.path.join(batch_dir, LASTZ_MEMORY_FILE), 'w') as memory_file:
             memory_file.write('{}\n'.format(memory))
         with open(os.path.join(batch_dir, LASTZ_WORK_FILE), 'w') as work_file:
             work_file.write('{}\n'.format(int(work) + 1))
-        for name, path in zip(TWO_BIT_FILES, two_bits):
-            link_or_copy(path, os.path.join(batch_dir, name))
         write_manifest(batch_dir, batch_files, opts['threads'])
 
 
@@ -709,15 +823,18 @@ def extend_segments(job, segments_paths, strand, target, query, lastz_opts, work
 
 
 def run_lastz(runs, target, query, opts, work_dir, output):
-    """ Extend each run of segment files with lastz, opts['threads'] runs at a time, and write the alignments to
-    output in the runs' order """
+    """ Extend each run of segment files with lastz, opts['threads'] runs at a time, the biggest first so that the
+    last to finish are small ones, and write the alignments to output in the runs' order """
     if shutil.which('lastz') is None:
         raise HspzError('lastz not found: it must be in the PATH')
+    sizes = [sum(os.path.getsize(path) for path in paths) for strand, paths in runs]
     executor = ThreadPoolExecutor(max_workers=opts['threads'])
     try:
-        futures = [executor.submit(extend_segments, job, paths, strand, target, query, opts['lastz'],
-                                   work_dir) for job, (strand, paths) in enumerate(runs)]
-        for future in futures:
+        futures = {}
+        for job in sorted(range(len(runs)), key=lambda job: (-sizes[job], job)):
+            strand, paths = runs[job]
+            futures[job] = executor.submit(extend_segments, job, paths, strand, target, query, opts['lastz'], work_dir)
+        for future in (futures[job] for job in range(len(runs))):
             alignments_path = future.result()
             with open(alignments_path, 'rb') as alignments_file:
                 shutil.copyfileobj(alignments_file, output)
@@ -731,49 +848,54 @@ def align(opts, work_dir, output):
     """ Run hspZ on the two genomes and then lastz on what it finds, writing the alignments to output -- or
     one of the two alone, hspZ leaving its segment files in --segmentsOut for the lastz of --segmentsIn """
     if opts['segments_in'] is not None:
-        # the batch, the genomes in it included, is checked before anything in it is read
+        # the batch, the genomes' bins in it included, is checked before anything in it is read
         segments_dir = os.path.abspath(opts['segments_in'])
         if not os.path.isdir(segments_dir):
             raise HspzError('--segmentsIn {} is not a directory'.format(segments_dir))
         start = time.time()
         check_manifest(segments_dir, opts['threads'])
         log('checked the files in {} in {:.0f}s'.format(segments_dir, time.time() - start))
-
-    start = time.time()
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
-                                     zip(TWO_BIT_FILES, opts['genomes'])))
-    target_two_bit, query_two_bit = two_bits
-    log('made 2bit files in {:.0f}s'.format(time.time() - start))
-    check_lengths(target_two_bit, 'target')
-    check_lengths(query_two_bit, 'query')
-
-    if opts['segments_in'] is not None:
         runs = read_runs(segments_dir)
+        target, query = lastz_genomes(segments_dir, work_dir)
     else:
+        start = time.time()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
+                                         zip(TWO_BIT_FILES, opts['genomes'])))
+        target_two_bit, query_two_bit = two_bits
+        log('made 2bit files in {:.0f}s'.format(time.time() - start))
+        check_lengths(target_two_bit, 'target')
+        check_lengths(query_two_bit, 'query')
+
         segments_dir = os.path.join(work_dir, 'segments')
         seconds, hsps = run_hspz(target_two_bit.path, query_two_bit.path, segments_dir, opts, work_dir)
         log('hspZ took {:.0f}s'.format(seconds))
         start = time.time()
         hspz_files = check_hsps(segments_dir, hsps, opts['threads'])
         log('checked that its segment files hold the {} HSPs it found in {:.0f}s'.format(hsps, time.time() - start))
-        runs = plan_runs(segments_dir, {name: digest[0] for name, digest in hspz_files.items()})
+        sizes = {name: digest[0] for name, digest in hspz_files.items()}
+        runs = plan_runs(segments_dir, sizes)
+
+        # the bins of the genomes that lastz will read, as hspZ made them
+        start = time.time()
+        bins = Bins(os.path.join(work_dir, PLAN_FILE), target_two_bit, query_two_bit) if runs else None
+        bin_files = write_bins(bins, runs, work_dir, opts['threads'])
+        log('wrote the {} bins of the genomes that the HSPs are of, {} bytes, in {:.0f}s'.format(
+            len(bin_files), sum(digest[0] for digest in bin_files.values()), time.time() - start))
 
         if opts['segments_out'] is not None:
             start = time.time()
-            batches = plan_batches(runs, {name: digest[0] for name, digest in hspz_files.items()}, opts['batch_size'])
-            write_batches(segments_dir, opts['segments_out'], batches, hspz_files, target_two_bit, query_two_bit, opts)
-            log('left {} segment files in {} runs in {} batches in {}, with their {}, in {:.0f}s'.format(
-                sum(len(names) for strand, names in runs), len(runs), len(batches), opts['segments_out'],
-                MANIFEST_FILE, time.time() - start))
+            batches = plan_batches(runs, sizes, opts['batch_size'])
+            write_batches(segments_dir, opts['segments_out'], batches, hspz_files, bins, bin_files, work_dir, opts)
+            log('left {} segment files of {} bytes in {} runs in {} batches in {}, with their {}, in {:.0f}s'.format(
+                sum(len(names) for strand, names in runs), sum(sizes.values()), len(runs), len(batches),
+                opts['segments_out'], MANIFEST_FILE, time.time() - start))
             return
         runs = [(strand, [os.path.join(segments_dir, name) for name in names]) for strand, names in runs]
+        target, query = (LastzGenome([os.path.join(work_dir, name) for name in bin_files
+                                      if BIN_FILE_NAME.match(name).group(1) == genome], work_dir)
+                         for genome in ('target', 'query'))
 
-    start = time.time()
-    target, query = LastzGenome(target_two_bit, work_dir), LastzGenome(query_two_bit, work_dir)
-    if len(target.files) + len(query.files) > 2:
-        log('cut the genomes into {} and {} 2bit files for lastz in {:.0f}s'.format(len(target.files), len(query.files),
-                                                                                    time.time() - start))
     start = time.time()
     log('running lastz {} on {} segment files in {} runs, {} at a time'.format(
         ' '.join(opts['lastz']), sum(len(paths) for strand, paths in runs), len(runs), opts['threads']))
