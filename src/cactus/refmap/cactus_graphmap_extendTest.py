@@ -920,9 +920,9 @@ class TestMinigraphMapBatch(unittest.TestCase):
                             ('minigraphMapBatchCores', '')):
             with self.assertRaisesRegex(RuntimeError, '<graphmap {}> must be'.format(name)):
                 minigraph_map_batch_config(self.config(**{name: value}), 6)
-        # the stock config parses
+        # the stock config: on, 4e9 bytes on 32 cores
         config_path = os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')
-        self.assertEqual(minigraph_map_batch_config(ET.parse(config_path).getroot())[1], 32)
+        self.assertEqual(minigraph_map_batch_config(ET.parse(config_path).getroot()), (4000000000, 32))
 
     def test_memory_and_cores(self):
         gfa = 3 * 10**9
