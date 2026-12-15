@@ -1138,42 +1138,41 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
         # Toil refuses a job that asks for more than --maxCores or --maxDisk, on any batch system, and none can run
         # one that asks for more cores than a node has (CACTUS_MAX_CORES: --maxCores, the machine, the biggest
         # Slurm node)
-        if options.maxCores:
-            batch_cores = min(batch_cores, int(options.maxCores))
-        if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
-            batch_cores = min(batch_cores, cactus_cpu_count())
         max_cores = int(os.environ.get('CACTUS_MAX_CORES', sys.maxsize))
-        if max_cores >= 2**20:
-            # no limit known (another batch system, without --maxCores): no more cores than the one-genome jobs
-            # a batch stands in for, which ask for mg_cores
-            max_cores = mg_cores
-        batch_cores = max(1, min(batch_cores, max_cores))
+        if options.maxCores:
+            max_cores = min(max_cores, int(options.maxCores))
+        if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+            max_cores = min(max_cores, cactus_cpu_count())
         max_disk = int(options.maxDisk) if getattr(options, 'maxDisk', None) else sys.maxsize
         # the most memory a job may ask for (cactus_clamp_memory)
         max_memory = int(os.environ.get('CACTUS_MAX_MEMORY', sys.maxsize))
+        slurm_nodes_known = os.environ.get('CACTUS_SLURM_NODES_KNOWN') == '1'
         to_map = [(event, fasta_raw_size(fa_id)) for event, fa_id in fa_id_map.items() if not (in_gaf_map and event in in_gaf_map)]
         batches = minigraph_map_batches(to_map, batch_bytes)
+        calls, batched_genomes, cores_cap = 0, 0, batch_cores
         for i, batch in enumerate(batches):
             fa_ids = [fa_id_map[event] for event in batch]
             fa_sizes = [fasta_raw_size(fa_id) for fa_id in fa_ids]
             fa_bytes = sum(fa_sizes)
             batch_name = '{}.batch{}of{}'.format(options.mg_chrom_name, i + 1, len(batches))
-            # a batch the run may not ask enough memory for maps fewer genomes at once, on fewer cores.  with no
-            # limit known (another batch system, without --maxMemory), no more than the biggest of the one-genome
-            # jobs it stands in for would ask
-            batch_max_memory = max_memory if max_memory < sys.maxsize else max(one_genome_memory(s) for s in fa_sizes)
-            cores = minigraph_map_batch_fit_cores(gfa_id.size, fa_sizes, batch_cores, batch_max_memory)
+            # a batch the run may not ask enough memory for maps fewer genomes at once, on fewer cores
+            cores_cap, memory_cap = minigraph_map_batch_limits(options.batchSystem, batch_cores, mg_cores,
+                                                               max(one_genome_memory(s) for s in fa_sizes),
+                                                               max_cores, max_memory, slurm_nodes_known)
+            cores = minigraph_map_batch_fit_cores(gfa_id.size, fa_sizes, cores_cap, memory_cap)
             if cores == 0:
                 RealtimeLogger.info('{} would need {} bytes of memory even on one core, more than a job may ask for ({}): '
                                     'its {} genomes are mapped one per job instead'.format(
-                                        batch_name, minigraph_map_batch_memory(gfa_id.size, fa_sizes, 1), batch_max_memory,
+                                        batch_name, minigraph_map_batch_memory(gfa_id.size, fa_sizes, 1), memory_cap,
                                         len(batch)))
                 continue
-            if cores < batch_cores:
+            if cores < cores_cap:
                 RealtimeLogger.info('{} maps on {} cores rather than {}, which would need {} bytes of memory: more than a '
-                                    'job may ask for ({})'.format(batch_name, cores, batch_cores,
-                                                                 minigraph_map_batch_memory(gfa_id.size, fa_sizes, batch_cores),
-                                                                 batch_max_memory))
+                                    'job may ask for ({})'.format(batch_name, cores, cores_cap,
+                                                                 minigraph_map_batch_memory(gfa_id.size, fa_sizes, cores_cap),
+                                                                 memory_cap))
+            calls += 1
+            batched_genomes += len(batch)
             batch_job = top_job.addChildJobFn(minigraph_map_batch, config, batch_name, batch, fa_ids, gfa_id, scores_id=scores_id,
                                               gaf_only=gaf_only, reference=reference,
                                               cores=cores,
@@ -1183,8 +1182,10 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
                                                                        io_bytes=2*fa_bytes + gfa_id.size))
             for event in batch:
                 batch_jobs[event] = batch_job
-        RealtimeLogger.info('Mapping {} genomes of {} in {} minigraph calls of up to {} bytes of fasta on up to {} cores'.format(
-            len(to_map), options.mg_chrom_name, len(batches), batch_bytes, batch_cores))
+        # the calls issued: a batch too big for a job is not one
+        RealtimeLogger.info('Mapping {} genomes of {} in {} minigraph calls of up to {} bytes of fasta on up to {} cores{}'.format(
+            batched_genomes, options.mg_chrom_name, calls, batch_bytes, cores_cap,
+            ', and {} genomes one per job'.format(len(to_map) - batched_genomes) if batched_genomes < len(to_map) else ''))
 
     for event, fa_id in fa_id_map.items():
         if event in batch_jobs:
@@ -1544,6 +1545,23 @@ def minigraph_map_batch_fit_cores(gfa_bytes, fa_sizes, cores, max_memory):
         if minigraph_map_batch_memory(gfa_bytes, fa_sizes, fit) <= max_memory:
             return fit
     return 0
+
+def minigraph_map_batch_limits(batch_system, batch_cores, one_genome_cores, one_genome_memory, max_cores=sys.maxsize,
+                               max_memory=sys.maxsize, slurm_nodes_known=False):
+    """ (cores, memory): the most cores a minigraph_map_batch() job asks for, and the most memory it may ask for
+    (which minigraph_map_batch_fit_cores() then fits it to, on fewer cores if need be).  batch_cores is
+    <graphmap minigraphMapBatchCores>; one_genome_cores and one_genome_memory are what the one-genome jobs the batch
+    stands in for would ask (cpu, which --mapCores sets, and the biggest of their memory); max_cores and max_memory
+    are CACTUS_MAX_CORES and CACTUS_MAX_MEMORY (--maxCores, --maxMemory, and the machine or the biggest Slurm node).
+    On single_machine, and on Slurm when sinfo could be read, those are the nodes' own, and a batch is fitted to them.
+    On any other batch system (or Slurm without sinfo) cactus cannot see the nodes, and --maxCores and --maxMemory
+    may be caps on the whole run rather than any node's size: a batch asks for no more cores and memory than the
+    jobs it stands in for, which a node that could run those can run, and --maxCores and --maxMemory cap it further.
+    Decided by the batch system, not by whether a limit happens to be set """
+    system = batch_system.lower()
+    if system in ('single_machine', 'singlemachine') or (system == 'slurm' and slurm_nodes_known):
+        return max(1, min(batch_cores, max_cores)), max_memory
+    return max(1, min(batch_cores, one_genome_cores, max_cores)), min(max_memory, one_genome_memory)
 
 def minigraph_map_batch_secs(fa_bytes, cores, gaf_only=False):
     """ walltime estimate for a minigraph_map_batch() job """

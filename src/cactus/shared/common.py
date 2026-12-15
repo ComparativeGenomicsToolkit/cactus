@@ -256,6 +256,7 @@ def cactus_override_toil_options(options):
         options.defaultCores = max(1, int(options.defaultCores))
 
     # store toil memory limits here so we can get at them without carrying options around
+    slurm_max_mem = slurm_max_cores = None
     max_mem = human2bytes(str(options.maxMemory)) if options.maxMemory else sys.maxsize
     if options.batchSystem.lower() in ['single_machine', 'singleMachine']:
         max_mem = min(max_mem, physicalMemory())
@@ -280,6 +281,10 @@ def cactus_override_toil_options(options):
         if slurm_max_cores:
             max_cores = min(max_cores, slurm_max_cores)
     os.environ['CACTUS_MAX_CORES'] = str(max_cores)
+    # whether sinfo told us Slurm's nodes.  The batched minigraph mapping fits a batch to them; without them, as on any
+    # batch system but single_machine and Slurm, where --maxCores and --maxMemory may be caps on the whole run, a batch
+    # asks for no more than the one-genome jobs it stands in for (minigraph_map_batch_limits)
+    os.environ['CACTUS_SLURM_NODES_KNOWN'] = '1' if slurm_max_mem and slurm_max_cores else '0'
 
     # store the walltime knobs here so cactus_walltime() can get at them without carrying
     # options around, and so they propagate to workers just like the memory limits above

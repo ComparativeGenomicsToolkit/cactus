@@ -35,6 +35,7 @@ import random
 import re
 import resource
 import shutil
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -48,6 +49,7 @@ from cactus.refmap.cactus_graphmap import (
     one_to_one_filter_options, divergent_stretch_filter_options, divergent_stretch_rehome, paf_unalign_options,
     add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event,
     minigraph_map_batches, minigraph_map_batch_config, minigraph_map_batch_memory, minigraph_map_batch_fit_cores,
+    minigraph_map_batch_limits,
     split_lines_by_event, rebase_junction_rows, JUNCTION_COLUMNS, MINIGRAPH_MAP_BATCH_MAX_GENOMES)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
@@ -917,7 +919,7 @@ class TestMinigraphMapBatch(unittest.TestCase):
                             ('minigraphMapBatchCores', '')):
             with self.assertRaisesRegex(RuntimeError, '<graphmap {}> must be'.format(name)):
                 minigraph_map_batch_config(self.config(**{name: value}), 6)
-        # the stock config parses, to batching off
+        # the stock config parses
         config_path = os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')
         self.assertEqual(minigraph_map_batch_config(ET.parse(config_path).getroot())[1], 32)
 
@@ -939,6 +941,31 @@ class TestMinigraphMapBatch(unittest.TestCase):
         self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5] - 1), 5)
         self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0]), 1)
         self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0] - 1), 0)
+
+    def test_limits(self):
+        G = 10**9
+        big = 2 * 10**12
+        # (batch system, slurm nodes known, max cores, max memory) -> (cores, memory) for a batch of 32 cores whose
+        # genomes would each ask 4 cores and at most 30 GB on their own
+        def limits(system, known=False, max_cores=sys.maxsize, max_memory=sys.maxsize, batch_cores=32):
+            return minigraph_map_batch_limits(system, batch_cores, 4, 30 * G, max_cores, max_memory, known)
+        # the nodes are known: fitted to them, and to --maxCores and --maxMemory, which are in max_cores and max_memory
+        self.assertEqual(limits('slurm', True, 256, big), (32, big))
+        self.assertEqual(limits('slurm', True, 16, big), (16, big))
+        self.assertEqual(limits('single_machine', False, 8, 64 * G), (8, 64 * G))
+        self.assertEqual(limits('singleMachine', False, 64, 512 * G, batch_cores=48), (48, 512 * G))
+        # anywhere else, what the one-genome jobs would ask, whether or not --maxCores and --maxMemory are given
+        for system in ('lsf', 'gridengine', 'kubernetes', 'torque', 'htcondor'):
+            self.assertEqual(limits(system), (4, 30 * G))
+            self.assertEqual(limits(system, max_cores=512, max_memory=4 * big), (4, 30 * G))
+            # and no more than they allow
+            self.assertEqual(limits(system, max_cores=2, max_memory=20 * G), (2, 20 * G))
+            self.assertEqual(limits(system, batch_cores=3), (3, 30 * G))
+        # Slurm without sinfo: as anywhere else, even with --maxCores and --maxMemory
+        self.assertEqual(limits('slurm', False), (4, 30 * G))
+        self.assertEqual(limits('Slurm', False, 64, big), (4, 30 * G))
+        # never below one core
+        self.assertEqual(minigraph_map_batch_limits('lsf', 32, 0, 30 * G), (1, 30 * G))
 
     def test_split_lines_by_event(self):
         temp_dir = tempfile.mkdtemp()
