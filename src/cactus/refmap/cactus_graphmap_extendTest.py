@@ -37,10 +37,11 @@ import resource
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 
-from cactus.shared.common import cactusRootPath
+from cactus.shared.common import cactusRootPath, cactus_slurm_max_cores
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
@@ -1037,6 +1038,60 @@ class TestMinigraphMapBatch(unittest.TestCase):
             in_file.write('id=a#1|c1\t1\t2\n')
         with self.assertRaisesRegex(RuntimeError, 'unexpected junction row'):
             rebase_junction_rows(in_path, prefixes, out_paths, {'a#1': 0, 'b#1': 5, 'c#1': 10})
+
+
+class TestSlurmMaxCores(unittest.TestCase):
+    """ cactus_slurm_max_cores() on partitions as Toil's PartitionSet parses sinfo, without running it """
+
+    def partition_set(self, *partitions):
+        try:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+        except ImportError:
+            self.skipTest('no Toil Slurm batch system')
+        class Partitions(SlurmBatchSystem.PartitionSet):
+            def __init__(self):
+                # Toil's own get_partition(), on these partitions: (name, gres, time limit, priority, cpus)
+                self.all_partitions = [SlurmBatchSystem.PartitionInfo(name, gres, time, priority, cpus, '1000000')
+                                       for name, gres, time, priority, cpus in partitions]
+                self._get_gpu_partitions()
+        return Partitions()
+
+    def max_cores(self, partition_set, slurm_partition=None, slurm_pe=None, slurm_time=None):
+        options = types.SimpleNamespace(slurm_partition=slurm_partition, slurm_pe=slurm_pe, slurm_time=slurm_time)
+        return cactus_slurm_max_cores(options, partition_set)
+
+    def test_partitions_a_job_can_land_on(self):
+        hour, day = 3600, 86400
+        # short jobs go to the 16-core partition, long ones to the 64-core one: a job may land on either.  The GPU
+        # partition is never picked while one without GPUs has the time, and "big" never, as "long" has the same time
+        # at a lower priority
+        cluster = self.partition_set(('short', False, hour, 500, '16'), ('long', False, 14 * day, 500, '64'),
+                                     ('gpu', True, 7 * day, 500, '128'), ('big', False, 14 * day, 600, '256'))
+        self.assertEqual(self.max_cores(cluster), 16)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='long'), 64)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='gpu'), 128)
+        # a job of more than one core goes to --slurmPE before --slurmPartition
+        self.assertEqual(self.max_cores(cluster, slurm_partition='short', slurm_pe='big'), 256)
+        # --slurmTime gives every job that time limit, so one partition
+        self.assertEqual(self.max_cores(cluster, slurm_time=2 * day), 64)
+        # a partition that is not there does not narrow it
+        self.assertEqual(self.max_cores(cluster, slurm_partition='nope'), 16)
+        # a GPU partition is picked when it alone has the time
+        self.assertEqual(self.max_cores(self.partition_set(('short', False, hour, 500, '16'),
+                                                           ('gpu', True, 7 * day, 500, '8'))), 8)
+        # emerald: nodes that differ are written 256+, the fewest; a partition of nodes with and without GPUs is two
+        # lines; partitions whose time is unlimited parse to inf
+        emerald = self.partition_set(('short', False, hour, 500, '256+'), ('medium', False, 12 * hour, 500, '256+'),
+                                     ('long', False, 14 * day, 500, '256+'), ('gpu', True, 7 * day, 5000, '256'),
+                                     ('high_priority', True, 7 * day, 65000, '256'),
+                                     ('high_priority', False, 7 * day, 65000, '256+'),
+                                     ('forever', False, float('inf'), 500, '512'))
+        self.assertEqual(self.max_cores(emerald), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='high_priority'), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='forever'), 512)
+        # nothing known
+        self.assertIsNone(self.max_cores(self.partition_set()))
+        self.assertIsNone(self.max_cores(self.partition_set(('short', False, hour, 500, 'n/a'))))
 
 
 if __name__ == '__main__':

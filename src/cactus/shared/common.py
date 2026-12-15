@@ -141,14 +141,22 @@ def cactus_slurm_max_memory(options):
     # node's full RealMemory can otherwise sit pending forever.
     return int(max_mb * 1024 * 1024 * 0.95)
 
-def cactus_slurm_max_cores(options):
-    """ The most CPUs of any node a job could be scheduled onto on the Slurm cluster, or None if it can't be
-    determined: the cores analogue of cactus_slurm_max_memory(), narrowed to the --slurmPartition partition
-    when there is one.  A job that asks for more CPUs than every node has cannot be submitted at all.  sinfo
-    writes a partition whose nodes differ as 256+, the fewest of them, which is taken as is """
+def cactus_slurm_max_cores(options, partition_set=None):
+    """ The most CPUs a job may ask for on the Slurm cluster and still be scheduled, or None if it can't be determined:
+    the cores analogue of cactus_slurm_max_memory().  A job that asks for more CPUs than every node of its partition
+    has cannot be submitted at all.  A partition's is its biggest node's; sinfo writes a partition whose nodes differ
+    as 256+, the fewest of them, which is taken as is.  Toil sends a job of more than one core to --slurmPE if that is
+    given, else to --slurmPartition, else to the partition PartitionSet.get_partition() picks for its time limit
+    (--slurmTime, or its walltime).  It picks by time alone, so without those options this is the smallest over the
+    partitions it can pick for any time: on a cluster whose short partition has 16-core nodes and whose long one 64,
+    a 32-core job with a short walltime would go to the short one, and sbatch would refuse it.  (It never picks a GPU
+    partition while a partition without GPUs has the time.)  partition_set is for testing: Toil's PartitionSet, which
+    runs sinfo, by default """
     try:
-        from toil.batchSystems.slurm import SlurmBatchSystem
-        partitions = SlurmBatchSystem.PartitionSet().all_partitions
+        if partition_set is None:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+            partition_set = SlurmBatchSystem.PartitionSet()
+        partitions = partition_set.all_partitions
     except Exception as e:
         logger.warning('Unable to query Slurm for node CPUs ({}); not clamping job cores'.format(e))
         return None
@@ -162,10 +170,23 @@ def cactus_slurm_max_cores(options):
             partition_max_cpus[partition.partition_name] = max(partition_max_cpus.get(partition.partition_name, 0), cpus)
     if not partition_max_cpus:
         return None
-    target_partition = getattr(options, 'slurm_partition', None)
+    target_partition = getattr(options, 'slurm_pe', None) or getattr(options, 'slurm_partition', None)
+    if not target_partition and getattr(options, 'slurm_time', None):
+        try:
+            target_partition = partition_set.get_partition(options.slurm_time)
+        except Exception:
+            target_partition = None
     if target_partition and target_partition in partition_max_cpus:
         return partition_max_cpus[target_partition]
-    return max(partition_max_cpus.values())
+    # the partitions Toil can pick: which one it picks only changes at a partition's time limit
+    chosen = set()
+    for time_limit in sorted({partition.time_limit for partition in partitions}):
+        try:
+            chosen.add(partition_set.get_partition(time_limit))
+        except Exception:
+            continue
+    chosen_cpus = [partition_max_cpus[name] for name in chosen if name in partition_max_cpus]
+    return min(chosen_cpus) if chosen_cpus else max(partition_max_cpus.values())
 
 def cactus_slurm_max_walltime(options):
     """ Query the Slurm cluster for the longest walltime any reachable partition will accept,
