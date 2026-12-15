@@ -1479,9 +1479,19 @@ def minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, sc
 # duplications take up to ~38 bytes per byte in flight (chr22, 30 genomes, 1.46 GB: 80.7 GB where 74.4 was asked;
 # chrY, chr19 and chr14 also reached their request).  10x and 42x ask at least 1.14x every peak measured (median
 # 1.4x): those five batches rerun without a limit, the run's other 69, and 32 chr20 haplotypes on graphs of 30, 864
-# and 2,000 haplotypes
+# and 2,000 haplotypes.
+# The minigraph of cactus PR #2147 (ffdab9c) takes more at 32 threads.  Over the 30-way's chromosomes, 33 batches of
+# 14-30 genomes mapped with each minigraph on the same inputs peaked 8.3 GiB higher with it at the median (0.1 to
+# 17.3), up to 86.0 GiB of the 86.2 asked (chr22; chr19 0.94 and chrY 0.93 of theirs, where b6a4990's highest was
+# 0.87).  On one node, chr21 as one batch of 30 genomes took 57.7 GiB with b6a4990 and 63.6 with ffdab9c at 32
+# threads (63.5 without its --wfa-n-run), but 40.2 and 39.5 at 16.  So it is not a fixed cost per thread: it shows
+# when every genome of the batch is in flight at once.  And it did not grow with the bytes in flight (0 to about
+# 9 GiB per GB), so a higher factor on those would not fit it: 48x for 42x would leave chr22 at 0.91 of its request
+# and add about 22 GB to every chr1 batch.  0.4 GB per core (12.8 GB at 32) asks at least 1.14x every peak of
+# either minigraph at 32 threads (ffdab9c's highest is 0.88 of its request).  Measured at 32 and 16 threads only
 MINIGRAPH_MAP_BATCH_GFA_MEM = 10
 MINIGRAPH_MAP_BATCH_FA_MEM = 42
+MINIGRAPH_MAP_BATCH_CORE_MEM = int(0.4e9)
 MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
 MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
 MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
@@ -1515,12 +1525,14 @@ def minigraph_map_batch_config(config_node, default_cores=1):
                   'a whole number of cores, at least 1'))
 
 def minigraph_map_batch_memory(gfa_bytes, fa_sizes, cores):
-    """ memory for a minigraph_map_batch() job: the graph and its index, which every job pays once, and the
-    working memory of the contigs minigraph maps at once, one per thread: at most the biggest genomes of the
-    batch, as many as it has cores (a genome is a chromosome here, in one or a few contigs).  The filter chain
-    runs after minigraph has exited and holds less: the graph, its node sequences and the batch's fasta """
-    in_flight = sum(sorted(fa_sizes, reverse=True)[:max(1, int(cores))])
-    return max(MINIGRAPH_MAP_BATCH_GFA_MEM * gfa_bytes + MINIGRAPH_MAP_BATCH_FA_MEM * in_flight,
+    """ memory for a minigraph_map_batch() job: the graph and its index, which every job pays once, the working
+    memory of the contigs minigraph maps at once, one per thread: at most the biggest genomes of the batch, as many
+    as it has cores (a genome is a chromosome here, in one or a few contigs), and a margin per thread.  The filter
+    chain runs after minigraph has exited and holds less: the graph, its node sequences and the batch's fasta """
+    cores = max(1, int(cores))
+    in_flight = sum(sorted(fa_sizes, reverse=True)[:cores])
+    return max(MINIGRAPH_MAP_BATCH_GFA_MEM * gfa_bytes + MINIGRAPH_MAP_BATCH_FA_MEM * in_flight +
+               MINIGRAPH_MAP_BATCH_CORE_MEM * cores,
                3 * gfa_bytes + 2 * sum(fa_sizes))
 
 def minigraph_map_batch_fit_cores(gfa_bytes, fa_sizes, cores, max_memory):
