@@ -14,7 +14,8 @@ the runs in batches (--batchSize), each of which can be given to a lastz half of
 batches, put together in their order, are what one lastz half on all of them would give.
 
 lastz reads the genomes as hspZ binned them (PLAN_FILE): a 2bit file for each bin (BIN_FILE), of which a batch
-has those its runs are of only, which on genomes of many chromosomes is a small part of them.
+has those its runs are of only, which on genomes of many chromosomes is a small part of them.  The files of each genome
+are named for it (genome_names), so that a lastz's command line says what it aligns.
 
 No HSP is lost without an error: hspZ's segment files must hold as many as it says it found (HSP_COUNT), and the
 lastz half checks that it has every file the hspZ half left, as it left it (MANIFEST_FILE).
@@ -77,10 +78,18 @@ TWO_BIT_LONG_FASTA_BYTES = 14 * 10**9
 PLAN_FILE = 'hspz-plan.tsv'
 PLAN_SIDES = {'reference': 'target', 'query': 'query'}
 
-# A bin of a genome as lastz reads it: a 2bit file of version 0 with the bin's sequences, in the genome's order.  A run
-# of lastz is on one bin of each genome, its segment files being of one reference bin and one query bin
+# The two genomes, as this has them: hspZ's reference is the target
+GENOMES = ('target', 'query')
+
+# The characters of a genome's name (genome_names), which its files are named for: lastz takes the square brackets of
+# a file's name for its own
+GENOME_NAME = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._-]*$')
+
+# A bin of a genome as lastz reads it: a 2bit file of version 0 with the bin's sequences, in the genome's order, named
+# for the genome and the bin.  A run of lastz is on one bin of each genome, its segment files being of one reference bin
+# and one query bin
 BIN_FILE = '{}.bin{}.2bit'
-BIN_FILE_NAME = re.compile(r'^(target|query)\.bin(\d+)\.2bit$')
+BIN_FILE_NAME = re.compile(r'^(.+)\.bin(\d+)\.2bit$')
 
 # The most bases lastz takes as one sequence: Cactus builds it with 31-bit positions (lastz --version says
 # "sequence=31-bit"), of which it keeps a few for itself.  [multiple] has it put the targets it is given into one
@@ -127,8 +136,12 @@ RUNS_FILE = 'runs'
 # --segmentsIn takes, with the bins of the genomes its runs are of (BIN_FILE) in it too
 BATCH_DIR = 'batch{}'
 
-# The genomes as hspZ reads them, made in the work directory
-TWO_BIT_FILES = ('target.2bit', 'query.2bit')
+# A genome as hspZ reads it, made in the work directory, named for the genome
+TWO_BIT_FILE = '{}.2bit'
+
+# The file --segmentsOut leaves beside hspZ's with the names of the genomes, which their bins are named for: a line
+# with the target's, and one with the query's
+GENOMES_FILE = 'genomes'
 
 # What hspZ prints at the end of a run, of the HSPs it found: its segment files hold a line for each
 HSP_COUNT = re.compile(r'^#HSPs: (\d+)$')
@@ -152,7 +165,8 @@ and lastz for the gapped extension.
   --output=<file>       where to write the alignments (default: stdout)
   --segmentsOut=<dir>   run hspZ only, which is all that uses a GPU: leave its segment files in <dir>, which
                         must not exist, and write no alignments.  They are in batches, <dir>/{batch}, each with
-                        the bins of the genomes its runs are of ({bins}), {memory} (the most memory
+                        the bins of the genomes its runs are of ({bins}, each genome named for its file,
+                        without the extension, in {genomes}), {memory} (the most memory
                         one lastz of --segmentsIn on it will need, in bytes), {work} (its work, in seconds
                         of one core) and {manifest} (the size and SHA-256 of each of its files)
   --batchSize=<bytes>   with --segmentsOut: batches of runs of up to that many bytes of segment files each, or of
@@ -170,7 +184,8 @@ lastz options, by where they go:
 
 hspZ is given --max-hits {max_hits}, for the same HSPs whatever the memory of the GPU, unless --hspz:max-hits says
 otherwise (0: as much as the GPU allows).
-""".replace('{batch}', BATCH_DIR.format('<i>')).replace('{bins}', BIN_FILE.format('target|query', '<n>')).replace(
+""".replace('{batch}', BATCH_DIR.format('<i>')).replace('{bins}', BIN_FILE.format('<genome>', '<n>')).replace(
+        '{genomes}', GENOMES_FILE).replace(
         '{memory}', LASTZ_MEMORY_FILE).replace('{work}', LASTZ_WORK_FILE).replace('{manifest}', MANIFEST_FILE).format(
         ' '.join(sorted(HSPZ_OPTIONS)), ' '.join(LASTZ_OPTIONS), max_hits=MAX_HITS)
 
@@ -223,7 +238,7 @@ def parse_args(argv):
         # the genomes' bins are in the batch, as lastz reads them, and covered by its manifest
         if opts['genomes']:
             raise HspzError('--segmentsIn takes the genomes from the batch, which has their bins ({}): give none'.format(
-                BIN_FILE.format('target|query', '<n>')))
+                BIN_FILE.format('<genome>', '<n>')))
     elif len(opts['genomes']) != 2:
         raise HspzError('expected a target and a query, got {}\n\n{}'.format(len(opts['genomes']), usage()))
     if opts['gpus'] < 1 or opts['threads'] < 1:
@@ -375,19 +390,52 @@ class LastzGenome:
             self.files.append(name)
 
 
+def genome_names(paths):
+    """ The names of the target and the query (paths, their files), which the files of them that hspZ and lastz read
+    are named for: each its file's name without the extension, in the characters of GENOME_NAME.  Each is the genome
+    it is (target or query) where it would be no name, and the two are the genome each is too where they would be the
+    same.  No genome's TWO_BIT_FILE is a BIN_FILE """
+    names = []
+    for path, genome in zip(paths, GENOMES):
+        name = re.sub(r'\.gz$', '', os.path.basename(path), flags=re.IGNORECASE)
+        name = re.sub(r'\.(fa|fasta|fna|fas|2bit)$', '', name, flags=re.IGNORECASE)
+        name = re.sub(r'[^A-Za-z0-9._-]', '_', name).lstrip('.-')
+        names.append(re.sub(r'\.(bin\d+)$', r'_\1', name) or genome)
+    if names[0] == names[1]:
+        names = ['{}.{}'.format(name, genome) for name, genome in zip(names, GENOMES)]
+    return names
+
+
+def read_genomes(directory):
+    """ The names of the target and the query, from the GENOMES_FILE in directory """
+    path = os.path.join(directory, GENOMES_FILE)
+    with open(path) as genomes_file:
+        lines = genomes_file.read().split('\n')
+    if len(lines) != 3 or lines[2] != '' or lines[0] == lines[1] or \
+            not all(GENOME_NAME.match(name) for name in lines[:2]):
+        raise HspzError('{} is not a file of the names of two genomes, a line each'.format(path))
+    return lines[:2]
+
+
 def lastz_genomes(directory, work_dir):
-    """ The target and the query as lastz reads them, from the bins of them in directory """
-    names = sorted(os.listdir(directory))
-    return [LastzGenome([os.path.join(directory, name) for name in names
-                         if BIN_FILE_NAME.match(name) and BIN_FILE_NAME.match(name).group(1) == genome], work_dir)
-            for genome in ('target', 'query')]
+    """ The target and the query as lastz reads them, from the bins of them in directory, which are named for them in
+    its GENOMES_FILE """
+    bins = {name: [] for name in read_genomes(directory)}
+    for name in sorted(os.listdir(directory)):
+        match = BIN_FILE_NAME.match(name)
+        if match is not None:
+            if match.group(1) not in bins:
+                raise HspzError('{} in {} is a bin of neither {} nor {}'.format(name, directory, *bins))
+            bins[match.group(1)].append(os.path.join(directory, name))
+    return [LastzGenome(paths, work_dir) for paths in bins.values()]
 
 
 class Bins:
-    """ hspZ's bins of the two genomes (target and query, TwoBits of them), by the plan it wrote (plan_path,
-    PLAN_FILE): the sequences of each, by their index in their genome, in its order """
-    def __init__(self, plan_path, target, query):
+    """ hspZ's bins of the two genomes (target and query, TwoBits of them, whose names are names), by the plan it wrote
+    (plan_path, PLAN_FILE): the sequences of each, by their index in their genome, in its order """
+    def __init__(self, plan_path, target, query, names=GENOMES):
         self.genomes = {'target': target, 'query': query}
+        self.names = dict(zip(GENOMES, names))
         indices = {genome: {name: i for i, name in enumerate(two_bit.names)} for genome, two_bit in self.genomes.items()}
         self.bins = {'target': {}, 'query': {}}
         binned = {'target': set(), 'query': set()}
@@ -425,9 +473,13 @@ class Bins:
                 'reference' if genome == 'target' else genome, number))
         return self.bins[genome][number]
 
+    def file(self, genome, number):
+        """ The name of the bin's BIN_FILE """
+        return BIN_FILE.format(self.names[genome], number)
+
     def write(self, genome, number, work_dir):
         """ The bin as lastz reads it, BIN_FILE in work_dir.  Returns its name """
-        name = BIN_FILE.format(genome, number)
+        name = self.file(genome, number)
         try:
             self.genomes[genome].write(self.members(genome, number), os.path.join(work_dir, name))
         except HspzError as e:
@@ -444,7 +496,7 @@ def run_bins(names):
 def write_bins(bins, runs, work_dir, threads):
     """ The bins the runs are of, as lastz reads them, in work_dir: the file_digest of each, by name """
     needed = sorted(set((genome, number) for strand, names in runs
-                        for genome, number in zip(('target', 'query'), run_bins(names))))
+                        for genome, number in zip(GENOMES, run_bins(names))))
     with ThreadPoolExecutor(max_workers=max(1, threads)) as executor:
         names = list(executor.map(lambda bin: bins.write(bin[0], bin[1], work_dir), needed))
     return dict(zip(names, digests(work_dir, names, threads)))
@@ -621,11 +673,11 @@ def link_or_copy(path, link_path):
         shutil.copyfile(path, link_path)
 
 
-def write_batches(segments_dir, segments_out, batches, files, bins, bin_files, work_dir, opts):
+def write_batches(segments_dir, segments_out, batches, files, genomes, bins, bin_files, work_dir, opts):
     """ Leave the batches of hspZ's segment files, which are in segments_dir, in segments_out: a directory each with
-    its files, its RUNS_FILE, LASTZ_MEMORY_FILE, LASTZ_WORK_FILE, the bins of the genomes its runs are of (linked to
-    those in work_dir, whose file_digest bin_files has) and, last, its MANIFEST_FILE.  files has the file_digest of
-    hspZ's files, as check_hsps found them """
+    its files, its RUNS_FILE, LASTZ_MEMORY_FILE, LASTZ_WORK_FILE, GENOMES_FILE (of genomes, the names of the two), the
+    bins of the genomes its runs are of (linked to those in work_dir, whose file_digest bin_files has) and, last, its
+    MANIFEST_FILE.  files has the file_digest of hspZ's files, as check_hsps found them """
     os.mkdir(segments_out)
     for i, runs in enumerate(batches):
         batch_dir = os.path.join(segments_out, BATCH_DIR.format(i))
@@ -640,7 +692,7 @@ def write_batches(segments_dir, segments_out, batches, files, bins, bin_files, w
             work += run_work(sum(files[name][0] for name in names), bins.bases('target', target_bin),
                              bins.bases('query', query_bin))
             memory = max(memory, lastz_memory(bins.bases('target', target_bin), bins.longest('query', query_bin)))
-            for name in BIN_FILE.format('target', target_bin), BIN_FILE.format('query', query_bin):
+            for name in bins.file('target', target_bin), bins.file('query', query_bin):
                 if name not in batch_files:
                     link_or_copy(os.path.join(work_dir, name), os.path.join(batch_dir, name))
                     batch_files[name] = bin_files[name]
@@ -650,6 +702,8 @@ def write_batches(segments_dir, segments_out, batches, files, bins, bin_files, w
             memory_file.write('{}\n'.format(memory))
         with open(os.path.join(batch_dir, LASTZ_WORK_FILE), 'w') as work_file:
             work_file.write('{}\n'.format(int(work) + 1))
+        with open(os.path.join(batch_dir, GENOMES_FILE), 'w') as genomes_file:
+            genomes_file.writelines(name + '\n' for name in genomes)
         write_manifest(batch_dir, batch_files, opts['threads'])
 
 
@@ -859,9 +913,11 @@ def align(opts, work_dir, output):
         target, query = lastz_genomes(segments_dir, work_dir)
     else:
         start = time.time()
+        names = genome_names(opts['genomes'])
         with ThreadPoolExecutor(max_workers=2) as executor:
-            two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], genome[0], work_dir)),
-                                         zip(TWO_BIT_FILES, opts['genomes'])))
+            two_bits = list(executor.map(lambda genome: TwoBit(make_two_bit(genome[1], TWO_BIT_FILE.format(genome[0]),
+                                                                            work_dir)),
+                                         zip(names, opts['genomes'])))
         target_two_bit, query_two_bit = two_bits
         log('made 2bit files in {:.0f}s'.format(time.time() - start))
         check_lengths(target_two_bit, 'target')
@@ -878,7 +934,7 @@ def align(opts, work_dir, output):
 
         # the bins of the genomes that lastz will read, as hspZ made them
         start = time.time()
-        bins = Bins(os.path.join(work_dir, PLAN_FILE), target_two_bit, query_two_bit) if runs else None
+        bins = Bins(os.path.join(work_dir, PLAN_FILE), target_two_bit, query_two_bit, names) if runs else None
         bin_files = write_bins(bins, runs, work_dir, opts['threads'])
         log('wrote the {} bins of the genomes that the HSPs are of, {} bytes, in {:.0f}s'.format(
             len(bin_files), sum(digest[0] for digest in bin_files.values()), time.time() - start))
@@ -886,7 +942,7 @@ def align(opts, work_dir, output):
         if opts['segments_out'] is not None:
             start = time.time()
             batches = plan_batches(runs, sizes, opts['batch_size'])
-            write_batches(segments_dir, opts['segments_out'], batches, hspz_files, bins, bin_files, work_dir, opts)
+            write_batches(segments_dir, opts['segments_out'], batches, hspz_files, names, bins, bin_files, work_dir, opts)
             log('left {} segment files of {} bytes in {} runs in {} batches in {}, with their {}, in {:.0f}s'.format(
                 sum(len(names) for strand, names in runs), sum(sizes.values()), len(runs), len(batches),
                 opts['segments_out'], MANIFEST_FILE, time.time() - start))
@@ -894,7 +950,7 @@ def align(opts, work_dir, output):
         runs = [(strand, [os.path.join(segments_dir, name) for name in names]) for strand, names in runs]
         target, query = (LastzGenome([os.path.join(work_dir, name) for name in bin_files
                                       if BIN_FILE_NAME.match(name).group(1) == genome], work_dir)
-                         for genome in ('target', 'query'))
+                         for genome in names)
 
     start = time.time()
     log('running lastz {} on {} segment files in {} runs, {} at a time'.format(

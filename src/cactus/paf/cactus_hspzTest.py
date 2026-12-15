@@ -133,6 +133,9 @@ done
 
 LASTZ_OPTIONS = ['--step=2', '--ambiguous=iupac,100,100', '--ydrop=4000', '--hspthresh=2400', '--gappedthresh=2600']
 
+# The names of the test's target and query, whose FASTA files are named for them, as cactus names its chunks of genomes
+GENOME_NAMES = ('simHuman.1_0', 'simMouse.1_0')
+
 
 def reverse_complement(sequence):
     return sequence.translate(str.maketrans('ACGTacgt', 'TGCAtgca'))[::-1]
@@ -194,7 +197,7 @@ class TestCase(unittest.TestCase):
         name, sequence = queries[1]
         queries[1] = (name, sequence[:5000] + 'N' * 40 + sequence[5040:9000].lower() + sequence[9000:])
         paths = []
-        for genome, sequences in ('target', targets), ('query', queries):
+        for genome, sequences in zip(GENOME_NAMES, (targets, queries)):
             paths.append(os.path.join(self.work_dir, genome + '.fa'))
             with open(paths[-1], 'w') as fasta_file:
                 for name, sequence in sequences:
@@ -268,7 +271,7 @@ class TestCase(unittest.TestCase):
         self.assertEqual(strands, {'+', '-'})
         self.assertGreater(sum(int(line.split('\t')[9]) for line in alignments), 80000)
         # nothing is left behind but the alignments
-        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'target.fa'])
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'simHuman.1_0.fa', 'simMouse.1_0.fa'])
 
     def test_two_halves(self):
         """ hspZ alone, and then lastz alone on the segment files it left, give what the two give together """
@@ -280,7 +283,7 @@ class TestCase(unittest.TestCase):
         self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--gpus=1', '--threads=2',
                                                                                 '--segmentsOut=' + segments_dir]), 0)
         # hspZ's files and nothing else: no alignments yet, and one batch without --batchSize
-        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'query.fa', 'segments', 'target.fa'])
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'segments', 'simHuman.1_0.fa', 'simMouse.1_0.fa'])
         self.assertEqual(os.listdir(segments_dir), [cactus_hspz.BATCH_DIR.format(0)])
         self.assertGreater(len(cactus_hspz.segment_files(batch_dir)), 2)
         with open(self.hspz_log) as log_file:
@@ -291,7 +294,7 @@ class TestCase(unittest.TestCase):
         # lastz's half did not run hspZ, and left hspZ's files as they were
         with open(self.hspz_log) as log_file:
             self.assertEqual(len(log_file.read().splitlines()), 1)
-        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'segments', 'target.fa'])
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'segments', 'simHuman.1_0.fa', 'simMouse.1_0.fa'])
         with open(os.devnull, 'w') as devnull, unittest.mock.patch.object(sys, 'stderr', devnull):
             # hspZ's half does not write over what is there, and lastz's needs it to be, and takes its genomes from it
             self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsOut=' + segments_dir]), 1)
@@ -358,10 +361,11 @@ class TestCase(unittest.TestCase):
                     runs = cactus_hspz.read_runs(batch_dir)
                     self.assertTrue(len(runs) == 1 or batch_size == 0 or
                                     sum(os.path.getsize(path) for strand, paths in runs for path in paths) <= batch_size)
-                    # the bins of the genomes its runs are of, and no others
+                    # the bins of the genomes its runs are of, and no others, each named for its genome's file
                     self.assertEqual(sorted(name for name in os.listdir(batch_dir) if cactus_hspz.BIN_FILE_NAME.match(name)),
                                      sorted(set(cactus_hspz.BIN_FILE.format(genome, number) for strand, paths in runs
-                                                for genome, number in zip(('target', 'query'), cactus_hspz.run_bins(paths)))))
+                                                for genome, number in zip(GENOME_NAMES, cactus_hspz.run_bins(paths)))))
+                    self.assertEqual(cactus_hspz.read_genomes(batch_dir), list(GENOME_NAMES))
                     # its work, for its walltime: of reading the sequences of each run, and extending its segments
                     with open(os.path.join(batch_dir, cactus_hspz.LASTZ_WORK_FILE)) as work_file:
                         self.assertGreater(int(work_file.read()), 0)
@@ -443,7 +447,8 @@ class TestCase(unittest.TestCase):
         names = sorted(os.listdir(segments_dir))
         # the bins of the genomes, as lastz reads them, are in the batch, and the manifest has them too: the stand-in
         # for hspZ has the targets in two and the queries in one
-        bins = [cactus_hspz.BIN_FILE.format(genome, number) for genome, number in (('target', 0), ('target', 1), ('query', 0))]
+        target, query = GENOME_NAMES
+        bins = [cactus_hspz.BIN_FILE.format(genome, number) for genome, number in ((target, 0), (target, 1), (query, 0))]
         self.assertLess(set(bins), set(names))
         manifest_path = os.path.join(segments_dir, cactus_hspz.MANIFEST_FILE)
         with open(manifest_path) as manifest_file:
@@ -529,7 +534,8 @@ class TestCase(unittest.TestCase):
         self.assertEqual(os.listdir(segments_dir), [cactus_hspz.BATCH_DIR.format(0)])
         # and no bins of the genomes, which no run is of
         self.assertEqual(sorted(os.listdir(batch_dir)), sorted([cactus_hspz.LASTZ_MEMORY_FILE, cactus_hspz.LASTZ_WORK_FILE,
-                                                                cactus_hspz.RUNS_FILE, cactus_hspz.MANIFEST_FILE]))
+                                                                cactus_hspz.RUNS_FILE, cactus_hspz.GENOMES_FILE,
+                                                                cactus_hspz.MANIFEST_FILE]))
         os.remove(out_path)
         self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + batch_dir, '--output=' + out_path]), 0)
         self.assertEqual(os.path.getsize(out_path), 0)
@@ -551,7 +557,7 @@ class TestCase(unittest.TestCase):
         hint = '<blast gpuAligner="kegalign">'
         self.assertNotIn(hint, messages['--lastz:nosuchoption'])
         self.assertIn(hint, messages['--hspz:nosuchoption=1'])
-        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'target.fa'])
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'simHuman.1_0.fa', 'simMouse.1_0.fa'])
         # an hspZ that ends well, but whose segment files do not hold all the HSPs it says it found, or that does not
         # say, has failed too, in either way of running it
         segments_dir = os.path.join(self.work_dir, 'segments')
@@ -780,6 +786,29 @@ class TestCase(unittest.TestCase):
             with self.assertRaisesRegex(cactus_hspz.HspzError, 'too big: a smaller hspZ bin'):
                 bins.write('query', 2, long_dir)
 
+    def test_genome_names(self):
+        """ The files of each genome that hspZ and lastz read are named for it, by its file: a name that lastz takes in a
+        file's name, no bin's, and one of each genome """
+        for paths, names in ((['/in/GCA_964263255.1_0.fa', 'GCA_964261635.1_0.fa'], ['GCA_964263255.1_0', 'GCA_964261635.1_0']),
+                             (['a.fasta.gz', 'b.2bit'], ['a', 'b']),
+                             (['my genome[1].fa', '--x.FA'], ['my_genome_1_', 'x']),
+                             (['.fa', 'q.bin3.fa'], ['target', 'q_bin3']),
+                             (['a.fa', 'in/a.fa.gz'], ['a.target', 'a.query']),
+                             (['.fa', '-'], ['target', 'query'])):
+            self.assertEqual(cactus_hspz.genome_names(paths), names)
+            for name in names:
+                self.assertTrue(cactus_hspz.GENOME_NAME.match(name))
+                self.assertIsNone(cactus_hspz.BIN_FILE_NAME.match(cactus_hspz.TWO_BIT_FILE.format(name)))
+        genomes_path = os.path.join(self.work_dir, cactus_hspz.GENOMES_FILE)
+        for text in 'a\nb\n', 'a\na\n', 'a\n', 'a\nb', 'a\nb\nc\n', 'a\nb[1]\n':
+            with open(genomes_path, 'w') as genomes_file:
+                genomes_file.write(text)
+            if text == 'a\nb\n':
+                self.assertEqual(cactus_hspz.read_genomes(self.work_dir), ['a', 'b'])
+            else:
+                with self.assertRaisesRegex(cactus_hspz.HspzError, 'is not a file of the names of two genomes'):
+                    cactus_hspz.read_genomes(self.work_dir)
+
     def test_bins(self):
         """ hspZ's plan must have each sequence of each genome in a bin, once, of its length, and the bins of its
         segment files """
@@ -871,11 +900,11 @@ class TestCase(unittest.TestCase):
              unittest.mock.patch.object(cactus_hspz, 'prepare_segments', prepare):
             self.assertEqual(cactus_hspz.main([self.target, self.query, '--gpus=1', '--threads=2', '--output=' + out_path,
                                                '--workDir=' + self.work_dir] + LASTZ_OPTIONS), 0)
-        self.assertEqual(set(run[0] for runs in prepared for run in runs), {'target.bin0.2bit', 'target.bin1.2bit'})
-        self.assertEqual(set(run[1] for runs in prepared for run in runs), {'query.bin0.2bit'})
+        self.assertEqual(set(run[0] for runs in prepared for run in runs), {'simHuman.1_0.bin0.2bit', 'simHuman.1_0.bin1.2bit'})
+        self.assertEqual(set(run[1] for runs in prepared for run in runs), {'simMouse.1_0.bin0.2bit'})
         self.assertGreater(max(len(runs) for runs in prepared), 1)
         self.assertEqual(self._paf_lines(out_path), self._lastz(LASTZ_OPTIONS))
-        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'query.fa', 'target.fa'])
+        self.assertEqual(sorted(os.listdir(self.work_dir)), ['bin', 'out.paf', 'simHuman.1_0.fa', 'simMouse.1_0.fa'])
 
     def test_too_long(self):
         """ A sequence longer than lastz takes is an error before hspZ runs """
