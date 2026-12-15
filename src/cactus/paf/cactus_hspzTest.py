@@ -8,6 +8,7 @@ The blast phase's other GPU aligner, KegAlign, has stand-ins too, for what Cactu
 Released under the MIT license, see LICENSE.txt
 """
 
+import errno
 import os
 import random
 import re
@@ -300,6 +301,16 @@ class TestCase(unittest.TestCase):
             self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsOut=' + segments_dir]), 1)
             self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + os.path.join(self.work_dir, 'none')]), 1)
             self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsIn=' + batch_dir]), 1)
+        # --segmentsOut on another filesystem than --workDir, where hspZ's files cannot be renamed into it, but copied
+        elsewhere = os.path.join(self.work_dir, 'elsewhere')
+        cross_device = OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        with unittest.mock.patch.object(cactus_hspz.os, 'replace', side_effect=cross_device) as replace:
+            self.assertEqual(cactus_hspz.main([self.target, self.query] + common + ['--segmentsOut=' + elsewhere]), 0)
+        self.assertGreater(replace.call_count, 2)
+        os.remove(out_path)
+        self.assertEqual(cactus_hspz.main(common + ['--segmentsIn=' + os.path.join(elsewhere, cactus_hspz.BATCH_DIR.format(0)),
+                                                    '--output=' + out_path]), 0)
+        self.assertEqual(self._paf_lines(out_path), self._lastz(LASTZ_OPTIONS))
 
     def test_left_align_batches(self):
         """ paffy left_align on each batch's alignments, against its bins written out as FASTA, gives what it gives on

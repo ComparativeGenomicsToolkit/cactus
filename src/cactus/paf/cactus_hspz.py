@@ -30,6 +30,7 @@ a time.
 Released under the MIT license, see LICENSE.txt
 """
 
+import errno
 import hashlib
 import os
 import re
@@ -665,6 +666,18 @@ def plan_batches(runs, sizes, batch_size):
     return batches
 
 
+def move_file(path, new_path):
+    """ Move a file: rename it, or where that cannot be (--segmentsOut on another filesystem than --workDir), copy it
+    and remove it.  A copy cut short is an error here, or else one --segmentsIn finds by the MANIFEST_FILE """
+    try:
+        os.replace(path, new_path)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.copyfile(path, new_path)
+        os.remove(path)
+
+
 def link_or_copy(path, link_path):
     """ A hard link to the file at path (through a symbolic link), or where there can be none, a copy """
     try:
@@ -686,7 +699,7 @@ def write_batches(segments_dir, segments_out, batches, files, genomes, bins, bin
         work, memory = 0.0, LASTZ_OVERHEAD
         for strand, names in runs:
             for name in names:
-                os.replace(os.path.join(segments_dir, name), os.path.join(batch_dir, name))
+                move_file(os.path.join(segments_dir, name), os.path.join(batch_dir, name))
                 batch_files[name] = files[name]
             target_bin, query_bin = run_bins(names)
             work += run_work(sum(files[name][0] for name in names), bins.bases('target', target_bin),
