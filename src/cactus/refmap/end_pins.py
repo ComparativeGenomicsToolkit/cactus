@@ -14,9 +14,10 @@ cactus_consolidated:
 
 1. Every end of every contig of the reference event is a candidate, read from the end inward (the 3' end on the
    reverse strand).  Its seed is its first min_length bp.  An end is passed over if its contig is under
-   2 * min_length bp, if its seed has an N or is a repeat of a unit of at most half its length (a telomere, a
-   microsatellite), if another reference end has the same seed, or if it is one of skip_ends (the ends that the
-   telomere anchors took).
+   2 * min_length bp, if its seed has an N or is a repeat of a unit of at most half its length (a microsatellite, a
+   perfect telomere), if it is a telomere (telomere_end(): its seed needn't be a perfect repeat, as at 19 of CHM13's
+   48 chromosome ends, and other telomeres start with the same 20bp by chance), if another reference end has the same
+   seed, or if it is one of skip_ends (the ends that the telomere anchors took).
 2. A contig end of any other genome is pinned to the reference end whose seed it starts with, read the same way: so
    a contig is pinned whichever strand it is on, its 5' end to a reference 3' end if it is reversed.  The pin is the
    longest stretch from the end inward that is the same in both, up to max_length, up to half of either contig (the
@@ -33,7 +34,11 @@ cactus_consolidated:
    are left as they are: they pair the same bases, and bring the minigraph's own segment into the block.
 
 Contig ends that match no reference end (a contig that breaks inside the piece, a chromosome end) are left alone, so
-on input that was not cut at anchors this pins next to nothing.
+input that was not cut at anchors has next to nothing to pin: of the 38,453 contigs of 463 HPRC assemblies, against
+CHM13, the 230 whole mitochondria that start or end at the same base as its own.  That takes passing over every
+reference telomere, not just the ones with a perfect repeat for a seed: the other 19 match 536 more contigs by their
+telomeres alone.  The telomere anchors would take those ends before the pins do, but the PAF filter (below) runs
+before either, and would take the contigs for pieces.
 
 A pin joins a contig's end to the reference's over what the two share exactly, which stops at the first difference:
 the rest of the contig's end still has to be mapped.  Where a cut falls a few kb from a rearrangement, minigraph's
@@ -61,8 +66,8 @@ import os
 import time
 import zlib
 
-from cactus.refmap.telomere_anchors import (CONSTRAINT_TAG, fasta_ends, fasta_names, process_pool,
-                                            reverse_complement, write_minigraph_fasta)
+from cactus.refmap.telomere_anchors import (CONSTRAINT_TAG, DEFAULT_MOTIFS, WINDOW, fasta_ends, fasta_names, make_motif,
+                                            process_pool, reverse_complement, telomere_fraction, write_minigraph_fasta)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +77,8 @@ ENDS = ('5p', '3p')
 RESCUE_OPTION = '--gc-rescue'
 
 # why a reference end made no target, and why a contig end that matches one was not pinned, in the log's order
-REFERENCE_REASONS = ['short_contig', 'n_in_seed', 'low_complexity', 'shared_seed', 'telomere_anchored', 'no_pins']
+REFERENCE_REASONS = ['short_contig', 'n_in_seed', 'low_complexity', 'telomere', 'shared_seed', 'telomere_anchored',
+                     'no_pins']
 REASONS = ['telomere_anchored', 'both_ends_match', 'two_contigs_match']
 
 # what pin_ends() returns per pinned contig end (the reference's included)
@@ -91,6 +97,27 @@ def low_complexity(seed):
     return any(seed[p:] == seed[:-p] for p in range(1, len(seed) // 2 + 1))
 
 
+def telomere_end(s, min_length, motifs=DEFAULT_MOTIFS):
+    """ whether contig end s, read from the end inward, starts with the telomere repeat of any of motifs (G strand
+    units), perfect or not: at least half of its seed (its first min_length bp, or WINDOW if that is less) is in k-mers
+    of the unit, in any phase, and at least half of its first WINDOW bp in whole units.  It takes both: an anchor can
+    lie right next to a telomere, and a seed is short enough to have some of the k-mers by chance """
+    window = s[:WINDOW]
+    seed = window[:min_length]
+    for motif in map(make_motif, motifs):
+        if telomere_fraction(window, motif) < 0.5:
+            continue
+        k = max(5, min(motif.p - 1, 6))   # as make_motif()'s edge k-mers, less the variants that aren't k bp long
+        cycle = motif.unit * (k // motif.p + 2)
+        covered = set()
+        for i in range(len(seed) - k + 1):
+            if seed[i:i + k] in cycle:
+                covered.update(range(i, i + k))
+        if 2 * len(covered) >= len(seed):
+            return True
+    return False
+
+
 def shared_prefix(a, b, limit):
     """ bp that a and b share from their starts, up to limit """
     limit = min(limit, len(a), len(b))
@@ -106,11 +133,11 @@ def shared_prefix(a, b, limit):
     return lo
 
 
-def reference_ends(contigs, min_length, max_length, skip_ends=()):
+def reference_ends(contigs, min_length, max_length, skip_ends=(), motifs=DEFAULT_MOTIFS):
     """ the reference's contig ends that can be pinned to, given its contigs as fasta_ends() gives them with
     n >= max_length.  Returns (seeds, reads, reasons): seeds maps a seed to its end, (contig, end); reads maps an end
     to its sequence read inward, as far as a pin may go (max_length, half the contig, the first N); reasons counts
-    the ends passed over, by REFERENCE_REASONS """
+    the ends passed over, by REFERENCE_REASONS.  motifs: the telomere motifs (telomere_end()) """
     reasons = collections.Counter()
     by_seed = collections.defaultdict(list)
     reads = {}
@@ -128,6 +155,8 @@ def reference_ends(contigs, min_length, max_length, skip_ends=()):
                 reasons['low_complexity'] += 1
             elif (name, end) in skip_ends:
                 reasons['telomere_anchored'] += 1
+            elif telomere_end(s, min_length, motifs):
+                reasons['telomere'] += 1
             else:
                 by_seed[s[:min_length]].append((name, end))
                 reads[name, end] = s
@@ -183,7 +212,8 @@ def pin_line(d):
     return '\t'.join(map(str, fields)) + '\n'
 
 
-def find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads):
+def find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads,
+              motifs=DEFAULT_MOTIFS):
     """ which contig ends pin to which reference ends, for pin_ends() and pinned_contigs(), whose arguments these are
     (log_name names the caller in the log; skip_ends is a set).  Returns None if the reference's fasta can't be read
     (it is logged), otherwise (pinned, reads, ref_length, n_contigs, genomes, ref_reasons, reasons): pinned maps a
@@ -196,7 +226,7 @@ def find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max
     except (OSError, EOFError, zlib.error) as e:
         logger.warning('{}: {}: {}; nothing pinned'.format(log_name, fasta_paths[reference], e))
         return None
-    seeds, reads, ref_reasons = reference_ends(ref_contigs, min_length, max_length, skip_ends)
+    seeds, reads, ref_reasons = reference_ends(ref_contigs, min_length, max_length, skip_ends, motifs)
     ref_length = {name: length for name, length, _, _ in ref_contigs}
 
     # the other genomes' ends that start with a reference end's seed
@@ -237,13 +267,14 @@ def find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max
 
 
 def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, minigraph_event='_MINIGRAPH_',
-             min_length=20, max_length=10000, skip_ends=(), threads=1):
+             min_length=20, max_length=10000, skip_ends=(), threads=1, motifs=DEFAULT_MOTIFS):
     """ pin the contig ends that are exact copies of an end of a contig of event reference to targets
     pin_<reference contig>_5p and pin_<reference contig>_3p of the minigraph genome (see the top of this file).
     label names the job in the log, if not None.  fasta_paths maps each event, minigraph_event and reference
     included, to its fasta, plain or gzipped, whose headers are the PAF's names (id=<event>|<contig>).  An end pins
     with at least min_length bp, and at most max_length.  skip_ends: (contig, end) pairs, end being 5p or 3p, that
-    are neither pinned nor pinned to.  If anything is pinned, writes out_paf_path, one PAF line (tagged ct:i:1) per
+    are neither pinned nor pinned to.  motifs: the telomere motifs (G strand units) whose arrays at a reference end
+    are not pinned to either.  If anything is pinned, writes out_paf_path, one PAF line (tagged ct:i:1) per
     pinned end and per reference end they are pinned to, and out_minigraph_path, the minigraph fasta (plain) with
     the targets appended; otherwise it writes neither.  The fastas are scanned by up to threads processes (fewer for
     small inputs; spawned, so a script that calls this with threads > 1 needs the usual if __name__ == '__main__'
@@ -264,7 +295,8 @@ def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, mi
             log_name, len(existing), min(existing)))
         return []
 
-    found = find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads)
+    found = find_pins(log_name, fasta_paths, reference, minigraph_event, min_length, max_length, skip_ends, threads,
+                      motifs)
     if found is None:
         return []
     pinned, reads, ref_length, n_contigs, genomes, ref_reasons, reasons = found
@@ -302,16 +334,18 @@ def pin_ends(label, fasta_paths, out_paf_path, out_minigraph_path, reference, mi
     return [{k: d[k] for k in PIN_KEYS} for d in pins]
 
 
-def pinned_contigs(fasta_paths, reference, minigraph_event='_MINIGRAPH_', min_length=20, max_length=10000, threads=1):
+def pinned_contigs(fasta_paths, reference, minigraph_event='_MINIGRAPH_', min_length=20, max_length=10000, threads=1,
+                   motifs=DEFAULT_MOTIFS):
     """ the contigs with an end that pin_ends() pins, as a set of (event, contig), given its fastas (the minigraph
     genome's is not needed, nor read) and lengths.  This is what can be said before the alignment: without skip_ends,
-    so with the ends that the telomere anchors go on to take, which are aligned to the reference's end all the same.
+    so with any end that the telomere anchors go on to take and that starts with something other than telomere.
     The reference's own contigs are not in it """
     if min_length < 1 or max_length < min_length:
         raise ValueError('end pins need 1 <= min_length <= max_length, not {} and {}'.format(min_length, max_length))
     if reference not in fasta_paths or reference == minigraph_event:
         return set()
-    found = find_pins('end pins', fasta_paths, reference, minigraph_event, min_length, max_length, set(), threads)
+    found = find_pins('end pins', fasta_paths, reference, minigraph_event, min_length, max_length, set(), threads,
+                      motifs)
     if found is None:
         return set()
     return {(d['event'], d['contig']) for pins in found[0].values() for d in pins}

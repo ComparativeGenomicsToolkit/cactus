@@ -398,6 +398,7 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     pins_paf_path = None
     if mg_event in seq_path_map and getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):
         from cactus.refmap.end_pins import pin_ends, pin_summary
+        from cactus.refmap.telomere_anchors import config_motifs
         pins_paf_path = os.path.join(work_dir, f'{ancestor_event}.pins.paf')
         pinned_mg_path = os.path.join(work_dir, f'{mg_event}.pinned.fa')
         label = chrom_name or ancestor_event
@@ -406,7 +407,7 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
                         minigraph_event=mg_event,
                         min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
                         max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
-                        skip_ends=telomere_ends, threads=job.cores)
+                        skip_ends=telomere_ends, threads=job.cores, motifs=config_motifs(graphmap_node))
         if pins:
             os.replace(pinned_mg_path, seq_path_map[mg_event])
             mg_changed = True
