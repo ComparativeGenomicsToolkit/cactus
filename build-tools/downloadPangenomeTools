@@ -150,12 +150,12 @@ pushd minigraph
 # a contig's pieces mapped with a shared pool of threads, a faster GWFA and shortest-k, and the long
 # base alignments split across threads, longest gaps first and wide wavefronts in parallel.  With no
 # new option the graph and the mappings are byte-identical to the previous pin's (b6a4990, and
-# c4e9cd5 with the one-tip fix above, which this pin includes: master is merged in), in a third of
+# c4e9cd5 with the one-tip fix above, which this pin includes: it is the fork's master), in a third of
 # the time on a chromosome.  Opt-in flags, off by default: --q-anchor-max (a minimizer whose
 # query copies x graph copies exceed NUM counts as repetitive) and --wfa-n-run (an anchor gap across a
 # long run of N in the target: left unaligned in mapping; in graph generation aligned without the run
 # where the rest is similar enough, left unaligned otherwise), both of which cactus's config turns on.
-git checkout e6cf38f4c5378a5cb6db13dab13ddce7cb340e2d
+git checkout a097761aa00ee62ff089e147baca707afca7b75b
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
