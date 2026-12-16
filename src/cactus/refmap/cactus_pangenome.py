@@ -48,7 +48,7 @@ from cactus.refmap.cactus_minigraph import minigraph_construct_import_sequences,
 from cactus.refmap.cactus_minigraph import check_graph_rewrite_config
 from cactus.refmap.cactus_graphmap import minigraph_workflow, minigraph_batch_workflow, export_graphmap_output
 from cactus.refmap.cactus_graphmap import apply_mgsplit_filter_overrides, add_separate_ref_contigs_job
-from cactus.refmap.cactus_graphmap import check_overlap_filter_config, check_overlap_filter_tools
+from cactus.refmap.cactus_graphmap import check_overlap_filter_config, check_overlap_filter_tools, short_block_identity
 from cactus.refmap.telomere_anchors import config_motifs
 from cactus.refmap.cactus_graphmap_split import graphmap_split_workflow, export_split_data, kmer_bin_workflow
 from cactus.refmap.cactus_graphmap_split import check_kmer_bin_tool
@@ -259,6 +259,7 @@ def pangenome_config_overrides(options, config_node):
     # known until its SN tags are read: minigraph_construct_run checks it before constructing
     check_graph_rewrite_config(config_node)
     check_overlap_filter_config(config_node)
+    short_block_identity(findRequiredNode(config_node, "graphmap"))
     if getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "telomereAnchors", typeFn=bool, default=False):
         config_motifs(findRequiredNode(config_node, "graphmap"))
     if options.mapCores is not None:

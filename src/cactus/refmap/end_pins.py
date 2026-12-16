@@ -44,8 +44,9 @@ gc-rescue option, which keeps such a stretch: it is in the config's minigraphMap
 lack it (end_pin_map_options()).
 
 What it keeps is a short mapping block, as are the blocks of a piece on either side of a rearrangement inside it, and
-the PAF filter drops every block under minGAFBlockLength (250 kb) of a contig longer than that: it would take the
-contig's ends back out, and the whole contig if none of its blocks is that long.  So the contigs that get a pin have
+the PAF filter drops every block under minGAFBlockLength (250 kb) of a contig longer than that, unless its record is
+at least minShortGAFBlockIdentity (98.5%) identical: it would take the contig's ends back out, and the whole contig if
+none of its blocks is kept.  So the contigs that get a pin have
 a minimum block length of their own (endPinMinGAFBlockLength, 0: pinned_block_length()), and the filter finds them
 before the alignment with pinned_contigs().  A contig without a pin is filtered as ever, so input that was not cut
 is: the pin, not the option, says that a contig is a piece.
