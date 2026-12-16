@@ -1253,3 +1253,31 @@ def trim_unaligned_sequences(job, sequences, alignments, params, has_resources=F
     return [job.fileStore.writeGlobalFile(i) for i in trimmed_sequence_files], \
         job.fileStore.writeGlobalFile(trimmed_alignments)  # Return the trimmed sequence files and trimmed alignments
 
+
+def prepare_cons_inputs(job, seq_id_map, alignments, genome_order, outgroups, params):
+    """
+    The step between an ancestor's alignments and cactus_consolidated, shared by cactus and cactus-align so that
+    both make the ancestor the same way.  Puts seq_id_map in genome_order (get_cons_genome_order(); None keeps its
+    order) and, with <blast trimOutgroups>, cuts the outgroups down to what the alignments cover.  Returns
+    (seq_id_map, alignments).
+    """
+    if genome_order is not None:
+        ordered = {genome : seq_id_map[genome] for genome in genome_order if genome in seq_id_map}
+        ordered.update({genome : seq_id for genome, seq_id in seq_id_map.items() if genome not in ordered})
+        seq_id_map = ordered
+    if not outgroups or not getOptionalAttrib(params.find("blast"), "trimOutgroups", typeFn=bool, default=False):
+        return seq_id_map, alignments
+    trim_job = job.addChildJobFn(trim_unaligned_sequences, [seq_id_map[outgroup] for outgroup in outgroups],
+                                 alignments, params, walltime=cactus_walltime())
+    return trim_job.addFollowOnJobFn(set_trimmed_outgroups, seq_id_map, outgroups, trim_job.rv(),
+                                     walltime=cactus_walltime()).rv()
+
+
+def set_trimmed_outgroups(job, seq_id_map, outgroups, trimmed):
+    """ (seq_id_map with the outgroups' sequences replaced by trim_unaligned_sequences' pieces, its alignments) """
+    trimmed_sequences, trimmed_alignments = trimmed
+    assert len(trimmed_sequences) == len(outgroups)
+    seq_id_map = dict(seq_id_map)
+    for outgroup, sequence in zip(outgroups, trimmed_sequences):
+        seq_id_map[outgroup] = sequence
+    return seq_id_map, trimmed_alignments

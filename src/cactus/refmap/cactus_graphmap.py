@@ -1947,6 +1947,7 @@ def end_pinned_queries(job, seq_id_map, config, reference):
     """ the PAF query names (id=EVENT|CONTIG) of the contigs with an end that end pins pin to the reference
     (end_pins.pinned_contigs()), read from the sanitized sequences """
     from cactus.refmap.end_pins import pinned_contigs
+    from cactus.refmap.telomere_anchors import config_motifs
     graphmap_node = findRequiredNode(config.xmlRoot, "graphmap")
     mg_event = getOptionalAttrib(graphmap_node, 'assemblyName', default='_MINIGRAPH_')
     # the minigraph genome has no contigs to pin
@@ -1954,7 +1955,7 @@ def end_pinned_queries(job, seq_id_map, config, reference):
     contigs = pinned_contigs(seq_paths, reference, minigraph_event=mg_event,
                              min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
                              max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
-                             threads=job.cores)
+                             threads=job.cores, motifs=config_motifs(graphmap_node))
     queries = set()
     for event, contig in contigs:
         prefix = 'id={}|'.format(event)
