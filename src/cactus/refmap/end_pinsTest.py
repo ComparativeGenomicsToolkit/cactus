@@ -18,11 +18,54 @@ import unittest
 
 import xml.etree.ElementTree as ET
 
+from cactus.refmap.telomere_anchors import DEFAULT_MOTIFS
 from cactus.refmap.end_pins import (PIN_KEYS, RESCUE_OPTION, end_pin_map_options, low_complexity, pin_ends, pin_summary,
-                                    pinned_block_length, pinned_contigs, shared_prefix, target_name)
+                                    pinned_block_length, pinned_contigs, shared_prefix, target_name, telomere_end)
 
 MG = '_MINIGRAPH_'
 REF = 'REF'
+
+# the outermost bases, read inward, of the CHM13 chromosome ends whose first 20bp are not a perfect telomere repeat
+CHM13_ENDS = {
+    'chr1p': 'CACCCTAAACCCTAACCCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCCTAAA'
+             'CCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCT',
+    'chr2q': 'CTAACCCTAACCCTAAACCCCTAAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTA'
+             'ACCCTAACCCTAACCCTAACCCTAACCTAACCCTAACCCT',
+    'chr3p': 'TCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAAC'
+             'CCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTA',
+    'chr4p': 'ATAACCCTAACCCTAACCCTAACCCTAACCCTCAAACCCTAACCCTAACCCTAACCCTAA'
+             'CCCTAAACCCATAACCCTAACCCTAAACCCTAACCCTACC',
+    'chr5q': 'CTAACCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCC'
+             'TAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAAC',
+    'chr6p': 'CCTAACCAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCC'
+             'TAACCCTAACCCTAACCCTAACCCTAACCCTAACCTAACC',
+    'chr6q': 'AACCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTA'
+             'ACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCC',
+    'chr7q': 'TAACCCTAACCCTAACCCCTAACCCTAACCCTAACCCTAACCCTACCACCCTAACCCTAA'
+             'CCCTAACCCTAACCCTAACCCCTAACCCTAACCCCTAACC',
+    'chr8p': 'CTAACCCCTAACCCTAAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAA'
+             'CCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCT',
+    'chr10p': 'CTAACCCTAACCCTAACCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCC'
+              'TAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAAC',
+    'chr12q': 'CCTAACCCAACCCTAACCCTAACCCTAACCCTAACTCCTAACCCTAACCCTAACCCTAAC'
+              'CCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTA',
+    'chr13p': 'CCCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTA'
+              'ACCCTAACCCTAACCCTAACCCTAACCCACCCTAACCCTA',
+    'chr17p': 'CCTAACCCTAACCCATAACCCTAACCCTAACCTACCCTAACCCTAACCCTAACCCTAACC'
+              'TAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAAC',
+    'chr17q': 'AACCCTAACCTAACCCTAACTAACCTAACCCTAACCCTAACCCTAACCCTAACCCAACCC'
+              'TAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAAC',
+    'chr19p': 'TAACCCTAACCCTAACACCCTAACCCTAACCTACCCTAACCCTAACCCTAACCCTAACCC'
+              'TAACCCTAACCCTAACCCTAACCCTAACCCCTAACCCTAA',
+    'chr21p': 'AAACCCGTAACCCTAACCCGTAACCCTAACCGTCTAACCCTAACCTAACCCTAACCCTAA'
+              'CCCTAAACCCTAACCCTAACCCTAACCCTAACCCTAACCC',
+    'chr22p': 'AAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCC'
+              'TAAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAA',
+    'chr22q': 'TAACCCTAACCTAACCCTAACCCTAACCCTAACCTAACCCTAACCTAACCCTAACCCTAA'
+              'CCCTAACCCTAACCCCTAACCCTAATCCCTAACCTTAACC',
+    'chrXp': 'ACCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAACCCTAA'
+             'CCCTAAACCCTAACCCTAACCCTAACCCTAACCCTAACCC',
+}
 
 
 def rc(s):
@@ -309,6 +352,30 @@ class TestPins(PinTestCase):
             pins, _, _, _ = self.run_pins([(REF, 'chr1', ref), ('A', 'a1', repeat + p.haplotype())])
             self.assertEqual(sorted(self.pinned(pins)), [('A', 'a1', '3p')])
 
+    def test_telomere_end(self):
+        """ a reference end that is a telomere is not pinned to, though its seed is not a perfect repeat and another
+        telomere starts with it, while the cut at the contig's other end is """
+        p = self.piece
+        tel = CHM13_ENDS['chr1p'] + 'CCCTAA' * 100
+        contigs = [(REF, 'chr1', tel + p.ref), ('A', 'a1', tel + p.haplotype()),
+                   ('B', 'b1', rc(tel + random_dna(p.rng, 2000)))]
+        pins, fasta_paths, _, _ = self.run_pins(contigs)
+        self.assertEqual({(d['contig'], d['end'], d['reference_end']) for d in pins if d['event'] != REF},
+                         {('id=A|a1', '3p', '3p')})
+        # b1 is only a telomere: nothing says that it is a piece, so the PAF filter is not told of it
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG), {('A', 'id=A|a1')})
+        # of another motif alone, it is an end like any other
+        self.assertEqual(pinned_contigs(fasta_paths, REF, minigraph_event=MG, motifs=['TTTAGGG']),
+                         {('A', 'id=A|a1'), ('B', 'id=B|b1')})
+
+    def test_anchor_next_to_a_telomere(self):
+        """ an anchor is pinned whatever lies behind it """
+        p = self.piece
+        contigs = [(REF, 'chr1', p.left + 'CCCTAA' * 100 + p.body + p.right),
+                   ('A', 'a1', p.left + 'CCCTAA' * 90 + p.haplotype(left=False))]
+        pins, _, _, _ = self.run_pins(contigs)
+        self.assertEqual({d['end'] for d in pins if d['event'] == 'A'}, {'5p', '3p'})
+
     def test_skip_ends(self):
         # ends that the telomere anchors took: a reference end is not pinned to, a haplotype's is not pinned
         p = self.piece
@@ -582,6 +649,22 @@ class TestHelpers(unittest.TestCase):
             self.assertTrue(low_complexity(s), s)
         for s in ('ACGTTGCAAGGCTTAGCATC', 'CCCTAACCCTAACCCTAACG', 'ACGTACGTAACACGTACGTA'):
             self.assertFalse(low_complexity(s), s)
+
+    def test_telomere_end(self):
+        for name, s in CHM13_ENDS.items():
+            self.assertFalse(low_complexity(s[:20]), name)
+            self.assertTrue(telomere_end(s, 20), name)
+        rng = random.Random(4)
+        for g in DEFAULT_MOTIFS:
+            unit = rc(g)
+            for i in range(len(unit)):   # in any phase
+                self.assertTrue(telomere_end((unit * 30)[i:], 20), (g, i))
+            # read the wrong way, next to an anchor, or an anchor's own sequence
+            self.assertFalse(telomere_end(g * 30, 20), g)
+            self.assertFalse(telomere_end(random_dna(rng, 31) + unit * 30, 20), g)
+            self.assertFalse(telomere_end(unit * 4 + random_dna(rng, 200), 20), g)
+        self.assertFalse(any(telomere_end(random_dna(rng, 200), 20) for _ in range(2000)))
+        self.assertFalse(telomere_end('', 20))
 
     def test_shared_prefix(self):
         rng = random.Random(3)
