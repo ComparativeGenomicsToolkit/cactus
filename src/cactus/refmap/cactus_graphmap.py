@@ -2200,14 +2200,32 @@ def apply_mgsplit_filter_overrides(config_node):
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
+def short_block_identity(graphmap_node):
+    """ <graphmap minShortGAFBlockIdentity>: the identity of its GAF record (gaf2paf's gi:f:) from which filter_paf()
+    keeps a mapping block shorter than minGAFBlockLength, or None when it keeps none (above 1, or a config from
+    before the attribute existed) """
+    value = getOptionalAttrib(graphmap_node, "minShortGAFBlockIdentity", typeFn=str)
+    if value is None:
+        return None
+    try:
+        identity = float(value)
+        if not identity >= 0:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap minShortGAFBlockIdentity> must be a number >= 0 (above 1 turns it off), '
+                           'not "{}"'.format(value))
+    return identity if identity <= 1 else None
+
 def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio,
-                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None):
+                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None, min_short_ident=None):
     """ filter_paf()'s line filter: the lines of paf_path that pass are written to filter_paf_path.  The lines of the
     query contigs in pinned (the contigs with an end pin, see end_pinned_queries()) that are longer than min_block
     pass with a block length of pin_min_block where the others need min_block, and are written to pinned_paf_path
     instead if one is given.  (A contig no longer than min_block passes with any block length, pinned or not: its
-    lines are filtered, and written, as they are without the pins.)  Returns the lines read and the lines kept per
-    query contig (a contig with none kept is not in the second) """
+    lines are filtered, and written, as they are without the pins.)  A line whose block is shorter than its
+    contig's minimum passes all the same if its GAF record's identity (gi:f:, 1 for a line without one) is at least
+    min_short_ident (None: never, see short_block_identity()).  Returns the lines read and the lines kept per query
+    contig (a contig with none kept is not in the second) """
     # a contig whose alignments are all filtered out here vanishes from everything downstream: it
     # reaches neither rgfa-split's coverage map nor any chromosome, so it is never assigned, never
     # binned ambiguous, and never logged.  count what goes in and what survives so it can be said
@@ -2230,6 +2248,7 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
             line_min_block = pin_min_block if is_pinned else min_block
             ident = float(toks[9]) / (float(toks[10]) + 0.00000001)
             bl = None
+            block_ident = 1.
             score = None
             collapse_ratio = None
             for tok in toks[12:]:
@@ -2240,7 +2259,8 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
                 # we can also get the identity of the parent gaf block
                 # (gaf2paf writes this as a float, gi:f:, not gi:i:)
                 if tok.startswith('gi:f:'):
-                    ident = min(ident, float(tok[5:]))
+                    block_ident = float(tok[5:])
+                    ident = min(ident, block_ident)
                 if tok.startswith('AS:i:'):
                     score = int(tok[5:])
             if query_name == target_name and max_collapse_ratio >= 0:
@@ -2252,7 +2272,9 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
                 dist = target_start - query_end if query_start < target_start else query_start - target_end
                 if block_length > 0 and dist > 0:
                     collapse_ratio = dist / block_length
-            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= line_min_block or bl >= line_min_block) and ident >= min_ident and \
+            block_ok = bl is None or query_len <= line_min_block or bl >= line_min_block or \
+                (min_short_ident is not None and block_ident >= min_short_ident)
+            if is_ref or (mapq >= min_mapq and block_ok and ident >= min_ident and \
                           (score is None or score >= min_score) and (collapse_ratio is None or collapse_ratio <= max_collapse_ratio)):
                 (pinned_paf_file if is_pinned and pinned_paf_path else filter_paf_file).write(line)
                 query_kept_counts[query_name] = query_kept_counts.get(query_name, 0) + 1
@@ -2285,7 +2307,8 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
     min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
     max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
-    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+    min_short_ident = short_block_identity(findRequiredNode(config.xmlRoot, "graphmap"))
+    RealtimeLogger.info("Running PAF filter with minBlock={} minShortBlockIdentity={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_short_ident, min_mapq, min_ident, min_score, max_collapse_ratio))
     # input cut at anchors (<graphmap endPins>): a contig that gets a pin is a piece, cut at an anchor it shares with
     # the reference.  Its mapping blocks are short because it is, and because the cut is near a rearrangement, so
     # they are kept from endPinMinGAFBlockLength on.  The other contigs are filtered as they are without the pins
@@ -2297,7 +2320,7 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     pinned_paf_path = filter_paf_path + '.pinned' if pinned else None
     query_line_counts, query_kept_counts = filter_paf_lines(
         paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio, reference=reference,
-        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path)
+        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path, min_short_ident=min_short_ident)
 
     eliminated = sorted(q for q, n in query_line_counts.items() if not query_kept_counts.get(q))
     if eliminated:
@@ -2313,15 +2336,22 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     allow_collapse = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "collapse", typeFn=str, default="none") != "none"
 
     if overlap_ratio and not allow_collapse:
+        # gaffilter's -b is the block length from which a line may put another out (it drops no line itself), and it
+        # follows the line filter's minimum.  With short blocks kept by their identity (minShortGAFBlockIdentity),
+        # that minimum is in effect 0, and so is -b: at min_block, two short blocks over the same stretch of a contig
+        # could not put each other out, and both would stay.  (The exemption was evaluated this way too, as the line
+        # filter at minGAFBlockLength 0 behind a pre-filter of the short blocks)
+        overlap_min_block = 0 if min_short_ident is not None else min_block
+        overlap_pin_min_block = 0 if min_short_ident is not None else pin_min_block
         overlap_filter_paf_path = filter_paf_path + ".overlap"
         cactus_call(parameters=['gaffilter', filter_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
-                                '-b', str(min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                                '-b', str(overlap_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                     outfile=overlap_filter_paf_path, job_memory=job.memory)
         if pinned_paf_path and os.path.getsize(pinned_paf_path) > 0:
             # gaffilter's -b is the length from which a block may put another out, and the filter is within a
             # query contig, so the pinned contigs' lines go through it on their own, with their own length
             cactus_call(parameters=['gaffilter', pinned_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
-                                    '-b', str(pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                                    '-b', str(overlap_pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                         outfile=overlap_filter_paf_path, outappend=True, job_memory=job.memory)
         filter_paf_path = overlap_filter_paf_path
     elif pinned_paf_path:
