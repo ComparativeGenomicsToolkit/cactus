@@ -480,7 +480,7 @@ chmod+x mammals.sh
 
 You cannot run `cactus --batchSystem slurm` from *inside* the Cactus docker container, because the Cactus docker container doesn't contain slurm.  Therefore in order to use slurm, you must be able to `pip install` Cactus inside a virtualenv on the head node. You can still use `--binariesMode docker` or `--binariesMode` singularity to run cactus *binaries* from a container, but the Cactus Python module needs to be installed locally.
 
-In order to use `--gpu`, you *must* use `--binariesMode docker` or `--binariesMode singularity` since the GPU aligners (hspZ and KegAlign) are not included in the binary release.  
+The binary release includes hspZ, the default GPU aligner, so `--gpu` runs from it like everything else, on nodes that have [what hspZ needs](#hspz) and with `faToTwoBit` installed (see [BIN-INSTALL.md](../BIN-INSTALL.md)). KegAlign is not in the binary release: to use it, add `--binariesMode docker` or `--binariesMode singularity`, which run the GPU aligner from the GPU-enabled image.
 
 ### Non-Slurm clusters
 
@@ -597,7 +597,7 @@ Cactus supports incrementally updating existing alignments to add, remove, or up
 
 A GPU can do the seeding and gap-free extension of the "blast" phase in place of lastz, which speeds up the runtime considerably, provided the right hardware is available. Unlike with lastz alone, the input sequences do not need to be chunked first, so it also reduces the number of Toil jobs substantially.  The [GPU-enabled Docker releases](https://github.com/ComparativeGenomicsToolkit/cactus/releases) have this turned on by default and require no extra options from the user.  Otherwise, it is enabled in `cactus` using the `--gpu` command line option. One effective way of ensuring that only GPU-enabled parts of the workflow are run on GPU nodes is on Terra with `cactus-prepare --gpu --wdl` (see above example).
 
-Cactus can use either of two GPU aligners, and the GPU-enabled Docker releases contain both:
+Cactus can use either of two GPU aligners. The GPU-enabled Docker releases contain both, and the binary release contains hspZ:
 
 * [hspZ](https://github.com/hillerlab/hspZ), from the Hiller lab, is the default. See [below](#hspz) for what it needs.
 * [KegAlign](https://github.com/galaxyproject/KegAlign), a GPU-accelerated version of lastz, was the default before hspZ, and is the one to use on GPUs that hspZ does not support. See [below](#kegalign) for how to select it.
@@ -630,6 +630,7 @@ hspZ needs
 
 * a GPU of Nvidia's Turing generation or later (T4, RTX 20xx, A10G, L4, A100...). It does not run on the V100 or P100: use [KegAlign](#kegalign) on those
 * an Nvidia driver from the 550 series or later
+* from the binary release, a C library (glibc) of version 2.28 or later: RHEL 8, Debian 10, Ubuntu 20.04 or later. Like any CUDA program, hspZ is linked to the driver's `libcuda.so.1`, so it cannot be fully static
 
 We've tested hspZ on the Nvidia RTX A5500. In a test on five vertebrate genomes (human, mouse, opossum, chicken and gar), more than 99.99% of its alignments were identical to KegAlign's for each pair of genomes we compared, and its jobs held a GPU for about a tenth as long.
 
@@ -651,9 +652,9 @@ Please [cite KegAlign](https://doi.org/10.1101/2024.09.02.610839) if you use it.
 
 ### Using GPU Acceleration on a Cluster
 
-Since the GPU aligners are only released in the GPU-enabled docker image, that's the easiest way to run them. When running on a cluster, this usually means the best way to use them is with `--binariesMode docker --gpu <N>`.  This way cactus is installed locally on your virtual environment and can run slurm commands like `sbatch` (that aren't available in the Cactus container), but the GPU aligner itself will be run from inside Docker.
+Cactus is installed in a virtual environment on the cluster's head node, so that it can run cluster commands like `sbatch` (which the Cactus container does not have). With the binary release, that is all `--gpu` needs for hspZ: it is in the release's `bin/`. Otherwise, or for KegAlign, which only the GPU-enabled Docker image has, add `--binariesMode docker` (or `singularity`): Cactus then runs from your virtual environment, and the GPU aligner from inside the container.
 
-To run the GPU aligners without Docker, `build-tools/downloadGpuTools`, run from the root of a Cactus source checkout, builds them into its `bin/`: hspZ, and KegAlign as well where a CUDA toolkit (`nvcc`) is installed to compile it with. The comments at the top of that script list what each build needs.
+To build the GPU aligners yourself, for a source checkout or for a GPU architecture of your choosing, `build-tools/downloadGpuTools`, run from the root of a Cactus source checkout, builds them into its `bin/`: hspZ, and KegAlign as well where a CUDA toolkit (`nvcc`) is installed to compile it with. The comments at the top of that script list what each build needs.
 
 **Important**: Consider using `--lastzMemory` when using GPU acceleration on a cluster. Like `--consMemory`, it lets you override the amount of memory Toil requests which can help with errors if Cactus's automatic estimate is either too low (cluster evicts the job) or too high (cluster cannot schedule the job).  
 
@@ -732,11 +733,11 @@ That said, cactus can handle multifurcations up to a point: runtime increases qu
 
 **Q**: The `--gpu` option isn't working for me.
 
-**A**: Unless you've set up a GPU aligner yourself (see `build-tools/downloadGpuTools`), the GPU option will only work using the gpu-enabled Docker image (name ending in `-gpu`).  If you are running directly from the container make sure you use `docker run`'s `--gpus` option to enable GPUs in your container. If you are using `singularity`, the option is `--nv`.
+**A**: `--gpu` needs a GPU aligner. The binary release has hspZ, which also needs `faToTwoBit` (see [BIN-INSTALL.md](../BIN-INSTALL.md)) and a GPU and driver that it [supports](#hspz). The GPU-enabled Docker image (name ending in `-gpu`) has hspZ and KegAlign; a source checkout has neither unless you've built them (see `build-tools/downloadGpuTools`).  If you are running directly from the container make sure you use `docker run`'s `--gpus` option to enable GPUs in your container. If you are using `singularity`, the option is `--nv`.
 
 **Q**: But what if I want to use `--gpu` on my cluster? When I try from inside the GPU-enabled container, none of my cluster commands (ex `qsub`) are available.
 
-**A**: Install the Cactus binary release as described in the instructions on the Releases page.  But run Cactus with `--binariesMode docker` (or `singularity`).  This will let Cactus run the GPU aligner (and all other binaries) directly from the container, while itself running from the Python virtualenv.
+**A**: Install the Cactus binary release as described in the instructions on the Releases page.  It includes hspZ, so `--gpu` works from it as it is.  For KegAlign, run Cactus with `--binariesMode docker` (or `singularity`) as well.  This will let Cactus run the GPU aligner (and all other binaries) directly from the GPU-enabled container, while itself running from the Python virtualenv.
 
 **Q**: I get an error to the effect of `ERROR: No matching distribution found for toil[aws]==xxxx` when trying to install Toil.
 
