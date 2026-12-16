@@ -141,6 +141,53 @@ def cactus_slurm_max_memory(options):
     # node's full RealMemory can otherwise sit pending forever.
     return int(max_mb * 1024 * 1024 * 0.95)
 
+def cactus_slurm_max_cores(options, partition_set=None):
+    """ The most CPUs a job may ask for on the Slurm cluster and still be scheduled, or None if it can't be determined:
+    the cores analogue of cactus_slurm_max_memory().  A job that asks for more CPUs than every node of its partition
+    has cannot be submitted at all.  A partition's is its biggest node's; sinfo writes a partition whose nodes differ
+    as 256+, the fewest of them, which is taken as is.  Toil sends a job of more than one core to --slurmPE if that is
+    given, else to --slurmPartition, else to the partition PartitionSet.get_partition() picks for its time limit
+    (--slurmTime, or its walltime).  It picks by time alone, so without those options this is the smallest over the
+    partitions it can pick for any time: on a cluster whose short partition has 16-core nodes and whose long one 64,
+    a 32-core job with a short walltime would go to the short one, and sbatch would refuse it.  (It never picks a GPU
+    partition while a partition without GPUs has the time.)  partition_set is for testing: Toil's PartitionSet, which
+    runs sinfo, by default """
+    try:
+        if partition_set is None:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+            partition_set = SlurmBatchSystem.PartitionSet()
+        partitions = partition_set.all_partitions
+    except Exception as e:
+        logger.warning('Unable to query Slurm for node CPUs ({}); not clamping job cores'.format(e))
+        return None
+    partition_max_cpus = {}
+    for partition in partitions or []:
+        try:
+            cpus = int(str(partition.cpus).rstrip('+'))
+        except (ValueError, TypeError):
+            continue
+        if cpus > 0:
+            partition_max_cpus[partition.partition_name] = max(partition_max_cpus.get(partition.partition_name, 0), cpus)
+    if not partition_max_cpus:
+        return None
+    target_partition = getattr(options, 'slurm_pe', None) or getattr(options, 'slurm_partition', None)
+    if not target_partition and getattr(options, 'slurm_time', None):
+        try:
+            target_partition = partition_set.get_partition(options.slurm_time)
+        except Exception:
+            target_partition = None
+    if target_partition and target_partition in partition_max_cpus:
+        return partition_max_cpus[target_partition]
+    # the partitions Toil can pick: which one it picks only changes at a partition's time limit
+    chosen = set()
+    for time_limit in sorted({partition.time_limit for partition in partitions}):
+        try:
+            chosen.add(partition_set.get_partition(time_limit))
+        except Exception:
+            continue
+    chosen_cpus = [partition_max_cpus[name] for name in chosen if name in partition_max_cpus]
+    return min(chosen_cpus) if chosen_cpus else max(partition_max_cpus.values())
+
 def cactus_slurm_max_walltime(options):
     """ Query the Slurm cluster for the longest walltime any reachable partition will accept,
     in seconds, or None if it can't be determined (or if some partition takes unlimited jobs).
@@ -230,6 +277,7 @@ def cactus_override_toil_options(options):
         options.defaultCores = max(1, int(options.defaultCores))
 
     # store toil memory limits here so we can get at them without carrying options around
+    slurm_max_mem = slurm_max_cores = None
     max_mem = human2bytes(str(options.maxMemory)) if options.maxMemory else sys.maxsize
     if options.batchSystem.lower() in ['single_machine', 'singleMachine']:
         max_mem = min(max_mem, physicalMemory())
@@ -244,6 +292,20 @@ def cactus_override_toil_options(options):
             max_mem = min(max_mem, slurm_max_mem)
     os.environ['CACTUS_MAX_MEMORY'] = str(max_mem)
     os.environ['CACTUS_DEFAULT_MEMORY'] = str(human2bytes(str(options.defaultMemory)) if options.defaultMemory else 2**31)
+    # and the most cores, for the jobs that size their cores to the work rather than to an option (the batched
+    # minigraph mapping): --maxCores, the machine on single_machine, the biggest node on Slurm
+    max_cores = int(options.maxCores) if options.maxCores else sys.maxsize
+    if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+        max_cores = min(max_cores, cactus_cpu_count())
+    elif options.batchSystem.lower() == 'slurm':
+        slurm_max_cores = cactus_slurm_max_cores(options)
+        if slurm_max_cores:
+            max_cores = min(max_cores, slurm_max_cores)
+    os.environ['CACTUS_MAX_CORES'] = str(max_cores)
+    # whether sinfo told us Slurm's nodes.  The batched minigraph mapping fits a batch to them; without them, as on any
+    # batch system but single_machine and Slurm, where --maxCores and --maxMemory may be caps on the whole run, a batch
+    # asks for no more than the one-genome jobs it stands in for (minigraph_map_batch_limits)
+    os.environ['CACTUS_SLURM_NODES_KNOWN'] = '1' if slurm_max_mem and slurm_max_cores else '0'
 
     # store the walltime knobs here so cactus_walltime() can get at them without carrying
     # options around, and so they propagate to workers just like the memory limits above
@@ -1456,6 +1518,91 @@ def cactus_call(tool=None,
 
     if returnStdErr:
         return stderr
+
+# KegAlign's kegalign prints the lastz commands for the HSPs it finds, and its run_kegalign script runs them as it
+# reads them, through a process substitution: the script never sees how kegalign ended.  If kegalign is killed (by
+# the kernel, typically, for the memory of its job) or crashes, run_kegalign lets the lastz it has started finish
+# and exits 0 with their alignments, which are a part of the alignment that looks like all of it.  kegalign prints
+# nothing as it ends, either way, that could be looked for.  So Cactus has run_kegalign find the script below in
+# place of kegalign: it runs kegalign, and writes its exit status where cactus_call_kegalign reads it
+KEGALIGN_STATUS_DIR = 'kegalign_status'
+KEGALIGN_STATUS_SCRIPT = '''#!/bin/bash
+# Written by Cactus (cactus_call_kegalign), which puts this ahead of kegalign in the PATH of run_kegalign:
+# run_kegalign does not look at the exit status of kegalign, so this writes it down for Cactus to
+"$CACTUS_KEGALIGN" "$@"
+status=$?
+echo "$status" >> "$CACTUS_KEGALIGN_STATUS"
+exit $status
+'''
+# What runs run_kegalign with that script in its PATH.  It is in the directory of the call when it starts, which is
+# where a container has the work_dir, and the kegalign it finds is the container's.  No single quotes: the Docker
+# image's entrypoint puts each argument between them
+KEGALIGN_STATUS_ENV = ('CACTUS_KEGALIGN="$(command -v kegalign)"; CACTUS_KEGALIGN_STATUS="$PWD/{0}/status"; '
+                       'PATH="$PWD/{0}:$PATH"; export CACTUS_KEGALIGN CACTUS_KEGALIGN_STATUS PATH; '
+                       'exec "$@"').format(KEGALIGN_STATUS_DIR)
+# in what run_kegalign and all it runs write to stderr.  bash's report of a lastz that a signal ended has one
+KEGALIGN_ERROR_KEYWORDS = ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']
+
+
+def cactus_call_kegalign(parameters, outfile, work_dir, fileStore, gpus=None, cpus=None, job_memory=None):
+    """ Run KegAlign's run_kegalign (parameters: the command, which begins with it, and names its files as they
+    are in work_dir) for its alignments in outfile, and raise unless it got through all of them, which its exit
+    status does not say """
+    status_dir = os.path.join(work_dir, KEGALIGN_STATUS_DIR)
+    status_path = os.path.join(status_dir, 'status')
+    os.makedirs(status_dir, exist_ok=True)
+    if os.path.exists(status_path):
+        os.remove(status_path)
+    script_path = os.path.join(status_dir, 'kegalign')
+    with open(script_path, 'w') as script_file:
+        script_file.write(KEGALIGN_STATUS_SCRIPT)
+    os.chmod(script_path, 0o755)
+
+    messages = cactus_call(parameters=['bash', '-c', KEGALIGN_STATUS_ENV, 'bash'] + parameters, outfile=outfile,
+                           work_dir=work_dir, returnStdErr=True, gpus=gpus, cpus=cpus, job_memory=job_memory)
+
+    # one status for each kegalign that run_kegalign ran, which is one
+    statuses = []
+    if os.path.exists(status_path):
+        with open(status_path) as status_file:
+            statuses = status_file.read().split()
+    shutil.rmtree(status_dir)
+    failed = [status for status in statuses if status != '0']
+    if failed or not statuses:
+        if failed:
+            what = 'kegalign exited {}'.format(failed[0])
+            signal_number = int(failed[0]) - 128 if failed[0].isdigit() else 0
+            if signal_number > 0:
+                try:
+                    what = 'kegalign was ended by signal {} ({})'.format(signal_number, signal.Signals(signal_number).name)
+                except ValueError:
+                    pass
+            if signal_number == signal.SIGKILL:
+                what += ', which is what the kernel does to a job that is over its memory (--lastzMemory gives the job more)'
+        else:
+            what = ('kegalign did not leave an exit status: it was stopped along with what Cactus runs it with, or '
+                    'run_kegalign did not run the kegalign of its PATH')
+        fileStore.logToMaster('KegAlign: {}.  The end of what run_kegalign wrote to stderr:\n{}'.format(
+            what, '\n'.join(messages.strip().split('\n')[-10:])))
+        # a part of the alignments, which nothing should come upon
+        os.remove(outfile)
+        raise RuntimeError('{} exited 0 but {}: its alignments are not all of them'.format(parameters, what))
+
+    # and whatever else was run may have said that it failed
+    for line in messages.lower().split('\n'):
+        if not line.startswith('signals delivered'):
+            for keyword in KEGALIGN_ERROR_KEYWORDS:
+                if keyword in line and 'signals' not in line:
+                    fileStore.logToMaster('KegAlign offending line: ' + line)
+                    raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(parameters, keyword))
+
+    # run_kegalign writes a line that says so where there are no alignments, which is not the format asked for
+    with open(outfile) as alignment_file:
+        no_alignments = alignment_file.readline().lower().startswith('no alignment')
+    if no_alignments:
+        assert os.path.getsize(outfile) < 32
+        with open(outfile, 'w'):
+            pass
 
 class RunAsFollowOn(Job):
     def __init__(self, job, *args, **kwargs):

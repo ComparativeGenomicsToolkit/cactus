@@ -1,3 +1,5 @@
+# The runtime image of the GPU-enabled cactus release: KegAlign and hspZ, on which build-tools/makeGpuDockerRelease
+# builds cactus.
 # Reminder: if updating this image, also update it in build-tools/makeGpuDockerRelease
 FROM nvidia/cuda:12.6.2-devel-ubuntu22.04 as builder
 
@@ -26,6 +28,27 @@ RUN cd /KegAlign && \
     mkdir build && \
     bash -c "source ./conda-env-dev.bash && cd build && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j $(nproc)"
 
+# hspZ (https://github.com/hillerlab/hspZ): the GPU seeding and gap-free extension that KegAlign does, in Rust
+# on cuda-oxide.  build-tools/downloadGpuTools builds it, as it does outside of Docker, and no GPU is needed
+# for that.  It is built on Ubuntu 22.04 so that the binary runs on the 22.04 runtime image below (hspZ's own
+# image is built on, and needs the C library of, 24.04).
+FROM ubuntu:22.04 AS hspz-builder
+
+# the GPU architecture to build for: see build-tools/downloadGpuTools
+ARG HSPZ_ARCH=sm_75
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get -qq -y update && \
+    apt-get -qq -y install --no-install-recommends \
+    ca-certificates curl git build-essential pkg-config python3 clang libclang-dev libffi-dev xz-utils binutils
+
+# Use the commit from the file
+COPY build-tools/hspZ.commit build-tools/downloadGpuTools /cactus/build-tools/
+
+# build hspZ into /cactus/bin
+RUN cd /cactus && HSPZ_ARCH=${HSPZ_ARCH} build-tools/downloadGpuTools hspz
+
 # Create a thinner final Docker image with only runtime dependencies
 FROM nvidia/cuda:12.6.2-runtime-ubuntu22.04
 
@@ -48,6 +71,15 @@ ENV PATH="/home/KegAlign/bin:/home/KegAlign/scripts:${PATH}"
 
 # remember that commit
 COPY --from=builder /KegAlign.commit /
+
+# copy hspZ, which needs nothing at runtime but the driver's libcuda (cactus-hspz, which runs it and then lastz
+# on what it finds, is part of cactus)
+RUN mkdir /home/hspZ /home/hspZ/bin
+COPY --from=hspz-builder /cactus/bin/hspZ /home/hspZ/bin/
+ENV PATH="/home/hspZ/bin:${PATH}"
+COPY --from=hspz-builder /cactus/build-tools/hspZ.commit /
+# hspZ's license (GPL version 3), which goes where its binary does, and where the source that it was built from is
+COPY --from=hspz-builder /cactus/lib/hspZ/LICENSE /cactus/lib/hspZ/Cargo.lock /cactus/lib/hspZ/SOURCE /home/hspZ/
 
 # UCSC convention is to work in /data
 RUN mkdir -p /data

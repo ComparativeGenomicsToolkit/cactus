@@ -47,6 +47,7 @@ setup(
                             'cactus-prepare = cactus.progressive.cactus_prepare:main',
                             'cactus-prepare-toil = cactus.progressive.cactus_prepare:main_toil',
                             'cactus-blast = cactus.blast.cactus_blast:main',
+                            'cactus-hspz = cactus.paf.cactus_hspz:main',
                             'cactus-refmap = cactus.refmap.cactus_refmap:main',
                             'cactus-minigraph = cactus.refmap.cactus_minigraph:main',
                             'cactus-graphmap = cactus.refmap.cactus_graphmap:main',

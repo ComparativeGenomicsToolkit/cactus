@@ -18,6 +18,10 @@ TestGafOverlapFilterConfig pins down which GAF overlap filter command each <grap
 TestAddGenomeToSeqFile checks that the seqfile cactus-graphmap adds the minigraph assembly to keeps
 the pangenome default branch length.
 
+TestMinigraphMapBatch checks the batched per-chromosome mapping's pure parts (<graphmap minigraphMapBatchBytes>):
+how the genomes are cut into batches, how the attributes are read, the memory model and the cores it fits a
+batch to, and how a batch's output is split back into each genome's, open-file limit included.
+
 TestPruneOtherContigs, at the end, checks the prune of what a --mgSplit wholeGenomeRef construction
 added to other chromosomes' reference (<graphmap_split pruneOtherContigs>): which segments and links
 go, that the reference never does, that both namings and the --otherContig lump are handled, and
@@ -27,20 +31,27 @@ that anything but an rGFA is refused.
 import copy
 import gzip
 import os
+import random
 import re
+import resource
 import shutil
+import sys
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 
-from cactus.shared.common import cactusRootPath
+from cactus.shared.common import cactusRootPath, cactus_slurm_max_cores
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
     gaf_from_pansn, gaf_to_pansn, pansn_to_event_map, split_gaf_file_by_event, trim_unstable_gaf,
     gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides,
     one_to_one_filter_options, divergent_stretch_filter_options, divergent_stretch_rehome, paf_unalign_options,
-    add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event)
+    add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event,
+    minigraph_map_batches, minigraph_map_batch_config, minigraph_map_batch_memory, minigraph_map_batch_fit_cores,
+    minigraph_map_batch_limits,
+    split_lines_by_event, rebase_junction_rows, JUNCTION_COLUMNS, MINIGRAPH_MAP_BATCH_MAX_GENOMES)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
     prune_other_contigs_report, prune_own_contigs, scan_rgfa, gfa_ref_contig, PRUNE_MIN_MEMORY)
@@ -851,6 +862,236 @@ class TestPruneOtherContigs(unittest.TestCase):
         self.assertEqual(prune_other_contigs_memory(None), PRUNE_MIN_MEMORY)
         self.assertEqual(prune_other_contigs_memory(248387328), PRUNE_MIN_MEMORY)
         self.assertEqual(prune_other_contigs_memory(2 * 10**9), 12 * 10**9)
+
+
+class TestMinigraphMapBatch(unittest.TestCase):
+
+    def lengths(self, batches):
+        return [len(batch) for batch in batches]
+
+    def check_batches(self, sizes, batch_bytes, max_genomes=MINIGRAPH_MAP_BATCH_MAX_GENOMES):
+        """ the properties every cut must have: each genome once and in order, no empty batch, both caps held
+        (a genome over the byte cap alone), and the same batches for the same sizes whatever the names """
+        batches = minigraph_map_batches(sizes, batch_bytes, max_genomes)
+        self.assertEqual([event for batch in batches for event in batch], [event for event, _ in sizes])
+        size_of = dict(sizes)
+        for batch in batches:
+            self.assertTrue(batch)
+            self.assertLessEqual(len(batch), max_genomes)
+            if len(batch) > 1:
+                self.assertLessEqual(sum(size_of[event] for event in batch), batch_bytes)
+        renamed = minigraph_map_batches([('x{}'.format(i), size) for i, (_, size) in enumerate(sizes)], batch_bytes, max_genomes)
+        self.assertEqual(self.lengths(renamed), self.lengths(batches))
+        return batches
+
+    def test_batches(self):
+        self.assertEqual(minigraph_map_batches([], 100), [])
+        self.assertEqual(self.check_batches([('a', 10), ('b', 20)], 100), [['a', 'b']])
+        # even shares of what is left: no small extra batch at the end, whether the byte cap or the genome cap binds
+        self.assertEqual(self.lengths(self.check_batches([(i, 10**8) for i in range(31)], int(1.4e9))), [10, 11, 10])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(1201)], int(4e9))), [400, 401, 400])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(500)], int(4e9))), [500])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(501)], int(4e9))), [251, 250])
+        # a genome over the byte cap is a batch of its own, and does not break up the genomes after it
+        self.assertEqual(self.check_batches([('a', 10), ('b', 500), ('c', 10), ('d', 10)], 100), [['a'], ['b'], ['c', 'd']])
+        # genomes of no bytes are shared out by count
+        self.assertEqual(self.lengths(self.check_batches([(i, 0) for i in range(1001)], 100)), [334, 334, 333])
+        self.assertEqual(self.lengths(self.check_batches([('a', 0), ('b', 50), ('c', 0), ('d', 60)], 100)), [3, 1])
+        rng = random.Random(1)
+        for _ in range(200):
+            sizes = [(i, rng.choice([0, rng.randint(1, 300)])) for i in range(rng.randint(1, 60))]
+            self.check_batches(sizes, rng.randint(1, 1000), rng.randint(1, 20))
+
+    def config(self, **attribs):
+        return ET.fromstring('<cactus><graphmap {}/></cactus>'.format(
+            ' '.join('{}="{}"'.format(name, value) for name, value in attribs.items())))
+
+    def test_config(self):
+        # without the attributes: off, on default_cores, at least 1 (a cpu="0" config must not raise in the mapping)
+        self.assertEqual(minigraph_map_batch_config(self.config()), (0, 1))
+        self.assertEqual(minigraph_map_batch_config(self.config(), 6), (0, 6))
+        self.assertEqual(minigraph_map_batch_config(self.config(), 0), (0, 1))
+        self.assertEqual(minigraph_map_batch_config(self.config(minigraphMapBatchBytes='4e9', minigraphMapBatchCores='32'), 6),
+                         (4000000000, 32))
+        self.assertEqual(minigraph_map_batch_config(self.config(minigraphMapBatchBytes='1500000000.5', minigraphMapBatchCores='3.2e1')),
+                         (1500000000, 32))
+        for name, value in (('minigraphMapBatchBytes', '4GB'), ('minigraphMapBatchBytes', '-1'), ('minigraphMapBatchBytes', '0.5'),
+                            ('minigraphMapBatchBytes', 'inf'), ('minigraphMapBatchCores', '0'), ('minigraphMapBatchCores', '1.5'),
+                            ('minigraphMapBatchCores', '')):
+            with self.assertRaisesRegex(RuntimeError, '<graphmap {}> must be'.format(name)):
+                minigraph_map_batch_config(self.config(**{name: value}), 6)
+        # the stock config: on, 4e9 bytes on 32 cores
+        config_path = os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')
+        self.assertEqual(minigraph_map_batch_config(ET.parse(config_path).getroot()), (4000000000, 32))
+
+    def test_memory_and_cores(self):
+        gfa = 3 * 10**9
+        sizes = [250 * 10**6] * 16 + [10**6]
+        memory = [minigraph_map_batch_memory(gfa, sizes, cores) for cores in range(1, 40)]
+        self.assertEqual(memory, sorted(memory))
+        # the graph and its index, then the genomes mapped at once: the biggest, one per core, and 0.4 GB a core
+        self.assertEqual(memory[0], 10 * gfa + 42 * 250 * 10**6 + 4 * 10**8)
+        self.assertEqual(memory[15], 10 * gfa + 42 * 16 * 250 * 10**6 + 16 * 4 * 10**8)
+        # past the batch's genomes, only the cores add
+        self.assertEqual(memory[38] - memory[16], (39 - 17) * 4 * 10**8)
+        # a batch on a 32-core node: 12.8 GB more than the 10x + 42x it asked before
+        self.assertEqual(minigraph_map_batch_memory(gfa, sizes[:15], 32), 10 * gfa + 42 * 15 * 250 * 10**6 + 128 * 10**8)
+        # the most cores that fit, 0 for none
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, 10**15), 32)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5]), 6)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5] - 1), 5)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0]), 1)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0] - 1), 0)
+
+    def test_limits(self):
+        G = 10**9
+        big = 2 * 10**12
+        # (batch system, slurm nodes known, max cores, max memory) -> (cores, memory) for a batch of 32 cores whose
+        # genomes would each ask 4 cores and at most 30 GB on their own
+        def limits(system, known=False, max_cores=sys.maxsize, max_memory=sys.maxsize, batch_cores=32):
+            return minigraph_map_batch_limits(system, batch_cores, 4, 30 * G, max_cores, max_memory, known)
+        # the nodes are known: fitted to them, and to --maxCores and --maxMemory, which are in max_cores and max_memory
+        self.assertEqual(limits('slurm', True, 256, big), (32, big))
+        self.assertEqual(limits('slurm', True, 16, big), (16, big))
+        self.assertEqual(limits('single_machine', False, 8, 64 * G), (8, 64 * G))
+        self.assertEqual(limits('singleMachine', False, 64, 512 * G, batch_cores=48), (48, 512 * G))
+        # anywhere else, what the one-genome jobs would ask, whether or not --maxCores and --maxMemory are given
+        for system in ('lsf', 'gridengine', 'kubernetes', 'torque', 'htcondor'):
+            self.assertEqual(limits(system), (4, 30 * G))
+            self.assertEqual(limits(system, max_cores=512, max_memory=4 * big), (4, 30 * G))
+            # and no more than they allow
+            self.assertEqual(limits(system, max_cores=2, max_memory=20 * G), (2, 20 * G))
+            self.assertEqual(limits(system, batch_cores=3), (3, 30 * G))
+        # Slurm without sinfo: as anywhere else, even with --maxCores and --maxMemory
+        self.assertEqual(limits('slurm', False), (4, 30 * G))
+        self.assertEqual(limits('Slurm', False, 64, big), (4, 30 * G))
+        # never below one core
+        self.assertEqual(minigraph_map_batch_limits('lsf', 32, 0, 30 * G), (1, 30 * G))
+
+    def test_split_lines_by_event(self):
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        # more genomes than files a job may have open: only one is open at a time
+        events = ['G{}#1'.format(i) for i in range(1000)]
+        in_path = os.path.join(temp_dir, 'batch.gaf')
+        with open(in_path, 'w') as in_file:
+            for i, event in enumerate(events):
+                # genome 7 has no records
+                for j in range(0 if i == 7 else 1 + i % 3):
+                    in_file.write(gaf_line('id={}|ctg{}'.format(event, j), '>s1'))
+        prefixes = {'id={}|'.format(event): event for event in events}
+        out_paths = {event: os.path.join(temp_dir, 'g{}.gaf'.format(i)) for i, event in enumerate(events)}
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, soft), hard))
+        try:
+            counts = {}
+            split_lines_by_event(in_path, prefixes, out_paths, counts=counts)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (soft, hard))
+        for i, event in enumerate(events):
+            with open(out_paths[event]) as out_file:
+                lines = out_file.readlines()
+            self.assertEqual(len(lines), 0 if i == 7 else 1 + i % 3)
+            self.assertTrue(all(line.startswith('id={}|'.format(event)) for line in lines))
+        self.assertNotIn(events[7], counts)
+        self.assertEqual(sum(counts.values()), sum(0 if i == 7 else 1 + i % 3 for i in range(1000)))
+        # records that come back out of order raise when they have to be in order, and are gathered when not
+        with open(in_path, 'w') as in_file:
+            for event in (events[0], events[1], events[0]):
+                in_file.write(gaf_line('id={}|ctg'.format(event), '>s1'))
+        some = {event: out_paths[event] for event in events[:2]}
+        with self.assertRaisesRegex(RuntimeError, 'comes back after the next genome started'):
+            split_lines_by_event(in_path, prefixes, some)
+        split_lines_by_event(in_path, prefixes, some, ordered=False)
+        with open(some[events[0]]) as out_file:
+            self.assertEqual(len(out_file.readlines()), 2)
+        # and a record of no genome of the batch always raises
+        with open(in_path, 'w') as in_file:
+            in_file.write(gaf_line('id=other|ctg', '>s1'))
+        with self.assertRaisesRegex(RuntimeError, 'names no genome of its batch'):
+            split_lines_by_event(in_path, prefixes, some)
+
+    def test_rebase_junction_rows(self):
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        def row(query, p_idx, q_idx, act):
+            values = {name: str(i) for i, name in enumerate(JUNCTION_COLUMNS)}
+            values.update(query=query, p_idx=str(p_idx), q_idx=str(q_idx), act=act)
+            return '\t'.join(values[name] for name in JUNCTION_COLUMNS) + '\n'
+        in_path = os.path.join(temp_dir, 'batch.junctions.tsv')
+        with open(in_path, 'w') as in_file:
+            in_file.write(row('id=a#1|c1', 0, 1, 'keep'))
+            in_file.write(row('id=b#1|c1', 5, 7, 'trim:6:100'))
+            in_file.write(row('id=b#1|c2', 8, 9, 'drop'))
+        prefixes = {'id=a#1|': 'a#1', 'id=b#1|': 'b#1', 'id=c#1|': 'c#1'}
+        out_paths = {event: os.path.join(temp_dir, event) for event in ('a#1', 'b#1', 'c#1')}
+        # each index counts the batch's GAF: less the genome's first record's, it counts the genome's own
+        rebase_junction_rows(in_path, prefixes, out_paths, {'a#1': 0, 'b#1': 5, 'c#1': 10})
+        with open(out_paths['a#1']) as out_file:
+            self.assertEqual(out_file.read(), row('id=a#1|c1', 0, 1, 'keep'))
+        with open(out_paths['b#1']) as out_file:
+            self.assertEqual(out_file.read(), row('id=b#1|c1', 0, 2, 'trim:1:100') + row('id=b#1|c2', 3, 4, 'drop'))
+        with open(out_paths['c#1']) as out_file:
+            self.assertEqual(out_file.read(), '')
+        with open(in_path, 'w') as in_file:
+            in_file.write('id=a#1|c1\t1\t2\n')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected junction row'):
+            rebase_junction_rows(in_path, prefixes, out_paths, {'a#1': 0, 'b#1': 5, 'c#1': 10})
+
+
+class TestSlurmMaxCores(unittest.TestCase):
+    """ cactus_slurm_max_cores() on partitions as Toil's PartitionSet parses sinfo, without running it """
+
+    def partition_set(self, *partitions):
+        try:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+        except ImportError:
+            self.skipTest('no Toil Slurm batch system')
+        class Partitions(SlurmBatchSystem.PartitionSet):
+            def __init__(self):
+                # Toil's own get_partition(), on these partitions: (name, gres, time limit, priority, cpus)
+                self.all_partitions = [SlurmBatchSystem.PartitionInfo(name, gres, time, priority, cpus, '1000000')
+                                       for name, gres, time, priority, cpus in partitions]
+                self._get_gpu_partitions()
+        return Partitions()
+
+    def max_cores(self, partition_set, slurm_partition=None, slurm_pe=None, slurm_time=None):
+        options = types.SimpleNamespace(slurm_partition=slurm_partition, slurm_pe=slurm_pe, slurm_time=slurm_time)
+        return cactus_slurm_max_cores(options, partition_set)
+
+    def test_partitions_a_job_can_land_on(self):
+        hour, day = 3600, 86400
+        # short jobs go to the 16-core partition, long ones to the 64-core one: a job may land on either.  The GPU
+        # partition is never picked while one without GPUs has the time, and "big" never, as "long" has the same time
+        # at a lower priority
+        cluster = self.partition_set(('short', False, hour, 500, '16'), ('long', False, 14 * day, 500, '64'),
+                                     ('gpu', True, 7 * day, 500, '128'), ('big', False, 14 * day, 600, '256'))
+        self.assertEqual(self.max_cores(cluster), 16)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='long'), 64)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='gpu'), 128)
+        # a job of more than one core goes to --slurmPE before --slurmPartition
+        self.assertEqual(self.max_cores(cluster, slurm_partition='short', slurm_pe='big'), 256)
+        # --slurmTime gives every job that time limit, so one partition
+        self.assertEqual(self.max_cores(cluster, slurm_time=2 * day), 64)
+        # a partition that is not there does not narrow it
+        self.assertEqual(self.max_cores(cluster, slurm_partition='nope'), 16)
+        # a GPU partition is picked when it alone has the time
+        self.assertEqual(self.max_cores(self.partition_set(('short', False, hour, 500, '16'),
+                                                           ('gpu', True, 7 * day, 500, '8'))), 8)
+        # emerald: nodes that differ are written 256+, the fewest; a partition of nodes with and without GPUs is two
+        # lines; partitions whose time is unlimited parse to inf
+        emerald = self.partition_set(('short', False, hour, 500, '256+'), ('medium', False, 12 * hour, 500, '256+'),
+                                     ('long', False, 14 * day, 500, '256+'), ('gpu', True, 7 * day, 5000, '256'),
+                                     ('high_priority', True, 7 * day, 65000, '256'),
+                                     ('high_priority', False, 7 * day, 65000, '256+'),
+                                     ('forever', False, float('inf'), 500, '512'))
+        self.assertEqual(self.max_cores(emerald), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='high_priority'), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='forever'), 512)
+        # nothing known
+        self.assertIsNone(self.max_cores(self.partition_set()))
+        self.assertIsNone(self.max_cores(self.partition_set(('short', False, hour, 500, 'n/a'))))
 
 
 if __name__ == '__main__':
