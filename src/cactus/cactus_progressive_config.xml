@@ -45,7 +45,8 @@
 	<!-- chunkSize The size of sequences in a blast job (also used by FastGA's lastz fill step).  Increasing it reduces the number
 	     of blast jobs approximately quadratically.  The queryhspbest values in lastzArguments are set for this size, so change
 	     them together -->
-	<!-- bigChunkSize overrides chunkSize for KegAlign and FastGA, which work on whole-genome scale inputs -->
+	<!-- bigChunkSize overrides chunkSize for KegAlign and FastGA, which work on whole-genome scale inputs.  KegAlign takes no more than 6 Gbp -->
+	<!-- hspzChunkSize overrides chunkSize for hspZ (gpuAligner="hspz"), which takes genomes of any size: so big that genomes are not cut up.  Each sequence must be no longer than lastz takes, about 2.1 Gbp -->
 	<!-- overlapSize The amount of basepair overlap between chunks -->
 	<!-- mapper The local alignment program to use, currently either lastz or minimap2 or fastga -->
 	<!-- minimap2_params Parameters to use with minimap2 -->
@@ -67,9 +68,14 @@
 	     "kegalign" for a V100 or P100.  The lastzRepeatMask preprocessor's own gpu uses KegAlign either way.  Where a KegAlign
 	     job keeps its GPUs while it runs lastz, hspZ has them in a job of its own, and lastz extends what it found in a job
 	     that asks for none -->
-	<!-- hspzCpu The most cores hspZ's job asks for (fewer if a lastz job's are, which is the lastzCores option): beside one GPU,
+	<!-- hspzCpu The most cores hspZ's job asks for (fewer if the lastzCores option is, or if there are fewer): beside one GPU,
 	     hspZ has up to six threads make seeds and two more sort HSPs and ready the next block of the reference.  It took as long
-	     on 4 cores as on 16 for a pair of chromosomes, and four times as long on 1.  The lastz job that follows has lastzCores -->
+	     on 4 cores as on 16 for a pair of chromosomes, and four times as long on 1.  The job then packs its HSPs for the lastz
+	     jobs that follow, several batches at a time.  Those have lastzCores, 4 by default -->
+	<!-- hspzBatchSize The bytes of hspZ's HSPs (lastz segment files) each lastz job after hspZ's extends: they are dealt out to as
+	     many lastz jobs, of lastzCores each, as that takes.  Two salamanders of 24 Gbp, whose HSPs are about 100 GB, make about
+	     400, of a few hours each on 4 cores.  A job has only the bins of the genomes (as hspZ binned them) that its HSPs are of.
+	     The alignments are the same however many there are -->
 	<!-- lastzMemory The memory to allocate for each blast job -->
 	<!-- chainContigGroupSize Minimum combined target sequence size (bp) for a paffy split_file partition; contigs below
 	     this threshold are grouped together -->
@@ -106,6 +112,7 @@
 	<!-- leftAlign: move each indel in the lastz alignments along its repeat without changing the alignment's score (paffy left_align). "canonical" (default): to whichever end makes the repeat read smaller than its reverse complement, so that every pairwise alignment through a repeat places it the same way, whatever the pair or strand. "left": to the left on the target (only consistent when nothing aligns on the reverse strand). "none": leave them where lastz put them. lastz and KegAlign only -->
 	<blast chunkSize="90000000"
 	       bigChunkSize="6000000000"
+	       hspzChunkSize="1000000000000"
 		   overlapSize="10000"
 		   mapper="lastz"
 		   leftAlign="canonical"
@@ -122,6 +129,7 @@
 		   gpu="0"
 		   gpuAligner="hspz"
 		   hspzCpu="8"
+		   hspzBatchSize="250000000"
 		   lastzMemory="littleMemory"
 	       chainContigGroupSize="10000000"
 	       chainSplitMinSize="1000000000"
