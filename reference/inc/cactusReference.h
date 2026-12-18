@@ -22,9 +22,12 @@
 extern const char *REFERENCE_BUILDING_EXCEPTION;
 
 /*
- * Overall coordination function
+ * Overall coordination function.  Called on each layer of the flower hierarchy in turn, from the top, with the same
+ * knownCanBreak, a hash (stHash_construct()) that keeps which flowers can break adjacencies, so that a flower takes
+ * its parent's answer rather than working out every ancestor's again.  NULL works too, without that.
  */
-void cactus_make_reference(stList *flowers, char *referenceEventString, CactusDisk *cactusDisk, CactusParams *params);
+void cactus_make_reference(stList *flowers, char *referenceEventString, CactusDisk *cactusDisk, CactusParams *params,
+                           stHash *knownCanBreak);
 
 /*
  * Construct a reference for the flower, top down.
