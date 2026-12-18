@@ -207,11 +207,33 @@ stHash *getBranchMultiplicities(Event *referenceEvent, stSet *chosenEvents) {
     return branchesToMultiplicity;
 }
 
+/*
+ * What the outgroups weigh in the median order (<reference outgroupWeight>, the events not below the reference
+ * event).  By default the weight of every event comes from its distance, and from the branches it shares with
+ * other events (see getEventWeighting).  Where the two children disagree the outgroup is what should decide,
+ * but each child's own small chains at the place give it one more junction than the other gets, so an outgroup
+ * needs more than about half a child's weight to decide, and less than the two children together not to outvote
+ * them where they agree.  The distance weighting puts it on either side depending on the tree: chicken at the
+ * Theria node of human, mouse, opossum, chicken and gar (0.37 against children at 0.76 and 0.78) is too light,
+ * and the outgroup of evolver mammals' human-rodent node (0.95 against 0.87 and 0.76) is too heavy.  So with an
+ * outgroup weight w above 0:
+ * - the closest outgroup weighs w times the mean weight of the ingroups, and the others in proportion to it;
+ * - an outgroup's weight is not divided for the branches it shares with the other outgroups: the division takes
+ *   every event to be present wherever any is, but each outgroup after the first is aligned only where the ones
+ *   before it did not cover the ingroups, so they are hardly ever at the same place (at the human-chimp node
+ *   gorilla weighed 0.74 for sharing the branch above the node with orangutan and macaque, which are on 5% and
+ *   0.2% of the chains it is on);
+ * - where more than one outgroup is at the same pair of nodes they share one vote between them
+ *   (medianProblem_setOutgroup), so that two or three outgroups that are there do not outvote two ingroups that
+ *   agree with one another.
+ */
 static void getEventWeightingP(Event *pEvent, Event *event,
         double pathLength, double adjustedPathLength,
-        stHash *branchesToMultiplicity, stHash *eventToWeights, double phi, stSet *chosenEvents) {
+        stHash *branchesToMultiplicity, stHash *eventToWeights, double phi, stSet *chosenEvents, bool outgroup,
+        bool independent) {
     /*
-     * See getEventWeighting.
+     * See getEventWeighting.  outgroup: the event is not below the reference event.  independent: an outgroup's
+     * weight is not divided for the branches it shares with the other outgroups.
      */
     for(int64_t i=0; i<event_getChildNumber(event); i++) {
         Event *nEvent = event_getChild(event, i);
@@ -221,11 +243,12 @@ static void getEventWeightingP(Event *pEvent, Event *event,
             int64_t multiplicity = stIntTuple_get(stHash_search(branchesToMultiplicity, nEvent), 0);
 
             if(multiplicity > 0) { // Don't traverse paths not leading to interesting events
+                bool whole = outgroup && independent;
                 getEventWeightingP(event, nEvent,
                                    pathLength + getReconstructionBranchLength(nEvent),
-                                   adjustedPathLength + getReconstructionBranchLength(nEvent)/multiplicity,
+                                   adjustedPathLength + getReconstructionBranchLength(nEvent)/(whole ? 1 : multiplicity),
                                    branchesToMultiplicity, eventToWeights, phi,
-                                   chosenEvents);
+                                   chosenEvents, outgroup, independent);
             }
         }
     }
@@ -236,8 +259,8 @@ static void getEventWeightingP(Event *pEvent, Event *event,
         if(multiplicity > 0) {
             getEventWeightingP(event, nEvent,
                     pathLength + getReconstructionBranchLength(event),
-                    adjustedPathLength + getReconstructionBranchLength(event)/multiplicity,
-                    branchesToMultiplicity, eventToWeights, phi, chosenEvents);
+                    adjustedPathLength + getReconstructionBranchLength(event)/(independent ? 1 : multiplicity),
+                    branchesToMultiplicity, eventToWeights, phi, chosenEvents, 1, independent);
         }
     }
     if(stSet_search(chosenEvents, event) != NULL) { //Defines a leaf event that is not the reference, which we need to give a score for
@@ -251,11 +274,11 @@ static void getEventWeightingP(Event *pEvent, Event *event,
             assert(score >= 0.0);
         }
         // fprintf(stdout, "Chose weight %lf for event %s (multiplicity %" PRIi64 "). Adj path length %lf, path length %lf.\n", score, event_getHeader(event), stIntTuple_get(stHash_search(branchesToMultiplicity, event), 0), adjustedPathLength, pathLength);
-        stHash_insert(eventToWeights, event, stDoubleTuple_construct(1, score));
+        stHash_insert(eventToWeights, event, stDoubleTuple_construct(2, score, outgroup ? 1.0 : 0.0)); // The weight, and if an outgroup
     }
 }
 
-stHash *getEventWeighting(Event *referenceEvent, double phi, stSet *chosenEvents) {
+static stHash *getEventWeighting2(Event *referenceEvent, double phi, stSet *chosenEvents, double outgroupWeight) {
     /*
      * Weights events by how informative they are for inferring the reference event.
      * Accounts for both distance and the sharing of branches. Returns a hash of chosen events to weights.
@@ -267,6 +290,9 @@ stHash *getEventWeighting(Event *referenceEvent, double phi, stSet *chosenEvents
      * The independence weight a_{R,A} is \sum_{i} d(b_i)/s(b_i) / \sum_{i} d(b_i).
      *
      * We calculate the total weight for A as e^(-phi * \sum_{i} d(b_i)) * a_{R,A}
+     *
+     * With an outgroupWeight above zero, the outgroups are then weighed against the ingroups (see above).  The
+     * weights are tuples: the weight, and 1 if the event is an outgroup (0 if not).
      */
     stHash *eventToWeightHash = stHash_construct2(NULL, (void (*)(void *))stDoubleTuple_destruct);
 
@@ -274,11 +300,55 @@ stHash *getEventWeighting(Event *referenceEvent, double phi, stSet *chosenEvents
     stHash *branchesToMultiplicity = getBranchMultiplicities(referenceEvent, chosenEvents);
 
     //Calculate total weights
-    getEventWeightingP(NULL, referenceEvent, 0.0, 0.0, branchesToMultiplicity, eventToWeightHash, phi, chosenEvents);
+    getEventWeightingP(NULL, referenceEvent, 0.0, 0.0, branchesToMultiplicity, eventToWeightHash, phi, chosenEvents, 0,
+                       outgroupWeight > 0.0);
     stHash_destruct(branchesToMultiplicity);
     assert(stSet_size(chosenEvents) == stHash_size(eventToWeightHash));
 
+    // The outgroups weighed against the ingroups, not by distance alone
+    if (outgroupWeight > 0.0) {
+        double ingroupSum = 0.0, outgroupMax = 0.0;
+        int64_t ingroups = 0;
+        stHashIterator *it = stHash_getIterator(eventToWeightHash);
+        Event *event;
+        while ((event = stHash_getNext(it)) != NULL) {
+            stDoubleTuple *w = stHash_search(eventToWeightHash, event);
+            if (stDoubleTuple_getPosition(w, 1) != 0.0) {
+                outgroupMax = fmax(outgroupMax, stDoubleTuple_getPosition(w, 0));
+            } else {
+                ingroupSum += stDoubleTuple_getPosition(w, 0);
+                ingroups++;
+            }
+        }
+        stHash_destructIterator(it);
+        if (ingroups > 0 && outgroupMax > 0.0) {
+            double scale = outgroupWeight * (ingroupSum / ingroups) / outgroupMax;
+            stList *outgroups = stList_construct();
+            it = stHash_getIterator(eventToWeightHash);
+            while ((event = stHash_getNext(it)) != NULL) {
+                if (stDoubleTuple_getPosition(stHash_search(eventToWeightHash, event), 1) != 0.0) {
+                    stList_append(outgroups, event);
+                }
+            }
+            stHash_destructIterator(it);
+            for (int64_t i = 0; i < stList_length(outgroups); i++) {
+                event = stList_get(outgroups, i);
+                stDoubleTuple *old = stHash_remove(eventToWeightHash, event); // remove does not free the value
+                double w = stDoubleTuple_getPosition(old, 0) * scale;
+                stDoubleTuple_destruct(old);
+                stHash_insert(eventToWeightHash, event, stDoubleTuple_construct(2, w, 1.0));
+                st_logDebug("Outgroup %s weighs %f against a mean ingroup weight of %f\n", event_getHeader(event), w,
+                            ingroupSum / ingroups);
+            }
+            stList_destruct(outgroups);
+        }
+    }
+
     return eventToWeightHash;
+}
+
+stHash *getEventWeighting(Event *referenceEvent, double phi, stSet *chosenEvents) {
+    return getEventWeighting2(referenceEvent, phi, chosenEvents, 0.0);
 }
 
 static stSet *getEventsWithSequences(Flower *flower) {
@@ -303,13 +373,255 @@ static double calculateZScoreWeightedAdapterFn(Cap *_5Cap, int64_t length5Segmen
     //fprintf(stderr, " hello seq: %" PRIi64 "\n", cap_getSequence(_5Cap));
     //fprintf(stderr, " hello event name: %" PRIi64 " \n", event_getName(cap_getEvent(_5Cap)));
     assert(stHash_search(((void **) extraArgs)[1], cap_getEvent(_5Cap)) != NULL);
-    assert(stDoubleTuple_length(stHash_search(((void **) extraArgs)[1], cap_getEvent(_5Cap))) == 1);
+    assert(stDoubleTuple_length(stHash_search(((void **) extraArgs)[1], cap_getEvent(_5Cap))) >= 1);
     double weight = stDoubleTuple_getPosition(stHash_search(((void **) extraArgs)[1], cap_getEvent(_5Cap)), 0);
     return calculateZScore(length5Segment, length3Segment, gap, theta) * weight;
 }
 
 static double countAdapterFn(Cap *_5Cap, int64_t length5Segment, int64_t length3Segment, int64_t gap, void *extraArgs) {
     return 1;
+}
+
+/*
+ * Joins that a sequence goes across (<reference nearSkip>).  A join of the order between two node ends is kept if
+ * a sequence passes from the one to the other directly; with a skip of some bases, also if a sequence passes from
+ * the one to the other by way of other chains of no more than that many bases in all, which the order has put
+ * elsewhere (a chain can only be in one place in the order, and a small repeated one is in the wrong place for
+ * all but one of its copies: the chains either side of the others are then next to each other in the order with
+ * nothing that joins them directly).  Such a join is also kept by the flowers nested in it, as a join that a
+ * sequence passes directly is: its node ends are noted here, by name, for them to find.  In the median order such
+ * a join counts for NEAR_WEIGHT of one a sequence passes directly (see medianProblem_setNear).
+ *
+ * With <reference nearCopies>, a chain that the sequence's genome passes more than once in the flower does not
+ * count towards the skip, whatever its size: the order has the chain once, and at each other copy the chains
+ * either side of it are neighbours.  It can be on with no skip.
+ */
+#define NEAR_WEIGHT 0.5
+
+static stSet *joinsToKeep = NULL; // pairs of end names; shared by the flowers, which are built at once
+
+static void keepJoin(End *end1, End *end2) {
+    Name name1 = end_getName(end1), name2 = end_getName(end2);
+    stIntTuple *pair = name1 < name2 ? stIntTuple_construct2(name1, name2) : stIntTuple_construct2(name2, name1);
+#pragma omp critical(referenceJoinsToKeep)
+    {
+        if (joinsToKeep == NULL) {
+            joinsToKeep = stSet_construct3((uint64_t (*)(const void *)) stIntTuple_hashKey,
+                    (int (*)(const void *, const void *)) stIntTuple_equalsFn, (void (*)(void *)) stIntTuple_destruct);
+        }
+        if (stSet_search(joinsToKeep, pair) == NULL) {
+            stSet_insert(joinsToKeep, pair);
+            pair = NULL;
+        }
+    }
+    if (pair != NULL) {
+        stIntTuple_destruct(pair);
+    }
+}
+
+static bool isJoinToKeep(End *end1, End *end2) {
+    Name name1 = end_getName(end1), name2 = end_getName(end2);
+    stIntTuple *pair = name1 < name2 ? stIntTuple_construct2(name1, name2) : stIntTuple_construct2(name2, name1);
+    bool found = 0;
+#pragma omp critical(referenceJoinsToKeep)
+    {
+        found = joinsToKeep != NULL && stSet_search(joinsToKeep, pair) != NULL;
+    }
+    stIntTuple_destruct(pair);
+    return found;
+}
+
+static void getThreadsOfFlower(Flower *flower, stHash *endsToNodes, stList **threads, stList **threadEvents, stHash **eventIndices) {
+    /*
+     * Each sequence of the flower as the caps it passes (as calculateZ walks them), and for each the index of its
+     * event, the events being numbered from 0 in eventIndices.
+     */
+    *threads = stList_construct3(0, (void (*)(void *)) stList_destruct);
+    *threadEvents = stList_construct();
+    *eventIndices = stHash_construct2(NULL, (void (*)(void *)) stIntTuple_destruct);
+    Flower_EndIterator *endIt = flower_getEndIterator(flower);
+    End *end;
+    while ((end = flower_getNextEnd(endIt)) != NULL) {
+        if (end_isStubEnd(end)) {
+            End_InstanceIterator *capIt = end_getInstanceIterator(end);
+            Cap *cap;
+            while ((cap = end_getNext(capIt)) != NULL) {
+                cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+                if (!cap_getSide(cap) && cap_getSequence(cap) != NULL) {
+                    stList_append(*threads, calculateZP(cap, endsToNodes));
+                    stIntTuple *eventIndex = stHash_search(*eventIndices, cap_getEvent(cap));
+                    if (eventIndex == NULL) {
+                        eventIndex = stIntTuple_construct1(stHash_size(*eventIndices));
+                        stHash_insert(*eventIndices, cap_getEvent(cap), eventIndex);
+                    }
+                    stList_append(*threadEvents, eventIndex);
+                }
+            }
+            end_destructInstanceIterator(capIt);
+        }
+    }
+    flower_destructEndIterator(endIt);
+}
+
+static refAdjList *calculateNearSupport(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, int64_t skip, bool copies,
+        int64_t maxWalk) {
+    /*
+     * For each pair of node ends, the number of times a sequence goes from one to the other, directly or by way of
+     * other chains: of no more than skip bases in all, not counting (with copies) the chains that the sequence's
+     * genome passes more than once in the flower.  The sequences are walked as calculateZ walks them.
+     */
+    refAdjList *aL = refAdjList_construct(nodeNumber);
+    stList *threads, *threadEvents;
+    stHash *eventIndices;
+    getThreadsOfFlower(flower, endsToNodes, &threads, &threadEvents, &eventIndices);
+
+    // How many times each genome comes into each node
+    uint8_t *passes = NULL;
+    if (copies) {
+        passes = st_calloc(stHash_size(eventIndices) * (nodeNumber + 1) + 1, sizeof(uint8_t));
+        for (int64_t t = 0; t < stList_length(threads); t++) {
+            stList *caps = stList_get(threads, t);
+            int64_t event = stIntTuple_get(stList_get(threadEvents, t), 0);
+            for (int64_t i = 0; i < stList_length(caps); i++) {
+                Cap *cap = stList_get(caps, i);
+                if (cap_getSide(cap)) {
+                    int64_t node = llabs(stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap))), 0));
+                    if (passes[event * (nodeNumber + 1) + node] < 2) {
+                        passes[event * (nodeNumber + 1) + node]++;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int64_t t = 0; t < stList_length(threads); t++) {
+        stList *caps = stList_get(threads, t);
+        int64_t event = stIntTuple_get(stList_get(threadEvents, t), 0), length = stList_length(caps);
+        for (int64_t i = (length > 0 && cap_getSide(stList_get(caps, 0))) ? 1 : 0; i < length; i += 2) {
+            Cap *_3Cap = stList_get(caps, i);
+            assert(!cap_getSide(_3Cap));
+            int64_t _3Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_3Cap))), 0);
+            int64_t passed = 0;
+            for (int64_t k = 0; k < maxWalk; k++) {
+                int64_t j = k * 2 + i + 1;
+                if (j >= length) {
+                    break;
+                }
+                if (k > 0) { // The node come into two caps back has been gone through
+                    Cap *inCap = stList_get(caps, j - 2);
+                    int64_t node = llabs(stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(inCap))), 0));
+                    if (passes == NULL || passes[event * (nodeNumber + 1) + node] < 2) {
+                        passed += calculateZP2(inCap, endsToNodes);
+                    }
+                    if (passed > skip) {
+                        break;
+                    }
+                }
+                Cap *_5Cap = stList_get(caps, j);
+                assert(cap_getSide(_5Cap));
+                int64_t _5Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_5Cap))), 0);
+                refAdjList_addToWeight(aL, _3Node, _5Node, 1.0);
+            }
+        }
+    }
+    free(passes);
+    stHash_destruct(eventIndices);
+    stList_destruct(threadEvents);
+    stList_destruct(threads);
+    return aL;
+}
+
+/*
+ * Joins that a sequence goes straight across, the order having put other chains there (<reference span>).  The
+ * median order scores a genome for two node ends it has next to each other wherever the order has them with none
+ * of the genome's own nodes between; the order may have nodes there that the genome lacks (a chain of another
+ * genome only, such as the single base CAF leaves in the middle of each edge it breaks to split up a giant
+ * adjacency component).  The joins to and from those nodes are ones the genome does not pass directly, though it
+ * goes straight across them all, and where no other sequence passes them either the reference is cut: at a place
+ * where the genome is in one piece.  Set to a number of bases (0 or more), such joins count as passed, and are
+ * kept by the nested flowers too, where the nodes the order has between the two ends are of no more than that
+ * many bases in all (the mirror of nearSkip, where it is the sequence that passes chains the order has
+ * elsewhere).  Negative: off.
+ */
+static void addSpannedSupport(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, refOrdering *ref, refAdjList *aL,
+        int64_t maxBases, int64_t maxNodes) {
+    /*
+     * Adds one to the weight of each join of the order that lies between two node ends a sequence passes from one
+     * to the other of directly, the order having between them only nodes that the sequence's genome has none of:
+     * no more than maxNodes of them, of no more than maxBases in all (a node's size being its longest passage).
+     */
+    stList *threads, *threadEvents;
+    stHash *eventIndices;
+    getThreadsOfFlower(flower, endsToNodes, &threads, &threadEvents, &eventIndices);
+    int64_t eventNumber = stHash_size(eventIndices);
+    uint8_t *has = st_calloc(eventNumber * (nodeNumber + 1) + 1, sizeof(uint8_t));
+    int64_t *sizes = st_calloc(nodeNumber + 1, sizeof(int64_t));
+    for (int64_t t = 0; t < stList_length(threads); t++) {
+        stList *caps = stList_get(threads, t);
+        int64_t event = stIntTuple_get(stList_get(threadEvents, t), 0);
+        for (int64_t i = 0; i < stList_length(caps); i++) {
+            Cap *cap = stList_get(caps, i);
+            int64_t node = llabs(stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap))), 0));
+            has[event * (nodeNumber + 1) + node] = 1;
+            if (cap_getSide(cap)) {
+                int64_t size = calculateZP2(cap, endsToNodes);
+                if (size > sizes[node]) {
+                    sizes[node] = size;
+                }
+            }
+        }
+    }
+    for (int64_t t = 0; t < stList_length(threads); t++) {
+        stList *caps = stList_get(threads, t);
+        int64_t event = stIntTuple_get(stList_get(threadEvents, t), 0), length = stList_length(caps);
+        for (int64_t i = (length > 0 && cap_getSide(stList_get(caps, 0))) ? 1 : 0; i + 1 < length; i += 2) {
+            Cap *_3Cap = stList_get(caps, i), *_5Cap = stList_get(caps, i + 1);
+            assert(!cap_getSide(_3Cap));
+            assert(cap_getSide(_5Cap));
+            int64_t ends[2] = { stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_3Cap))), 0),
+                    stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_5Cap))), 0) };
+            if (llabs(ends[0]) == llabs(ends[1]) || !reference_inGraph(ref, ends[0]) || !reference_inGraph(ref, ends[1])) {
+                continue;
+            }
+            for (int64_t way = 0; way < 2; way++) {
+                // The order going from the one node end to the other: it leaves a node by the end -n of its term n
+                int64_t from = -ends[way], to = ends[1 - way];
+                if (!reference_getOrientation(ref, from)) {
+                    continue;
+                }
+                int64_t between = 0, bases = 0;
+                bool reached = 0;
+                for (int64_t next = reference_getNext(ref, from); next != INT64_MAX; next = reference_getNext(ref, next)) {
+                    if (next == to) {
+                        reached = 1;
+                        break;
+                    }
+                    if (llabs(next) == llabs(to)) {
+                        break;
+                    }
+                    if (has[event * (nodeNumber + 1) + llabs(next)]) { // One of the genome's own
+                        break;
+                    }
+                    bases += sizes[llabs(next)];
+                    if (++between > maxNodes || bases > maxBases) {
+                        break;
+                    }
+                }
+                if (reached && between > 0) {
+                    for (int64_t node = from; node != to;) {
+                        int64_t next = reference_getNext(ref, node);
+                        refAdjList_addToWeight(aL, -node, next, 1.0);
+                        node = next;
+                    }
+                }
+            }
+        }
+    }
+    free(has);
+    free(sizes);
+    stHash_destruct(eventIndices);
+    stList_destruct(threadEvents);
+    stList_destruct(threads);
 }
 
 refAdjList *calculateZ(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, int64_t maxWalkForCalculatingZ,
@@ -399,16 +711,92 @@ typedef enum {
     ORDERING_MEDIAN // by the adjacencies the order shares with each genome (see medianReference.h)
 } OrderingAlgorithm;
 
+/*
+ * The median ordering's settings (<reference> in the config).  With all of them off, the median order as it was
+ * first made; the pairs ordering has them all off.
+ */
+typedef struct _MedianSettings {
+    double endWeight; // chromosome ends (medianProblem_setEndWeight), or 0 for off
+    int64_t nearSkip; // joins by way of other chains (see NEAR_WEIGHT): the most bases of them, or 0 for off
+    bool nearCopies; // and chains a genome has more than once don't count
+    int64_t span; // joins straight across chains of other genomes (see addSpannedSupport): the most bases, or -1
+    double outgroupWeight; // the outgroups weighed against the ingroups (see getEventWeighting2), or 0 for off
+} MedianSettings;
+
+static const MedianSettings MEDIAN_SETTINGS_OFF = { 0.0, 0, 0, -1, 0.0 };
+
+static bool joinsAcross(const MedianSettings *median) {
+    /*
+     * True if joins that a sequence goes across, and does not pass directly, are kept.
+     */
+    return median->nearSkip > 0 || median->nearCopies || median->span >= 0;
+}
+
+/*
+ * A sequence shorter than this is not taken for a chromosome, whose ends count (caf's minLengthForChromosome, by
+ * default)
+ */
+#define CHROMOSOME_MIN_LENGTH 1000000
+
+static Cap *getOtherStubCap(Cap *cap) {
+    /*
+     * The stub cap a sequence leaves the flower by, from the stub cap it enters by.
+     */
+    while (1) {
+        cap = cap_getAdjacency(cap);
+        assert(cap != NULL);
+        if (end_isStubEnd(cap_getEnd(cap))) {
+            return cap;
+        }
+        cap = cap_getOtherSegmentCap(cap);
+        assert(cap != NULL);
+    }
+    return NULL;
+}
+
+static void getWholeOfSequence(Sequence *sequence, int64_t *wholeLength, int64_t *offset) {
+    /*
+     * A piece of an outgroup is a sequence named name|length of the whole|offset of the piece.
+     */
+    *wholeLength = sequence_getLength(sequence);
+    *offset = 0;
+    const char *header = sequence_getHeader(sequence);
+    const char *last = header == NULL ? NULL : strrchr(header, '|');
+    if (last == NULL || last == header) {
+        return;
+    }
+    const char *previous = last - 1;
+    while (previous > header && *previous != '|') {
+        previous--;
+    }
+    if (*previous != '|' || previous + 1 == last || last[1] == '\0') {
+        return;
+    }
+    for (const char *c = previous + 1; *c != '\0'; c++) {
+        if (c != last && (*c < '0' || *c > '9')) {
+            return;
+        }
+    }
+    *wholeLength = atoll(previous + 1);
+    *offset = atoll(last + 1);
+}
+
 static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, stHash *eventWeighting,
-        refOrdering *ref) {
+        const MedianSettings *median, refOrdering *ref) {
     /*
      * Puts the nodes of the flower into the intervals of the reference, in the order that is the
      * weighted breakpoint median of the flower's sequences (see medianReference.h).
      */
     MedianProblem *problem = medianProblem_construct(nodeNumber);
+    double endWeight = median->endWeight;
+    medianProblem_setEndWeight(problem, endWeight);
+    bool near = median->nearSkip > 0 || median->nearCopies;
+    medianProblem_setNear(problem, median->nearSkip, median->nearCopies, NEAR_WEIGHT);
     stHash *eventsToGenomes = stHash_construct2(NULL, (void (*)(void *)) stIntTuple_destruct);
-    Flower_EndIterator *endIt = flower_getEndIterator(flower);
+    Flower_EndIterator *endIt;
     End *end;
+
+    endIt = flower_getEndIterator(flower);
     while ((end = flower_getNextEnd(endIt)) != NULL) {
         if (end_isStubEnd(end)) {
             End_InstanceIterator *capIt = end_getInstanceIterator(end);
@@ -425,6 +813,9 @@ static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t n
                             assert(stHash_search(eventWeighting, event) != NULL);
                             genome = stIntTuple_construct1(
                                     medianProblem_addGenome(problem, stDoubleTuple_getPosition(stHash_search(eventWeighting, event), 0)));
+                            if (median->outgroupWeight > 0.0 && stDoubleTuple_getPosition(stHash_search(eventWeighting, event), 1) != 0.0) {
+                                medianProblem_setOutgroup(problem, stIntTuple_get(genome, 0)); // The outgroups share a vote
+                            }
                             stHash_insert(eventsToGenomes, event, genome);
                         }
                         int64_t *ends = st_malloc(sizeof(int64_t) * length);
@@ -433,8 +824,58 @@ static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t n
                             Cap *cap2 = stList_get(caps, i);
                             ends[i] = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap2))), 0);
                             leaving[i] = !cap_getSide(cap2);
+                            if (near) {
+                                medianProblem_setNodeSize(problem, llabs(ends[i]), calculateZP2(cap2, endsToNodes));
+                            }
                         }
-                        medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends, leaving, length);
+                        /*
+                         * With chromosome ends: a stub where a piece of a sequence was cut (an outgroup's, trimmed to
+                         * what aligns) is not somewhere its chromosome ends, and going to it is not an adjacency that
+                         * the order should keep.  The sequence is taken to start, or to stop, at the node before.
+                         */
+                        int64_t firstItem = 0, itemNumber = length;
+                        if (endWeight > 0.0) {
+                            Sequence *sequence = cap_getSequence(cap);
+                            int64_t wholeLength, offset;
+                            getWholeOfSequence(sequence, &wholeLength, &offset);
+                            Cap *lastCap = getOtherStubCap(cap);
+                            if (stList_get(caps, length - 1) == lastCap && offset + sequence_getLength(sequence) < wholeLength
+                                    && cap_getCoordinate(lastCap) == sequence_getStart(sequence) + sequence_getLength(sequence)) {
+                                itemNumber--;
+                            }
+                            if (itemNumber > 0 && stList_get(caps, 0) == cap && offset > 0
+                                    && cap_getCoordinate(cap) == sequence_getStart(sequence) - 1) {
+                                firstItem = 1;
+                                itemNumber--;
+                            }
+                        }
+                        if (itemNumber > 0) {
+                            medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends + firstItem, leaving + firstItem, itemNumber);
+                        }
+                        if (endWeight > 0.0) {
+                            /*
+                             * Where a chromosome itself starts or ends (not where a sequence comes into the flower from
+                             * the one it is nested in, or where a piece of an outgroup was cut), the node end it is
+                             * beside: the first the sequence enters, or the last it leaves, the stub aside if that is
+                             * a node.  A sequence that starts or ends inside a node is beside no node end.  (With near
+                             * adjacencies the node ends that come next are found from these: medianProblem_setNear.)
+                             */
+                            Sequence *sequence = cap_getSequence(cap);
+                            int64_t wholeLength, offset;
+                            getWholeOfSequence(sequence, &wholeLength, &offset);
+                            if (wholeLength >= CHROMOSOME_MIN_LENGTH) {
+                                Cap *lastCap = getOtherStubCap(cap);
+                                int64_t i = stList_get(caps, 0) == cap ? 1 : 0;
+                                if (cap_getCoordinate(cap) == sequence_getStart(sequence) - 1 && offset == 0 && i < length && !leaving[i]) {
+                                    medianProblem_addEnd(problem, stIntTuple_get(genome, 0), ends[i]);
+                                }
+                                int64_t j = stList_get(caps, length - 1) == lastCap ? length - 2 : length - 1;
+                                if (cap_getCoordinate(lastCap) == sequence_getStart(sequence) + sequence_getLength(sequence)
+                                        && offset + sequence_getLength(sequence) >= wholeLength && j >= 0 && leaving[j]) {
+                                    medianProblem_addEnd(problem, stIntTuple_get(genome, 0), ends[j]);
+                                }
+                            }
+                        }
                         free(ends);
                         free(leaving);
                     }
@@ -688,14 +1129,14 @@ stHash *makeStubEdgesToNodesHash(stList *stubEnds, stHash *endsToNodes) {
 }
 
 static void getStubEdgesInTopLevelFlower(refOrdering *ref, Flower *flower, stHash *endsToNodes, int64_t nodeNumber, Event *referenceEvent,
-        stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), stList *stubEnds, double phi) {
+        stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), stList *stubEnds, double phi, double outgroupWeight) {
     /*
      * Create a matching for the parent stub edges.
      */
     stHash *stubEndsToNodes = makeStubEdgesToNodesHash(stubEnds, endsToNodes);
     double theta = 0.0;
     stSet *chosenEvents = getEventsWithSequences(flower);
-    stHash *eventWeighting = getEventWeighting(referenceEvent, phi, chosenEvents);
+    stHash *eventWeighting = getEventWeighting2(referenceEvent, phi, chosenEvents, outgroupWeight);
     stSet_destruct(chosenEvents);
     void *zArgs[2] = { &theta, eventWeighting };
     refAdjList *stubAL = calculateZ(flower, stubEndsToNodes, nodeNumber,
@@ -740,12 +1181,13 @@ static void getStubEdgesInTopLevelFlower(refOrdering *ref, Flower *flower, stHas
 }
 
 static refOrdering *getEmptyReference(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, Event *referenceEvent,
-        stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), stList *stubEnds, double phi) {
+        stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), stList *stubEnds, double phi, double outgroupWeight) {
     refOrdering *ref = reference_construct(nodeNumber);
     if (flower_getParentGroup(flower) != NULL) {
         getStubEdgesFromParent(ref, flower, referenceEvent, endsToNodes, stubEnds);
     } else {
-        getStubEdgesInTopLevelFlower(ref, flower, endsToNodes, nodeNumber, referenceEvent, matchingAlgorithm, stubEnds, phi);
+        getStubEdgesInTopLevelFlower(ref, flower, endsToNodes, nodeNumber, referenceEvent, matchingAlgorithm, stubEnds, phi,
+                outgroupWeight);
     }
     return ref;
 }
@@ -867,9 +1309,11 @@ static void mapEnds(stHash *endsToEnds, End *end1, End *end2) {
     stHash_insert(endsToEnds, end2, end1);
 }
 
-static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHash *nodesToEnds, int64_t numberOfNsForScaffoldGap) {
+static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHash *nodesToEnds, int64_t numberOfNsForScaffoldGap,
+        const bool *edgesToKeep) {
     /*
-     * Get a hash of matched ends.
+     * Get a hash of matched ends.  edgesToKeep, if not NULL: for each edge, true if the flowers nested in
+     * it are to keep it (see keepJoin).
      */
     stHash *endsToEnds = stHash_construct();
     for (int64_t i = 0; i < stList_length(chosenAdjacencyEdges); i++) {
@@ -879,6 +1323,7 @@ static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHas
         assert(end1 != NULL);
         assert(end2 != NULL);
         assert(end1 != end2);
+        bool keep = edgesToKeep != NULL && edgesToKeep[i];
 
         if (end_getGroup(end1) != NULL && end_getGroup(end2) != NULL && end_getGroup(end1) != end_getGroup(end2)) {
             if(group_getNestedFlower(end_getGroup(end1)) == NULL && !group_isLink(end_getGroup(end1)) &&
@@ -890,6 +1335,9 @@ static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHas
                 group_mergeTerminalGroups(end_getGroup(end1), end_getGroup(end2));
                 assert(end_getGroup(end1) == end_getGroup(end2));
                 mapEnds(endsToEnds, end1, end2);
+                if (keep) {
+                    keepJoin(end1, end2);
+                }
             }
             else {
                 /*
@@ -905,9 +1353,16 @@ static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHas
                 end_setGroup(block_get3End(block), end_getGroup(end2));
                 assert(group_isTangle(end_getGroup(end2)));
                 mapEnds(endsToEnds, end2, block_get3End(block));
+                if (keep) { // Both halves of it
+                    keepJoin(end1, block_get5End(block));
+                    keepJoin(block_get3End(block), end2);
+                }
             }
         } else {
             mapEnds(endsToEnds, end1, end2);
+            if (keep) {
+                keepJoin(end1, end2);
+            }
         }
     }
     Flower_GroupIterator *groupIt = flower_getGroupIterator(flower);
@@ -924,8 +1379,8 @@ static stHash *getEndsToEnds(Flower *flower, stList *chosenAdjacencyEdges, stHas
 }
 
 static void makeReferenceThreads(Flower *flower, stList *chosenAdjacencyEdges, stHash *nodesToEnds, Event *referenceEvent,
-        int64_t numberOfNsForScaffoldGap) {
-    stHash *endsToEnds = getEndsToEnds(flower, chosenAdjacencyEdges, nodesToEnds, numberOfNsForScaffoldGap);
+        int64_t numberOfNsForScaffoldGap, const bool *edgesToKeep) {
+    stHash *endsToEnds = getEndsToEnds(flower, chosenAdjacencyEdges, nodesToEnds, numberOfNsForScaffoldGap, edgesToKeep);
     makeThreads(endsToEnds, flower, referenceEvent);
     stHash_destruct(endsToEnds);
 }
@@ -1001,6 +1456,99 @@ static void addAdditionalStubEnds(stList *extraStubNodes, Flower *flower, stHash
     }
 }
 
+
+////////////////////////////////////
+////////////////////////////////////
+//Debugging: with CACTUS_REFERENCE_DUMP set to a file name, write out the reference problem of
+//every flower (each sequence as the node ends it passes, in order, and how it enters and leaves
+//the flower) and the order chosen for it, before and after adjacencies are broken.
+//test/ancEval's outgroup_votes.py and reference_joins.py read it.
+////////////////////////////////////
+////////////////////////////////////
+
+static FILE *referenceDumpFile(void) {
+    static FILE *fileHandle = NULL;
+    static bool opened = 0;
+    if (!opened) {
+#pragma omp critical(referenceDump)
+        if (!opened) {
+            const char *path = getenv("CACTUS_REFERENCE_DUMP");
+            fileHandle = path == NULL ? NULL : fopen(path, "a");
+            opened = 1;
+        }
+    }
+    return fileHandle;
+}
+
+static char *dumpThreads(Flower *flower, stHash *endsToNodes, stHash *eventWeighting) {
+    /*
+     * One line for each sequence in the flower: its event, the event's weight, its name, start and length,
+     * the two stub caps it enters and leaves by as coordinate:A (attached) or coordinate:F (free), then the
+     * node ends it passes as node:coordinate:size:L (it leaves the node there, for the next one in the list) or
+     * :E (it enters the node there), in the order calculateZ walks them.
+     */
+    stList *lines = stList_construct3(0, free);
+    Flower_EndIterator *endIt = flower_getEndIterator(flower);
+    End *end;
+    while ((end = flower_getNextEnd(endIt)) != NULL) {
+        if (end_isStubEnd(end)) {
+            End_InstanceIterator *capIt = end_getInstanceIterator(end);
+            Cap *cap;
+            while ((cap = end_getNext(capIt)) != NULL) {
+                cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+                if (!cap_getSide(cap) && cap_getSequence(cap) != NULL) {
+                    stList *caps = calculateZP(cap, endsToNodes);
+                    if (stList_length(caps) > 0) {
+                        Sequence *sequence = cap_getSequence(cap);
+                        Cap *otherStubCap = getOtherStubCap(cap);
+                        stDoubleTuple *weight = stHash_search(eventWeighting, cap_getEvent(cap));
+                        stList *parts = stList_construct3(0, free);
+                        stList_append(parts, stString_print_r("T\t%s\t%f\t%s\t%" PRIi64 "\t%" PRIi64 "\t%" PRIi64 ":%c\t%" PRIi64 ":%c\t",
+                                event_getHeader(cap_getEvent(cap)), weight == NULL ? -1.0 : stDoubleTuple_getPosition(weight, 0),
+                                sequence_getHeader(sequence), sequence_getStart(sequence), sequence_getLength(sequence),
+                                cap_getCoordinate(cap), end_isAttached(cap_getEnd(cap)) ? 'A' : 'F',
+                                cap_getCoordinate(otherStubCap), end_isAttached(cap_getEnd(otherStubCap)) ? 'A' : 'F'));
+                        for (int64_t i = 0; i < stList_length(caps); i++) {
+                            Cap *cap2 = stList_get(caps, i);
+                            stList_append(parts, stString_print_r(" %" PRIi64 ":%" PRIi64 ":%" PRIi64 ":%c",
+                                    stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap2))), 0),
+                                    cap_getCoordinate(cap2), calculateZP2(cap2, endsToNodes), cap_getSide(cap2) ? 'E' : 'L'));
+                        }
+                        stList_append(lines, stString_join2("", parts));
+                        stList_destruct(parts);
+                    }
+                    stList_destruct(caps);
+                }
+            }
+            end_destructInstanceIterator(capIt);
+        }
+    }
+    flower_destructEndIterator(endIt);
+    char *string = stString_join2("\n", lines);
+    stList_destruct(lines);
+    return string;
+}
+
+static char *dumpReference(refOrdering *ref) {
+    /*
+     * One line for each interval of the reference: its nodes in order.
+     */
+    stList *lines = stList_construct3(0, free);
+    for (int64_t i = 0; i < reference_getIntervalNumber(ref); i++) {
+        stList *parts = stList_construct3(0, free);
+        stList_append(parts, stString_copy("R\t"));
+        int64_t n = reference_getFirstOfInterval(ref, i);
+        while (n != INT64_MAX) {
+            stList_append(parts, stString_print_r(" %" PRIi64, n));
+            n = reference_getNext(ref, n);
+        }
+        stList_append(lines, stString_join2("", parts));
+        stList_destruct(parts);
+    }
+    char *string = stString_join2("\n", lines);
+    stList_destruct(lines);
+    return string;
+}
 
 bool referenceSplitFn(int64_t pNode, refOrdering *ref, void *extraArgs) {
     assert(reference_getNext(ref, pNode) != INT64_MAX);
@@ -1107,7 +1655,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         double theta, double phi, int64_t maxWalkForCalculatingZ,
         bool ignoreUnalignedGaps, double wiggle, int64_t numberOfNsForScaffoldGap, int64_t minNumberOfSequencesToSupportAdjacency, bool makeScaffolds,
         int64_t minimumNestedBasesToBreakAdjacency, int64_t maximumChainBasesToBreakAdjacency,
-        OrderingAlgorithm ordering) {
+        OrderingAlgorithm ordering, const MedianSettings *median) {
     /**
      * @brief Constructs the reference sequence paths for a given flower.
      *
@@ -1207,7 +1755,11 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     /*
      * Get the reference with chosen stub matched intervals
      */
-    refOrdering *ref = getEmptyReference(flower, endsToNodes, nodeNumber, referenceEvent, matchingAlgorithm, stubTangleEnds, phi);
+    if (ordering != ORDERING_MEDIAN) {
+        median = &MEDIAN_SETTINGS_OFF;
+    }
+    refOrdering *ref = getEmptyReference(flower, endsToNodes, nodeNumber, referenceEvent, matchingAlgorithm, stubTangleEnds, phi,
+            median->outgroupWeight);
     assert(reference_getIntervalNumber(ref) == stList_length(stubTangleEnds) / 2);
 
     /*
@@ -1225,6 +1777,22 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         refAdjList *stubDAL = calculateZ(flower, stubEndsToNodes, nodeNumber, 1, 1, countAdapterFn, NULL); //Gets set of adjacencies between stub ends.
         stHash_destruct(stubEndsToNodes);
         referenceIntervalsToPreserve = getReferenceIntervalsToPreserve(ref, stubDAL, minNumberOfSequencesToSupportAdjacency); //List of int-tuple pairs identifying the matchings between ends that should be preserved.
+        if (joinsAcross(median)) {
+            // And those of the joins that the flower this one is nested in found a sequence to go across
+            for (int64_t interval = 0; interval < reference_getIntervalNumber(ref); interval++) {
+                int64_t firstNode = reference_getFirstOfInterval(ref, interval);
+                int64_t lastNode = reference_getLast(ref, firstNode);
+                if (refAdjList_getWeight(stubDAL, -firstNode, lastNode) < minNumberOfSequencesToSupportAdjacency) {
+                    // A stub node is the stub, or the far end of the chain that the stub is the end of
+                    End *end1 = getEndFromNode(nodesToEnds, -firstNode), *end2 = getEndFromNode(nodesToEnds, lastNode);
+                    end1 = end_isBlockEnd(end1) ? getStubEdgesFromParent2(end_getOtherBlockEnd(end1)) : end1;
+                    end2 = end_isBlockEnd(end2) ? getStubEdgesFromParent2(end_getOtherBlockEnd(end2)) : end2;
+                    if (isJoinToKeep(end1, end2)) {
+                        stList_append(referenceIntervalsToPreserve, stIntTuple_construct2(firstNode, lastNode));
+                    }
+                }
+            }
+        }
         refAdjList_destruct(stubDAL);
     }
 
@@ -1232,8 +1800,9 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
      * Calculate z functions, using phylogenetic weighting.
      */
     stSet *chosenEvents = getEventsWithSequences(flower);
-    stHash *eventWeighting = getEventWeighting(referenceEvent, phi, chosenEvents);
+    stHash *eventWeighting = getEventWeighting2(referenceEvent, phi, chosenEvents, median->outgroupWeight);
     stSet_destruct(chosenEvents);
+    char *dumpedThreads = referenceDumpFile() != NULL && nodeNumber > 0 ? dumpThreads(flower, endsToNodes, eventWeighting) : NULL;
 
     /*
      * Order the nodes within the reference intervals.
@@ -1245,7 +1814,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     int64_t badAdjacenciesAfterGreedy = 0, badAdjacenciesAfterGreedySampling = 0, badAdjacenciesAfterNudging = 0;
     int64_t nudgePermutations = 100;
     if (ordering == ORDERING_MEDIAN) {
-        makeReferenceByMedian(flower, endsToNodes, nodeNumber, eventWeighting, ref);
+        makeReferenceByMedian(flower, endsToNodes, nodeNumber, eventWeighting, median, ref);
     } else {
         void *zArgs[2] = { &theta, eventWeighting };
         refAdjList *aL = calculateZ(flower, endsToNodes, nodeNumber, maxWalkForCalculatingZ, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs);
@@ -1284,7 +1853,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         refAdjList_destruct(aL);
         refAdjList_destruct(dAL);
     }
-    stHash_destruct(eventWeighting);
+    char *dumpedOrder = dumpedThreads != NULL ? dumpReference(ref) : NULL;
 
     /*
      * Split reference intervals where the ordering of adjacent nodes
@@ -1294,11 +1863,19 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     // The canBreakAdjacencies function is used to determined if okay to break adjacencies in the given flower
     // the logic is controlled by the number of bases in the flower and if the flower is nested within a large chain
     bool okay_to_break_adjacencies = canBreakAdjacencies(flower, minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency);
-    refAdjList *countDAL = calculateZ(flower, endsToNodes, nodeNumber, 1, 1, countAdapterFn, NULL); //Gets set of adjacencies between stub ends.
+    refAdjList *directDAL = calculateZ(flower, endsToNodes, nodeNumber, 1, 1, countAdapterFn, NULL); //Gets set of adjacencies between stub ends.
+    bool nearSupport = joinsAcross(median);
+    // With a skip, the joins that a sequence goes across by way of other chains count too (see NEAR_WEIGHT)
+    refAdjList *countDAL = nearSupport ? calculateNearSupport(flower, endsToNodes, nodeNumber, median->nearSkip,
+            median->nearCopies, 50) : directDAL;
+    if (median->span >= 0) {
+        // And those that a sequence goes straight across, the order having other chains there (see addSpannedSupport)
+        addSpannedSupport(flower, endsToNodes, nodeNumber, ref, countDAL, median->span, 50);
+    }
+    stHash_destruct(eventWeighting);
     void *extraArgs[4] = { nodesToEnds, countDAL, &minNumberOfSequencesToSupportAdjacency, &okay_to_break_adjacencies };
     stList *extraStubNodes = splitReferenceAtIndicatedLocations(ref, referenceSplitFn, extraArgs);
     assert(stList_length(extraStubNodes)%2 == 0); // Sanity check
-    refAdjList_destruct(countDAL);
     stHash_destruct(endsToNodes); //Note this does not destroy the associated memory.
 
     /*
@@ -1332,6 +1909,20 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         }
     }
 
+    if (dumpedThreads != NULL) {
+        char *dumpedFinalOrder = dumpReference(ref);
+#pragma omp critical(referenceDump)
+        {
+            fprintf(referenceDumpFile(), "F\t%" PRIi64 "\t%s\tnodes=%" PRIi64 "\tchains=%" PRIi64 "\tbases=%" PRIi64 "\tcanBreak=%i\ttop=%i\n%s\n%s\nB\n%s\n",
+                    flower_getName(flower), referenceEventHeader, nodeNumber, chainNumber, flower_getTotalBaseLength(flower),
+                    (int) okay_to_break_adjacencies, (int) !flower_hasParentGroup(flower), dumpedThreads, dumpedOrder, dumpedFinalOrder);
+            fflush(referenceDumpFile());
+        }
+        free(dumpedFinalOrder);
+        free(dumpedOrder);
+        free(dumpedThreads);
+    }
+
     /*
      * Convert the additional stub nodes into new stub ends, updating the endsToNodes and nodesToEnds sets.
      */
@@ -1356,7 +1947,21 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     /*
      * Add the reference genome into flower
      */
-    makeReferenceThreads(flower, chosenEdges, nodesToEnds, referenceEvent, numberOfNsForScaffoldGap);
+    bool *edgesToKeep = NULL;
+    if (nearSupport) {
+        // The joins that a sequence goes across, and none directly: the nested flowers would not know to keep them
+        edgesToKeep = st_calloc(stList_length(chosenEdges) + 1, sizeof(bool));
+        for (int64_t i = 0; i < stList_length(chosenEdges); i++) {
+            int64_t node1 = stIntTuple_get(stList_get(chosenEdges, i), 0), node2 = stIntTuple_get(stList_get(chosenEdges, i), 1);
+            edgesToKeep[i] = llabs(node1) <= nodeNumber && llabs(node2) <= nodeNumber
+                    && refAdjList_getWeight(directDAL, node1, node2) < minNumberOfSequencesToSupportAdjacency
+                    && refAdjList_getWeight(countDAL, node1, node2) >= minNumberOfSequencesToSupportAdjacency;
+        }
+        refAdjList_destruct(countDAL);
+    }
+    refAdjList_destruct(directDAL);
+    makeReferenceThreads(flower, chosenEdges, nodesToEnds, referenceEvent, numberOfNsForScaffoldGap, edgesToKeep);
+    free(edgesToKeep);
 
     /*
      * Ensure the newly created ends have a group.
@@ -1428,6 +2033,23 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
         }
         free(orderingString);
     }
+    // The median ordering's settings: off unless the config has them
+    MedianSettings median = MEDIAN_SETTINGS_OFF;
+    if (cactusParams_has(params, 2, "reference", "endWeight")) {
+        median.endWeight = cactusParams_get_float(params, 2, "reference", "endWeight");
+    }
+    if (cactusParams_has(params, 2, "reference", "nearSkip")) {
+        median.nearSkip = cactusParams_get_int(params, 2, "reference", "nearSkip");
+    }
+    if (cactusParams_has(params, 2, "reference", "nearCopies")) {
+        median.nearCopies = cactusParams_get_int(params, 2, "reference", "nearCopies");
+    }
+    if (cactusParams_has(params, 2, "reference", "span")) {
+        median.span = cactusParams_get_int(params, 2, "reference", "span");
+    }
+    if (cactusParams_has(params, 2, "reference", "outgroupWeight")) {
+        median.outgroupWeight = cactusParams_get_float(params, 2, "reference", "outgroupWeight");
+    }
 
     /*st_logDebug("The reference event string: %s\n", referenceEventString);
     st_logDebug("The theta parameter has been set to %lf\n", theta);
@@ -1479,7 +2101,7 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
                               phi, maxWalkForCalculatingZ, ignoreUnalignedGaps, wiggle, numberOfNsForScaffoldGap,
                               minNumberOfSequencesToSupportAdjacency, makeScaffolds,
                               minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
-                              ordering);
+                              ordering, &median);
         cactusDisk_popNameInterval(cactusDisk);
     }
     free(nameOffsets);

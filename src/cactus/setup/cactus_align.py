@@ -430,6 +430,8 @@ def make_align_job(options, toil, config_wrapper=None, chrom_name=None):
         cafNode.attrib["minimumBlockDegreeToCheckSupport"] = "9999999999"
         # turn off mapq filtering
         cafNode.attrib["runMapQFiltering"] = "0"
+        # every chromosome's ends attached is for the median ordering's endWeight, which pangenomeOrdering does not use
+        cafNode.attrib["proportionOfUnalignedBasesForNewChromosome"] = "0.95"
         # more iterations here helps quite a bit to reduce underalignment
         cafNode.attrib["maxRecoverableChainsIterations"] = "50"
         # turn down minimum block degree to get a fat ancestor
