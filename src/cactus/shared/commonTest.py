@@ -1,5 +1,6 @@
 import os
 import shutil
+import gzip
 import unittest
 from base64 import b64encode
 
@@ -14,7 +15,7 @@ from cactus.shared.common import makeURL, normalize_pangenome_name, split_pangen
 from cactus.shared.common import pangenome_seqfile_name
 from cactus.progressive.seqFile import SeqFile
 from cactus.refmap.cactus_minigraph import check_sample_names
-from cactus.refmap.cactus_graphmap_join import graphmap_join_resolve_references
+from cactus.refmap.cactus_graphmap_join import graphmap_join_resolve_references, join_same_ref_records
 from toil.jobStores.fileJobStore import FileJobStore
 from urllib.parse import urlparse
 from argparse import Namespace
@@ -266,6 +267,44 @@ class TestPangenomeNames(unittest.TestCase):
         # in bypass mode, only the first reference can have a VCF
         with self.assertRaises(RuntimeError):
             resolve(['CHM13', 'GRCh38'], ['GRCh38'], bypass=True)
+
+class TestVcfJoin(unittest.TestCase):
+    def setUp(self):
+        self.tempDir = getTempDirectory(os.getcwd())
+
+    def tearDown(self):
+        shutil.rmtree(self.tempDir)
+
+    def testJoinSameRef(self):
+        header = ['##fileformat=VCFv4.2',
+                  '##contig=<ID=chr1,length=1000>',
+                  '##INFO=<ID=AC,Number=A,Type=Integer,Description="AC">',
+                  '##INFO=<ID=TYPE,Number=A,Type=String,Description="TYPE">',
+                  '##INFO=<ID=LV,Number=1,Type=Integer,Description="LV">',
+                  '##INFO=<ID=INV,Number=0,Type=Flag,Description="INV">',
+                  '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                  '\t'.join(['#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', 'S1', 'S2', 'S3'])]
+        # two REFs at position 100: a SNP and an insertion share G, two deletions share GAC.  S2's first
+        # haplotype has both the SNP and the insertion (a conflict), and S1 is haploid
+        records = ['chr1\t100\ta\tG\tA\t60\t.\tAC=2;TYPE=snp;LV=0\tGT\t0\t1|0\t.|1',
+                   'chr1\t100\tb\tGAC\tG\t60\t.\tAC=1;TYPE=del;LV=1\tGT\t.\t0|1\t0|0',
+                   'chr1\t100\tc\tG\tGTT\t50\t.\tAC=2;TYPE=ins;LV=2;INV\tGT\t1\t1|.\t0|0',
+                   'chr1\t100\td\tGAC\tGA\t60\t.\tAC=1;TYPE=del;LV=0\tGT\t0\t0|0\t1|0',
+                   'chr1\t200\te\tT\tC\t60\t.\tAC=1;TYPE=snp;LV=0\tGT\t0\t0|1\t0|0']
+        in_path = os.path.join(self.tempDir, 'in.vcf')
+        out_path = os.path.join(self.tempDir, 'out.vcf.gz')
+        with open(in_path, 'w') as in_file:
+            in_file.write('\n'.join(header + records) + '\n')
+        join_same_ref_records(in_path, out_path)
+        with gzip.open(out_path, 'rt') as out_file:
+            out_lines = out_file.read().rstrip('\n').split('\n')
+        self.assertEqual(out_lines[:len(header)], header)
+        # each joined record is what bcftools norm -m +any (1.23) writes for its group alone: max QUAL, IDs
+        # added, the first record's INFO keys with Number=A values per allele, and S2's conflict as 1/2
+        self.assertEqual(out_lines[len(header):],
+                         ['chr1\t100\ta;c\tG\tA,GTT\t60\t.\tAC=2,2;TYPE=snp,ins;LV=0\tGT\t2\t1/2\t0|1',
+                          'chr1\t100\tb;d\tGAC\tG,GA\t60\t.\tAC=1,1;TYPE=del,del;LV=1\tGT\t0\t0|1\t2|0',
+                          records[4]])
 
 class CTTestParent(ChildTreeJob):
     def __init__(self, flagDir, numChildren):

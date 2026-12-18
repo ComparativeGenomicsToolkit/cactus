@@ -7,6 +7,8 @@ import os
 from cactus.shared.common import cactus_call
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import batch_by_size
+from cactus.shared.common import write_fasta_bgzip, FASTA_BGZIP_BYTES_PER_SEC
 
 # Seconds per GB of *input* fasta for sanitize_fasta_header, the busiest job this module
 # defines.  Rank-pairing its command time against its input size gives 42-49 s/GB at the median
@@ -16,6 +18,12 @@ from cactus.shared.common import cactus_walltime
 # different instances, so their sum is an upper bound rather than one job's time; 250 s/GB is
 # aimed at that bound rather than at the median.
 SANITIZE_SECS_PER_GB = 250
+
+# The most input fasta, in bytes as stored, one sanitize_fasta_header_batch job takes on.  A whole genome is
+# about this big gzipped, so genomes still get a job each, while the per-chromosome fastas cactus-pangenome
+# sanitizes (~3e7 bytes a haplotype gzipped, in HPRC) go ~30 to a job.  HPRC v2.1 sanitized those as two
+# rounds of ~11k jobs of 9-15 s, which took 89 and 28 min on Slurm.
+SANITIZE_BATCH_BYTES = 1e9
 
 def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False, checkUCSC=False, checkAssemblyHub=True):
     """Check that headers are unique and meet certain requirements."""
@@ -45,21 +53,39 @@ def checkUniqueHeaders(inputFile, outputFile, eventName, checkAlphaNumeric=False
         SeqIO.write(seq_record, outputFile, 'fasta')
 
     
-def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True):
-    """ input must be map of event -> fasta id"""
+def sanitize_fasta_headers(job, fasta_id_map, pangenome=False, log_stats=True, bgzip=False, keep_headers=False):
+    """ input must be map of event -> fasta id.  the fastas are sanitized by child jobs of up to
+    SANITIZE_BATCH_BYTES of input each.  with bgzip, they are written bgzipped (as FastaFileIDs that carry
+    their size uncompressed), for a pipeline whose every reader of them takes gzip.  with keep_headers, the
+    headers are checked but left as they are (cactus_sanitizeFastaHeaders -k) """
     out_fasta_id_map = {}
-    for event, fasta_id in fasta_id_map.items():
+    events = list(fasta_id_map.keys())
+    for batch in batch_by_size(events, [fasta_id_map[event].size for event in events], SANITIZE_BATCH_BYTES):
+        batch_id_map = {event : fasta_id_map[event] for event in batch}
+        batch_bytes = sum(fasta_id.size for fasta_id in batch_id_map.values())
         # fasta_id.size is the compressed size when the input is gzipped, while the job writes
-        # the fasta back out uncompressed -- the same reason disk is 7x -- so io_bytes is 4x
-        out_fasta_id_map[event] = job.addChildJobFn(sanitize_fasta_header, fasta_id, event, pangenome, log_stats,
-                                                    memory=cactus_clamp_memory(fasta_id.size * 4),
-                                                    disk=fasta_id.size*7,
-                                                    walltime=cactus_walltime(SANITIZE_SECS_PER_GB * fasta_id.size / 1e9,
-                                                                             io_bytes=4 * fasta_id.size)).rv()
+        # the fasta back out uncompressed -- the same reason disk is 7x -- so io_bytes is 4x.
+        # with bgzip, it is then compressed, up to 4x the input when that was gzipped.
+        # the fastas are done one at a time, so memory is for the biggest
+        bgzip_secs = 4 * batch_bytes / FASTA_BGZIP_BYTES_PER_SEC if bgzip else 0
+        batch_job = job.addChildJobFn(sanitize_fasta_header_batch, batch_id_map, pangenome, log_stats, bgzip, keep_headers,
+                                      memory=cactus_clamp_memory(max(fasta_id.size for fasta_id in batch_id_map.values()) * 4),
+                                      disk=batch_bytes*7,
+                                      walltime=cactus_walltime(SANITIZE_SECS_PER_GB * batch_bytes / 1e9 + bgzip_secs,
+                                                               io_bytes=4 * batch_bytes))
+        for event in batch:
+            out_fasta_id_map[event] = batch_job.rv(event)
     return out_fasta_id_map
 
-def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats):
-    """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary.
+def sanitize_fasta_header_batch(job, fasta_id_map, pangenome, log_stats, bgzip=False, keep_headers=False):
+    """ sanitize_fasta_header on each fasta of a map of event -> fasta id, returning the same map to the
+    sanitized fastas """
+    return {event : sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip, keep_headers)
+            for event, fasta_id in fasta_id_map.items()}
+
+def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats, bgzip=False, keep_headers=False):
+    """ run the fasta through cactus_sanitizeFastaHeaders and ungzip if necessary (or bgzip it, with bgzip:
+    see sanitize_fasta_headers).
     This doesn't do the full check above (though it could), but will catch serious errors as well as
     make sure everything has a id=EVENT| prefix
 
@@ -78,21 +104,25 @@ def sanitize_fasta_header(job, fasta_id, event, pangenome, log_stats):
     with open(in_fa_path, 'rb') as in_fa_file:
         # https://stackoverflow.com/questions/3703276/how-to-tell-if-a-file-is-gzip-compressed
         is_gzipped = in_fa_file.read(2) == b'\x1f\x8b'
-    pg_opts = ['-p'] if pangenome else []
+    pg_opts = (['-p'] if pangenome else []) + (['-k'] if keep_headers else [])
     if is_gzipped:
         cmd = [['gzip', '-dc', in_fa_path], ['cactus_sanitizeFastaHeaders', '-', event] + pg_opts]
     else:
         cmd = ['cactus_sanitizeFastaHeaders', in_fa_path, event] + pg_opts
     cactus_call(parameters=cmd, outfile=out_fa_path)
-    out_fa_id = job.fileStore.writeGlobalFile(out_fa_path)
-    
-    job.fileStore.deleteGlobalFile(fasta_id)
 
     if log_stats:
         analysisString = cactus_call(parameters=["cactus_analyseAssembly", os.path.basename(out_fa_path)],
                                      work_dir=work_dir, check_output=True)
         job.fileStore.logToMaster("Assembly stats for %s: %s" % (event, analysisString))
+
+    if bgzip:
+        out_fa_id = write_fasta_bgzip(job.fileStore, out_fa_path, threads=job.cores)
+    else:
+        out_fa_id = job.fileStore.writeGlobalFile(out_fa_path)
     
+    job.fileStore.deleteGlobalFile(fasta_id)
+
     return out_fa_id
     
 

@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 import copy
 from collections import defaultdict
 from cactus.shared.configWrapper import ConfigWrapper
+from cactus.shared.common import findRequiredNode, getOptionalAttrib
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.progressive.outgroup import GreedyOutgroup
 from cactus.progressive.seqFile import SeqFile
@@ -49,9 +50,6 @@ def parse_seqfile(seqfile_path, config_wrapper, root_name = None, pangenome = Fa
     check_branch_lengths(mc_tree)
 
     check_degree2_ancestors(mc_tree)
-
-    if not pangenome and not config_wrapper.getAllowMultifurcations():
-        check_multifurcations(mc_tree)
 
     return (mc_tree, seq_file.pathMap, seq_file.outgroups)
 
@@ -148,7 +146,10 @@ def get_subtree(mc_tree, root_name, config_wrapper, outgroup_map, include_outgro
     
     # add the outgroups to the tree
     # computing distance to new root for each one
-    for og_name in external_outgroup_names:
+    # in outgroup_map's order rather than the set's, which changes with every Python process (string hashing is
+    # randomized): the order they are added in is the order their sequences are given to cactus_consolidated, which
+    # names the sequences in that order, and CAF and BAR break ties by those names
+    for og_name in [og for og in outgroup_map.get(root_name, []) if og in external_outgroup_names]:
         og_id = sub_tree.getNodeId(og_name)
         dist = 0.
         x = og_id
@@ -180,6 +181,14 @@ def get_subtree(mc_tree, root_name, config_wrapper, outgroup_map, include_outgro
 
     sub_tree.computeSubtreeRoots()    
     return sub_tree
+
+def get_cons_genome_order(mc_tree, root_name, config_wrapper, outgroup_map):
+    """
+    The order cactus and cactus-align both give an ancestor's genomes to cactus_consolidated in: get_subtree()'s
+    leaves.  It matters because the sequences are named in this order and CAF and BAR break ties by name.
+    """
+    subtree = get_subtree(mc_tree, root_name, config_wrapper, outgroup_map)
+    return [subtree.getName(leaf) for leaf in subtree.getLeaves()]
 
 def get_spanning_subtree(mc_tree, root_name, config_wrapper, outgroup_map):
     """
@@ -241,7 +250,25 @@ def get_ancestor_scaled_tree(mc_tree, root_name, max_div, branch_scale=1.0, upwe
                     scaled_tree.setWeight(parent, node, min(max_div, length + node_heights[name]))
     RealtimeLogger.info('Scaled Tree: {}'.format(NXNewick().writeString(scaled_tree)))
     return scaled_tree
-    
+
+def get_alignment_trees(mc_tree, config_node, branch_scale=1.0):
+    """
+    The tree cactus, cactus-blast and cactus-align all align an ancestor with: scaled by branch_scale and, if
+    <divergences upweightAncestorDistances>, by the ancestors' heights.  Also sets <reference reconstructionTree> in
+    config_node, scaled by branch_scale alone.  Both are scaled from the root of the whole tree, whatever --root is,
+    so that the branches to an ancestor's outgroups (outside its subtree) are scaled too.
+    """
+    root_name = mc_tree.getRootName()
+    reconstruction_tree = mc_tree if branch_scale == 1.0 else \
+        get_ancestor_scaled_tree(mc_tree, root_name, None, branch_scale=branch_scale)
+    findRequiredNode(config_node, 'reference').set('reconstructionTree', NXNewick().writeString(reconstruction_tree))
+    divergences = config_node.find('constants').find('divergences')
+    upweight_ancestors = getOptionalAttrib(divergences, 'upweightAncestorDistances', typeFn=bool, default=False)
+    if branch_scale == 1.0 and not upweight_ancestors:
+        return mc_tree
+    return get_ancestor_scaled_tree(mc_tree, root_name, float(divergences.attrib['five']),
+                                    branch_scale=branch_scale, upweight_ancestors=upweight_ancestors)
+
 def get_node_heights(mc_tree, root_name):
     """
     get the height of each node (longest distance to leaf below it)
@@ -337,10 +364,3 @@ def check_degree2_ancestors(mc_tree):
         child_nodes = mc_tree.getChildren(node)
         if len(child_nodes) == 1:
             raise RuntimeError("Error parsing tree \"{}\":\n Node {} (parent of {}) has single descendant: Please remove all such nodes and try again.".format(NXNewick().writeString(mc_tree), mc_tree.getName(node), mc_tree.getName(child_nodes[0])))
-
-def check_multifurcations(mc_tree):
-    for node in mc_tree.postOrderTraversal():
-        child_nodes = mc_tree.getChildren(node)
-        if len(child_nodes) > 2:
-            raise RuntimeError("Error parsing tree \"{}\":\n Node {} has more than two children: {}. Such nodes have been shown to drastically drop coverage in recent versions of Cactus. For best results, binarize your tree and try again. You can override this check by toggling \"allow_multifurcations\" to \"1\" in the configuration XML".format(NXNewick().writeString(mc_tree), mc_tree.getName(node), [mc_tree.getName(child) for child in child_nodes]))
-    

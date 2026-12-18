@@ -1,11 +1,15 @@
+import gzip
 import os
 import random
 import shutil
+import subprocess
 import tempfile
 import unittest
 
 from cactus.preprocessor.checkPreprocessedSequence import check_sequence_preserved
-from cactus.preprocessor.checkPreprocessedSequence import fasta_digest, hardmask_ok
+from cactus.preprocessor.checkPreprocessedSequence import fasta_digest, hardmask_ok, iter_fasta
+
+SANITIZER = shutil.which('cactus_sanitizeFastaHeaders')
 
 """Tests the guard that stops a preprocessor from quietly altering the sequence.
 
@@ -50,6 +54,22 @@ class TestCase(unittest.TestCase):
         return None
 
     # things the preprocessors are allowed to do
+
+    @unittest.skipIf(SANITIZER is None, 'cactus_sanitizeFastaHeaders not on PATH')
+    def testSanitizerKeepingHeaders(self):
+        """ cactus-preprocess runs cactus_sanitizeFastaHeaders -k: the headers as they were, the IUPAC codes made N
+        (case kept) as fold_ambiguity does """
+        records = [('chr1 a description', 'ACGTRYKMSWBDHVNUacgtrykmswbdhvnu'), ('chr2', ''), ('chr3', 'ACGTN')]
+        in_path = self.writeFasta('iupac.fa', records)
+        out_path = os.path.join(self.tempDir, 'iupac.out.fa')
+        with open(out_path, 'w') as out_file:
+            subprocess.check_call([SANITIZER, in_path, 'human', '-k'], stdout=out_file)
+        with open(out_path) as out_file:
+            out = out_file.read().split('\n')
+        # the empty sequence is dropped, as cactus drops it
+        self.assertEqual([line for line in out if line.startswith('>')], ['>chr1 a description', '>chr3'])
+        self.assertEqual(out[1], 'ACGTNNNNNNNNNNNNacgtnnnnnnnnnnnn')
+        self.assertEqual(list(iter_fasta(out_path)), list(iter_fasta(in_path, fold_ambiguity=True))[0::2])
 
     def testIdentical(self):
         self.assertIsNone(self.check('same.fa', self.records))
@@ -132,6 +152,28 @@ class TestCase(unittest.TestCase):
     def testDigestLengths(self):
         self.assertEqual([('chr1', 5000), ('chr2', 3000), ('chr3', 700)],
                          [(n, l) for n, l, _ in fasta_digest(self.inputPath)])
+
+    def testGzipped(self):
+        """cactus keeps the whole genomes bgzipped, so either side may be gzipped, in one
+        stream or in several (as bgzip writes it)"""
+        with open(self.inputPath, 'rb') as fh:
+            data = fh.read()
+        one_stream = os.path.join(self.tempDir, 'in.fa.gz')
+        with open(one_stream, 'wb') as fh:
+            fh.write(gzip.compress(data))
+        streams = os.path.join(self.tempDir, 'in.streams.fa.gz')
+        with open(streams, 'wb') as fh:
+            for i in range(0, len(data), 1000):
+                fh.write(gzip.compress(data[i:i + 1000]))
+        self.assertEqual(fasta_digest(self.inputPath), fasta_digest(one_stream))
+        self.assertEqual(fasta_digest(self.inputPath), fasta_digest(streams))
+        masked = self.writeFasta('m.fa', [(n, s.lower()) for n, s in self.records])
+        check_sequence_preserved(one_stream, masked)
+        check_sequence_preserved(masked, streams)
+        # and a change is still caught through the compression
+        changed = [(n, s[:100] + ('A' if s[100] != 'A' else 'C') + s[101:]) for n, s in self.records]
+        with self.assertRaises(RuntimeError):
+            check_sequence_preserved(one_stream, self.writeFasta('c.fa', changed))
 
 
 if __name__ == '__main__':

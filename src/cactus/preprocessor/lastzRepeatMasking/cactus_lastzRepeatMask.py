@@ -12,8 +12,10 @@ from cactus.shared.common import cactus_cpu_count
 from sonLib.bioio import catFiles
 
 from cactus.shared.common import cactus_call
+from cactus.shared.common import cactus_call_kegalign
 from cactus.shared.common import RoundedJob
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from toil.realtimeLogger import RealtimeLogger
 
 # Estimated seconds for one repeat-masking lastz.  This preprocessor is deprecated and
@@ -62,20 +64,24 @@ class RepeatMaskOptions:
 
 class LastzRepeatMaskJob(RoundedJob):
     def __init__(self, repeatMaskOptions, queryID, targetIDs):
-        targetsSize = sum(targetID.size for targetID in targetIDs)
+        # uncompressed: unchunked, query and target are the whole genome, which is kept bgzipped
+        targetsSize = sum(fasta_raw_size(targetID) for targetID in targetIDs)
+        querySize = fasta_raw_size(queryID)
         if repeatMaskOptions.lastz_memory:
             memory = repeatMaskOptions.lastz_memory
         elif repeatMaskOptions.gpu:
             memory = min(40 * targetsSize, 512e9)
         else:
             memory = 4*1024*1024*1024
-        disk = max(4*(queryID.size + targetsSize), memory)
+        disk = max(4*(querySize + targetsSize), memory)
         cores = repeatMaskOptions.cpu
         accelerators = ['cuda:{}'.format(repeatMaskOptions.gpu)] if repeatMaskOptions.gpu else None            
         RoundedJob.__init__(self, memory=memory, disk=disk, cores=cores, accelerators=accelerators, preemptable=True,
                             walltime=cactus_walltime(LASTZ_REPEAT_MASK_SECS *
-                                                     (queryID.size + targetsSize) / LASTZ_REPEAT_MASK_REFERENCE_BYTES,
-                                                     io_bytes=2 * (queryID.size + targetsSize)))
+                                                     (querySize + targetsSize) / LASTZ_REPEAT_MASK_REFERENCE_BYTES +
+                                                     fasta_gzip_secs(queryID, cores) +
+                                                     sum(fasta_gzip_secs(t, rewrite=False) for t in targetIDs),
+                                                     io_bytes=2 * (querySize + targetsSize)))
         self.repeatMaskOptions = repeatMaskOptions
         self.queryID = queryID
         self.targetIDs = targetIDs
@@ -119,33 +125,13 @@ class LastzRepeatMaskJob(RoundedJob):
              "--markend"]
         if self.repeatMaskOptions.gpu:
             lastz_cmd += ['--num_threads', str(self.cores)]
-        kegalign_messages = cactus_call(outfile=alignment,
-                                        work_dir=self.work_dir,
-                                        parameters=lastz_cmd,
-                                        job_memory=self.memory,
-                                        returnStdErr=self.repeatMaskOptions.gpu,
-                                        gpus=self.repeatMaskOptions.gpu)
         if self.repeatMaskOptions.gpu:
-            # run_kegalign can crash and still exit 0, so it's worth taking a moment to check the log for errors
-            kegalign_messages = kegalign_messages.lower()
-            for line in kegalign_messages.split("\n"):
-                if not line.startswith("signals delivered"):
-                    for keyword in ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']:
-                        if keyword in line and 'signals' not in line:
-                            fileStore.logToMaster("KegAlign offending line: " + line)  # Log the messages
-                            raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(lastz_cmd, keyword))
+            # run_kegalign can crash and still exit 0: this looks at more than how it exited
+            cactus_call_kegalign(lastz_cmd, alignment, self.work_dir, fileStore, gpus=self.repeatMaskOptions.gpu,
+                                 job_memory=self.memory)
+        else:
+            cactus_call(outfile=alignment, work_dir=self.work_dir, parameters=lastz_cmd, job_memory=self.memory)
 
-            # kegalign will write an invalid file if the output is empty.  correct it here!
-            empty_output = False
-            with open(alignment, 'r') as alignment_file:
-                first_line = alignment_file.readline()
-                if first_line.lower().startswith('no alignment'):
-                    empty_output = True
-                    assert os.path.getsize(alignment) < 32
-            if empty_output:
-                with open(alignment, 'w') as alignment_file:
-                    pass
-                
         return alignment
 
     def maskCoveredIntervals(self, fileStore, queryFile, alignment):
@@ -185,12 +171,12 @@ class LastzRepeatMaskJob(RoundedJob):
         assert self.repeatMaskOptions.fragment > 1
         self.work_dir = fileStore.getLocalTempDir()
         queryFile = os.path.join(self.work_dir, self.repeatMaskOptions.eventName + '.query')
-        fileStore.readGlobalFile(self.queryID, queryFile)
+        gzipped = read_fasta_plain(fileStore, self.queryID, queryFile)
         targetFiles = [os.path.join(self.work_dir, '{}_{}.tgt'.format(self.repeatMaskOptions.eventName, i)) for i in range(len(self.targetIDs))]
         for targetFile, fileID in zip(targetFiles, self.targetIDs):
-            fileStore.readGlobalFile(fileID, targetFile)
+            read_fasta_plain(fileStore, fileID, targetFile)
 
         fragments = self.getFragments(fileStore, queryFile)
         alignment = self.alignFastaFragments(fileStore, targetFiles, fragments)
         maskedQuery = self.maskCoveredIntervals(fileStore, queryFile, alignment)
-        return fileStore.writeGlobalFile(maskedQuery)
+        return write_fasta_like(fileStore, maskedQuery, gzipped, threads=self.cores)

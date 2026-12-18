@@ -13,6 +13,7 @@ Please cite the [Minigraph-Cactus paper](https://doi.org/10.1038/s41587-023-0179
 * [VCF Output](#vcf-output)
 * [Graph Reference Paths (--gref)](#graph-reference-paths---gref)
 * [Realigning Tandem Repeats (--pgrealign)](#realigning-tandem-repeats---pgrealign)
+* [Realigning Centromeres (--centrolign)](#realigning-centromeres---centrolign)
 * [Output](#output)
 * [Patching Assemblies (cactus-panpatch)](#patching-assemblies-cactus-panpatch)
 * [Advanced Configuration](#advanced-configuration)
@@ -110,11 +111,11 @@ HG002#2  ./HG002.maternal.fa
 CHM13  ./chm13.fa
 ```
 
-These names are used as-is throughout the pipeline and in its output: the HAL and MAF genomes are `HG002#1`, `HG002#2` and `CHM13`, and the graph paths and VCF samples are their PanSN equivalents (`HG002#1#chr1`, sample `HG002`).  A haploid sample can also be given as `CHM13#0`, which is the same genome as `CHM13` and is spelled `CHM13` from then on: only the graph paths spell out the `#0` (`CHM13#0#chr1`).
+These names are used as-is throughout the pipeline and in its output: the HAL and MAF genomes are `HG002#1`, `HG002#2` and `CHM13`, and the graph paths and VCF samples are their PanSN equivalents (`HG002#1#chr1`, sample `HG002`).  A haploid sample can also be given as `CHM13#0`, which is the same genome as `CHM13`.
 
-A "`.`" can be used anywhere in a sample name (ex `KOLF2.1J`), except for one case kept for backward compatibility: Cactus used to specify haplotypes as `SAMPLE.HAPLOTYPE`, so in the seqfile, a name with no `#` that ends in `.N`, where `N` is an integer, is still read as haplotype `N` and renamed to `SAMPLE#N` (with a warning).  So `HG002.1` is `HG002#1`, and to keep the version of an accession like `GCA_054883195.1` in its name, its haplotype must be given explicitly: `GCA_054883195.1#0`, which is the genome `GCA_054883195.1` in the HAL and MAF and the sample `GCA_054883195.1` in the VCF.  This old reading can be switched off by setting `dotHaplotypes="0"` in the `<graphmap>` section of the config (see `--configFile`), so that every name without a `#` is taken as it is (`GCA_054883195.1` is just a sample name).  It will be off by default in a future release.
+A "`.`" can be used anywhere in a sample name (ex `KOLF2.1J`), except for one case kept for backward compatibility: Cactus used to specify haplotypes as `SAMPLE.HAPLOTYPE`, so in the seqfile, a name with no `#` that ends in `.N`, where `N` is an integer, is still read as haplotype `N` and renamed to `SAMPLE#N` (with a warning).  So `HG002.1` is `HG002#1`, and to keep the version of an accession like `GCA_054883195.1` in its name, its haplotype must be given explicitly: `GCA_054883195.1#0`.  This old reading can be switched off by setting `dotHaplotypes="0"` in the `<graphmap>` section of the config (see `--configFile`), and will be off by default in a future release.
 
-The `SAMPLE.HAPLOTYPE` reading only ever applies to names in the seqfile.  Names given on the command line in their place (ex `--reference`) are first looked for as they are among the seqfile's genomes, so `--reference GCA_054883195.1` finds `GCA_054883195.1#0`, and otherwise read as the seqfile's are (`--reference HG002.1` finds `HG002#1`).  `cactus-graphmap-join` has no seqfile to look in, so it reads `--reference` as a seqfile's name would be read, and warns when that makes it a haplotype: give it as `GCA_054883195.1#0` there.  Past the seqfile, a `.` is never read as a haplotype: in the HAL, a genome named `HG002.1` is the sample `HG002.1` (a HAL made by an older Cactus that named its haplotypes that way can be updated with `halRenameGenomes`).
+Names given on the command line (ex `--reference`) are first looked for as they are among the seqfile's genomes, so `--reference GCA_054883195.1` finds `GCA_054883195.1#0`, and otherwise read as the seqfile's are (`--reference HG002.1` finds `HG002#1`).  `cactus-graphmap-join` has no seqfile to look in, so give it such a name with its haplotype (`--reference GCA_054883195.1#0`).  A HAL made by an older Cactus, which named its haplotypes `SAMPLE.HAPLOTYPE`, can be updated with `halRenameGenomes`.
 
 ### Contig Names
 
@@ -149,17 +150,13 @@ It is therefore extremely important that the reference sample's assembly be **ch
 
 ### Multiple Alignment Scoring Parameters
 
-By default, the substitution, match and gap scores are trained from the input data, in the minigraph construct phase.  Random pieces of up to four typical input genomes (the middle of the minigraph (mash distance) order, among the genomes whose size is within 2x of the median) are mapped to the (first) reference sample with `minimap2`, and cPecan's pair HMM is fitted to those alignments by expectation maximisation.  Its substitution probabilities become the score matrix, and its two gap states (short and long) the two pieces of abPOA's gap scores.  These scores are then used in the cactus alignment phase to compute the base-level multiple alignment.  With `--mgSplit`, each chromosome is trained separately, and a chromosome that can't be (too small, or training fails on it) borrows the model of a typical-sized chromosome that was.  Training never fails the run: without any model, the default scores are used.  The sample is set by the `trainPartners`, `trainPieces` and `trainPieceLength` attributes of `<graphmap>` (by default 1000 pieces of 10kb, long enough to hold the long indels the long-gap state is fitted to).
+By default, the substitution, match and gap scores are trained from the input data, in the minigraph construct phase.  Random pieces of up to four typical input genomes are mapped to the (first) reference sample with `minimap2`, and cPecan's pair HMM is fitted to those alignments.  The scores are then used in the cactus alignment phase to compute the base-level multiple alignment, and to set minigraph's base-alignment penalties in the graphmap phase.  With `--mgSplit`, each chromosome is trained separately, and a chromosome that can't be (too small, or training fails on it) borrows the model of one that was.  Training never fails the run: without any model, the default scores are used.
 
-This replaces LAST's `last-train`, which cactus trained with before (LAST is GPL-licensed, and is no longer included).  On 285 abPOA windows of human chr10 (STR sites and other indels, with GRCh38 and 12 haplotypes), the two models halve the mismatches and gap runs of the untrained scores, and are within 1.5% of each other.
+The default scoring parameters, found in the config XML file, are derived from the HOXD70 matrix used in `lastz` and are most appropriate for very diverged genomes. But for pangenomes these scores can lead to, for example, long runs of transitions that really should be gaps, which the data-derived scores avoid.
 
-The same model also sets minigraph's base-alignment penalties in the graphmap phase (its `--wfa-pen` option).  minigraph's aligner scores a match as 0 and has a single mismatch penalty, so only the average match and mismatch scores and the gap costs carry over, not the rest of the matrix.  This is toggled separately with the `lastTrainMap` attribute of `<graphmap>`, and has no effect if `minigraphMapOptions` already sets `--wfa-pen`.  `cactus-graphmap` takes the model with `--scoresFile`, or, with `--batch`, from the chromfile `cactus-minigraph --batch` writes.
+Training is controlled by attributes of `<graphmap>` in the config: `lastTrain="0"` turns it off (the name is from LAST's `last-train`, which Cactus used to train with), `lastTrainMap="0"` leaves minigraph's own penalties in place, and `trainPartners`, `trainPieces` and `trainPieceLength` set the sample (by default 1000 pieces of 10kb, from up to four genomes).  The `--lastTrain` option is deprecated: it only turns training on, with a warning.
 
-Training is toggled with the `lastTrain` attribute of `<graphmap>` in the config (`lastTrain="0"` turns it off; the name is from `last-train`).  The `--lastTrain` option, which turned it on when it was an experimental prototype (added in [v2.9.3](https://github.com/ComparativeGenomicsToolkit/cactus/releases/tag/v2.9.3)), is deprecated and does nothing more than print a warning.
-
-The default scoring parameters, found in the config XML file, are derived from the HOXD70 matrix used in `lastz` and are most appropriate for very diverged genomes. But for pangenomes these scores can lead to, for example, long runs of transitions that really should be gaps. In this case, using the data-derived scores should be beneficial.
-
-You can also use the `--scoresFile` to input a `.train` file and use the scores contained in it to override cactus's defaults (training is then skipped): one cactus wrote (`cactus-minigraph` writes its model next to the graph), or one from `last-train`.  Be careful: only fully symmetric scoring matrices are accepted.
+You can also use the `--scoresFile` to input a `.train` file and use the scores contained in it to override cactus's defaults (training is then skipped): one cactus wrote (`cactus-minigraph` writes its model next to the graph), or one from `last-train`.  Be careful: only fully symmetric scoring matrices are accepted.  With the step-by-step interface, give `cactus-graphmap` and `cactus-align` the model with `--scoresFile`; with `--batch`, `cactus-graphmap` reads it from the chromfile, as `cactus-align` does with `--scoresFromChromfile`.
 
 ### Self-Alignment and the Collapse Option
 
@@ -177,9 +174,11 @@ Note: if you are using the step by step interface instead of `cactus-pangenome`,
 
 ### Running Minigraph on Chromosomes Independently
 
-By default, minigraph construction and mapping are performed at the whole-genome level, then split by (reference) chromosome so that Cactus (and some subsequent processing) can be run one chromosome at a time.  The `cactus-pangenome --mgSplit` option runs construction and mapping independently at the chromosome level instead, letting each chromosome pick its own minigraph construction ordering, which can improve accuracy.  It costs extra computation, since construction and mapping run twice.
+By default, minigraph construction and mapping are performed at the whole-genome level, then split by (reference) chromosome so that Cactus (and some subsequent processing) can be run one chromosome at a time.  The `cactus-pangenome --mgSplit` option runs construction and mapping independently at the chromosome level instead, letting each chromosome pick its own minigraph construction ordering, which can improve accuracy.  It costs extra computation, since construction and mapping run twice, and makes for a more involved workflow: on a CHM13 pangenome of 30 HPRC haplotypes, `--mgSplit` gave 15% fewer small-variant and 7% fewer structural-variant errors against GIAB HG002, for 2.5 times the CPU time.
 
-A graph built on its chromosome alone would lose some inter-chromosome context: a region homologous to several chromosomes (the acrocentric short arms, say) would have nothing to compete against in it, where the whole-genome pipeline would have filtered it out as ambiguous.  So `--mgSplit` builds each chromosome's second-pass minigraph against the whole primary reference genome, restoring that competition, and prunes the off-chromosome material back out before `cactus-align`, at the cost of indexing a whole reference per chromosome.  Setting `wholeGenomeRef="0"` in the `<graphmap_split>` section of the configuration XML builds each chromosome's graph on that chromosome's reference only instead.
+`--mgSplit` builds each chromosome's graph against the whole primary reference genome, so that a region homologous to several chromosomes (the acrocentric short arms, say) can be filtered out as ambiguous, as it is in the whole-genome pipeline, and prunes the off-chromosome material back out before `cactus-align`.  Setting `wholeGenomeRef="0"` in the `<graphmap_split>` section of the configuration XML builds each chromosome's graph on that chromosome's reference only instead.
+
+`--mgSplit`'s first pass only decides which chromosome each contig goes to, and it bins most contigs by k-mers instead of mapping them, with `rgfa-bin` from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools).  A contig goes to a reference chromosome when enough of its k-mers are found once in the reference, on that chromosome, by the same `minQueryCoverages`, `minQueryCoverageThresholds` and `minQueryUniqueness` thresholds that `rgfa-split` applies to its mappings.  Only the rest, mostly acrocentric short arms and small fragments, are mapped with minigraph to the reference-only graph and binned by `rgfa-split`, so `<outName>.refonly.paf` and `<outName>.refonly.gaf.gz` hold only those contigs and the reference.  On the HPRC v1.1 assemblies, 2.5% of the sequence was left to be mapped (1.4% on more contiguous recent assemblies), and no contig went to a different chromosome than mapping sent it to.  Setting `kmerBinning="0"` in `<graphmap_split>` maps every contig instead.  The step-by-step interface below always maps every contig.
 
 The step-by-step interface supports the `wholeGenomeRef="0"` form (the whole-reference one has no step-by-step equivalent), and on the small included example would look like
 
@@ -195,55 +194,88 @@ cactus-graphmap-join js --vg out-align/*.vg --hal out-align/*.hal --sv-gfa out-c
 
 ### Zipping Alleles onto the Reference (zipAlleles)
 
-minigraph stores an allele as novel sequence whenever it cannot align it to the graph at construction time, even when the allele is a copy of sequence the graph already has: an inversion of the reference, say, or a near-identical copy of an allele another haplotype already inserted.  Cactus cannot merge two separate minigraph nodes later, so such an allele stays a giant insertion, and an inversion never reaches the VCF.  So by default (`zipAlleles="1"` in the `<graphmap>` section of the configuration XML) Cactus runs `rgfa-zip` (from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools)) on the graph after construction.  It works snarl by snarl: each allele is aligned with `minimap2`, on both strands, to the reference window it bypasses (and, if the alt-vs-alt pass is turned on, failing that to a parallel allele with the same bounding nodes), and where the homology is confident (by default at least 5 kb at 95% gap-compressed identity, in a unique placement and an unfragmented chain) the allele is replaced by the sequence it duplicates.  The edits are validated before they are kept: the reference is unchanged, and every haplotype walk the zip considered still exists and spells its allele, up to the differences under 50 bp that Cactus's base alignment recovers.
+minigraph stores an allele as novel sequence whenever it cannot align it to the graph at construction time, even when the allele is a copy of sequence the graph already has, such as an inversion of the reference.  Cactus cannot merge two separate minigraph nodes later, so such an allele stays a giant insertion, and an inversion never reaches the VCF.  So by default Cactus runs `rgfa-zip` (from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools)) on the graph after construction: each allele is aligned with `minimap2`, on both strands, to the reference window it bypasses, and where the homology is confident (by default at least 5 kb at 95% gap-compressed identity, in a unique placement) the allele is replaced by the sequence it duplicates.
 
-Three `<graphmap>` attributes control it:
+The zipped graph replaces the constructed one in every later stage, and it is what `<outName>.sv.gfa.gz` holds.  Beside it go `<outName>.sv.unzipped.gfa.gz`, the graph as minigraph built it, and `<outName>.sv.zip.tsv`, `rgfa-zip`'s report, with one row per candidate and its outcome.  With `--mgSplit`, each chromosome's graph is zipped, and these files are in `chrom-minigraph/`, named after the chromosome (the unzipped graph there still holds the whole reference, which is pruned from the final one).  With the step-by-step interface, give `cactus-graphmap-join` the graphs as `--sv-gfa <dir>/*.sv.gfa.gz`: a looser `*.gfa.gz` also matches the unzipped graphs beside them.  If `rgfa-zip` fails, the run fails, with its inputs and log in `<outDir>/zip-failed/`.
 
-* `zipAlleles`: `1` (the default) to run it, `0` to keep the graph as minigraph built it.  A config without the attribute, such as one made from an older default, leaves it off.
-* `zipOptions`: passed to `rgfa-zip` as they are.  The default (also used when the attribute is missing), `-b 5000 -i 0.95 -G 50 -x asm20 --no-alt`, is `rgfa-zip`'s own defaults (the minimum chain length, the minimum gap-compressed identity, the indel length that splits an alignment, and the `minimap2` preset) plus `--no-alt`, which zips onto the reference only and skips the second, alt-vs-alt pass: on a CHM13 30-way pangenome that pass was a small but consistent loss (raw GT F1 against dipcall lower for 13 of its 14 samples).  Drop `--no-alt` to add the alt-vs-alt pass (v2 below).  Cactus adds the `minimap2` it ships (`-m`: `rgfa-zip` takes no `minimap2` from the `PATH`, because placements differ between versions), the job's cores (`-t` and `-j`: `--mgCores`, at most 16), the memory left once the graph is loaded (`--mem`) and the job's temporary directory (`--tmpdir`), unless they are set here.
-* `zipWalks`: where `rgfa-zip` gets the haplotype walks it aligns and checks its edits against.  `creator`, the default, rebuilds one walk per minigraph insertion from the graph alone.  `gaf` first maps every input genome to the unzipped graph exactly as `cactus-graphmap` does (the same `minigraph` options and scoring model) and gives `rgfa-zip` the walks observed there.  That recovers zips the graph alone cannot show to be safe, for the cost of an extra round of mapping.  The one difference: with `--mgSplit`, a chromosome that cannot train its own scoring model borrows one only after every chromosome is built, which is after its zip, so its walks are mapped with minigraph's default penalties.  These only change the base-level alignment, not the chaining that picks the walk.
+Three `<graphmap>` attributes in the configuration XML control it:
 
-The three versions that were compared are therefore:
+* `zipAlleles`: `1` (the default) to run it, `0` to keep the graph as minigraph built it.
+* `zipOptions`: options passed to `rgfa-zip`.  The default, `-b 5000 -i 0.95 -G 50 -x asm20 --no-alt`, is `rgfa-zip`'s own defaults (the minimum chain length, the minimum gap-compressed identity, the indel length that splits an alignment, and the `minimap2` preset) plus `--no-alt`, which zips onto the reference only.  Without `--no-alt`, a second pass zips alleles onto parallel alleles with the same bounding nodes.
+* `zipWalks`: where `rgfa-zip` gets the haplotype walks it aligns and checks its edits against.  `creator`, the default, rebuilds one walk per minigraph insertion from the graph alone.  `gaf` first maps every input genome to the unzipped graph as `cactus-graphmap` does, and gives `rgfa-zip` the walks observed there (kept as `<outName>.sv.unzipped.gaf.gz`).  That recovers zips the graph alone cannot show to be safe, for the cost of an extra round of mapping.
 
-| version | `zipOptions` | `zipWalks` |
-|---|---|---|
-| v1: onto the reference only (the default) | `-b 5000 -i 0.95 -G 50 -x asm20 --no-alt` | `creator` |
-| v2: then alt-vs-alt | `-b 5000 -i 0.95 -G 50 -x asm20` | `creator` |
-| v3: v2 with observed walks | `-b 5000 -i 0.95 -G 50 -x asm20` | `gaf` |
-
-The zipped graph replaces the constructed one: graphmap, the split, `cactus-align` and the join all see it, and it is what `<outName>.sv.gfa.gz` holds.  Beside it go `<outName>.sv.unzipped.gfa.gz`, the graph as minigraph built it; `<outName>.sv.zip.tsv`, `rgfa-zip`'s report, with one row per candidate and per skipped site and its outcome; and, with `zipWalks="gaf"`, `<outName>.sv.unzipped.gaf.gz`, the mappings it read its walks from.  Where it runs depends on how minigraph is run:
-
-* whole-genome (the default): on the whole-genome graph, with every genome mapped for `zipWalks="gaf"`.
-* `--mgSplit`: on each chromosome's graph, but not on the reference-only first pass, and the files above are in `chrom-minigraph/`, named after the chromosome.  The graph is zipped as it is built, when it still holds the whole reference.  The prune that cuts it back to the chromosome needs graphmap's mappings, and those are made to the zipped graph.  So `chrom-minigraph/<chrom>.sv.gfa.gz` is the zipped graph after the prune, while `<chrom>.sv.unzipped.gfa.gz` and `<chrom>.sv.unzipped.gaf.gz` are the whole-reference graph before it and the mappings to it: those of the chromosome's genomes, with the reference mapped as its chromosome slice, as graphmap maps it.
-* `--mgSplit` with `wholeGenomeRef="0"` in `<graphmap_split>`: on each chromosome's graph, which holds that chromosome and the genomes binned to it, and is published as it was zipped.
-
-With the step-by-step interface, give `cactus-graphmap-join` the graphs as `--sv-gfa <dir>/*.sv.gfa.gz`: a looser `*.gfa.gz` also matches the unzipped graphs beside them.
-
-Each zip ends with one line in the log, `rgfa-zip on <graph>: zipped N chain(s), M bp (...)`, with the bp it took out of the graph, split between the reference and any alt-vs-alt pass; the report has a row per chain but no such total.  A chain that `rgfa-zip` reverts because one of its validators refused it stays unzipped, and is logged as a warning.  Any other failure fails the run, after saving the inputs and `rgfa-zip`'s log to `<outDir>/zip-failed/` so that it can be reproduced.  `zipAlleles` cannot be used with `--inGAF` (without `--remap`) to add genomes to a graph, since the reused mappings would no longer resolve against the zipped extension, so set `zipAlleles="0"` for that.  Resuming from an `--inGFA` graph with nothing left to construct zips nothing and passes that graph on as it is, so it can reuse its mappings with the zip on.
+`zipAlleles` cannot be used with `--inGAF` (without `--remap`) to add genomes to a graph, since the reused mappings would no longer resolve against the zipped graph: set `zipAlleles="0"` for that (see [Starting From an Existing Graph or Mappings](#starting-from-an-existing-graph-or-mappings)).
 
 ### Overlapping Mappings (GAFOverlapFilterExact)
 
-`minigraph` can map two parts of a contig to the same place, or one part to two places.  Before the mappings are turned into the PAF `cactus-align` reads, `gaffilter` (from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools)) settles every query overlap.  Its stock rule deletes a mapping, whole, when it does not beat each mapping overlapping it by `GAFOverlapFilterRatio` (5x, in MAPQ or else block length) and the overlap covers `GAFOverlapFilterMinLengthRatio` (a quarter) of it.  A long mapping that overlaps a paralog by a few tens of kb thus loses all of its length, and that sequence is left unaligned.
+`minigraph` can map two parts of a contig to the same place, or one part to two places.  Before the mappings are turned into the PAF `cactus-align` reads, `gaffilter` (from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools)) settles every query overlap.  Its original rule deletes a mapping, whole, when it does not beat each mapping overlapping it by `GAFOverlapFilterRatio` (5x, in MAPQ or else block length) and the overlap covers `GAFOverlapFilterMinLengthRatio` (a quarter) of it.  A long mapping that overlaps a paralog by a few tens of kb thus loses all of its length, and that sequence is left unaligned.
 
 By default (`GAFOverlapFilterExact="1"` in `<graphmap>`) it does not delete whole mappings, but resolves each overlap exactly, per query segment (`gaffilter -x`):
 
-* Each query segment between mapping ends goes to the mapping that beats every other mapping claiming it, if there is one, so a mapping keeps everything it does not lose.  Identity is tried first: a mapping that aligns the segment at least 1% more identically than another (`GAFOverlapFilterExactWinIdent`) beats it, whatever their MAPQs and lengths.  A mapping the stock rule would delete only fills segments that no mapping the stock rule keeps claims, and only in pieces of at least 10 kb and 95% identity.  A segment nobody wins is left unaligned, as before.
-* Sequence the stock filters would not have anchored is held to more: at least 98% identity over its columns on reference nodes, and it may not place reference sequence the same haplotype already covers (one-to-one, judged in 10 kb chunks).
-* The structure it adds is tested.  Along each contig, the pieces form a colinear backbone and excursions off it.  An excursion that is new, or differs from the stock filter's own, is kept as it is when it is a two-sided rearrangement bounded by the backbone around it (an inversion in place, say).  Otherwise it keeps its sequence, but each junction it would make with the backbone is broken by a query gap of `GAFOverlapFilterExactGap` (31 kb: past the join's 10 kb clip threshold and `cactus-align`'s alignment band on both sides), so that it can only end up as an isolated fragment rather than a jump edge or a hollow snarl.  A two-sided excursion with at least that much unaligned query between its own pieces (a centromere, say) is broken the same way: the clip would remove that stretch and leave two halves, each joined to the backbone on one side only.
+* Each query segment between mapping ends goes to the mapping that beats every other mapping claiming it, if there is one, so a mapping keeps everything it does not lose.  Identity is tried first: a mapping that aligns the segment at least 1% more identically than another (`GAFOverlapFilterExactWinIdent`) beats it, whatever their MAPQs and lengths.  A segment nobody wins is left unaligned, as before.
+* Sequence the original rule would not have anchored is held to more: at least 98% identity to the reference, and it may not place reference sequence the same haplotype already covers.
+* The structure it adds is tested.  Along each contig, the pieces form a colinear backbone and excursions off it.  A new excursion is kept as it is when it is a two-sided rearrangement bounded by the backbone around it (an inversion in place, say).  Otherwise it keeps its sequence, but each junction it would make with the backbone is broken by a query gap of `GAFOverlapFilterExactGap` (31 kb), so that it can only end up as an isolated fragment rather than a jump edge or a giant snarl.
 
-A mapping that is cut reaches the PAF whole, with the query intervals it keeps in a `kq:Z:` tag that `gaf2paf` applies line by line.  Every PAF line therefore keeps its mapping's own block length, which `minGAFBlockLength` is judged on (a piece's own length would fail most of what the cut kept).  The other filters (`filter_paf` and `PAFOverlapFilterRatio`, `delFilter`) are unchanged and still run after it.  On the CHM13 30-way chr16 pilot this anchored 15.3 Mb more than the stock filter, while the broken junctions cost 0.1 Mb of sequence the stock filter anchors, so that 15 Mb less was clipped from the graph.  Real inversions stay represented, and dipcall (without normalization) found 8.7k fewer errors over the 14 samples scored, with none of them worse.
+`<outName>.paf.junctions.tsv` beside the PAF (with `--mgSplit`, `chrom-graphmap/<chrom>.paf.junctions.tsv` per chromosome) lists, for review, every junction between two pieces placed apart on the reference, what the filter did with it, and how many haplotypes share it (`recurrence`).
 
-`<outName>.paf.junctions.tsv` beside the PAF (with `--mgSplit`, `chrom-graphmap/<chrom>.paf.junctions.tsv` per chromosome) lists, for review, every junction between two pieces placed apart on the reference (a forward jump or back step of at least 50 kb, an inversion or a join across chromosomes), whether each side is new, what the filter did with it, and its `recurrence`: how many haplotypes have a junction of the same kind with both reference ends within 10 kb (1 means it is a singleton).  Each mapping job also logs a summary line per genome (`gaffilter ...: -x: ...`).
+`GAFOverlapFilterExact="0"` gives the original rule, whole-mapping deletion, and `GAFOverlapFilterExactWinIdent="0"` turns the identity test off.  The other `GAFOverlapFilterExact*` attributes are described in the [config](../src/cactus/cactus_progressive_config.xml).
 
-The other attributes:
+### Two Mappings to the Same Place (PAFOneToOneFilter)
 
-* `GAFOverlapFilterExactRatio`: the dominance ratio of the exact filter.  Empty (the default) means `GAFOverlapFilterRatio`.  A lower ratio decides more contests and leaves fewer holes, but can hand a span to the wrong copy of a segmental duplication.
-* `GAFOverlapFilterExactGuard`: with a lower `GAFOverlapFilterExactRatio`, cancels a win the lower ratio decides (where `GAFOverlapFilterRatio` would tie) over any run of at least 20 kb where the losing mapping is at least 1% more identical, so that the span becomes a hole instead.  It has no effect when the two ratios are equal.
-* `GAFOverlapFilterExactGap`: the junction-breaking gap above.
-* `GAFOverlapFilterExactWinIdent`: the identity margin above (`gaffilter -x --win-ident`, 0.01 by default), for segments of at least 1 kb.  Without it, a long mapping that runs into a paralogous copy takes it, on length alone, from the mapping that places it on the right copy.  At an inversion flanked by inverted repeats on chr11 of a CHM13 30-way, the forward mapping took each repeat from the inverted one and aligned it to the other copy, at 97.9% identity instead of 99.7%, which put about 800 false mismatches into every carrier.  Over the whole 30-way, the margin gave 1.07% fewer dipcall errors over the 14 samples scored (13 better; NA18879 0.3k worse, mostly near the chr7 centromere), 0.6% fewer GIAB HG002 small-variant errors and 0.4% fewer SV errors, and 40 Mb less clipping.  `0`, or a config without the attribute, turns it off.
-* `GAFOverlapFilterExactOptions`: further `gaffilter -x` options, passed as they are (`gaffilter` lists them).
+The overlap filter above makes a contig's mappings one-to-one along the contig.  It does not stop one haplotype from being mapped twice to the same stretch of the graph, by two contigs or by two parts of one.  The haplotype's path then passes through that stretch twice.  That is right for a duplication, where both copies are about as similar to the graph as each other.  It is wrong when one of them is a paralog whose own copy is missing from the graph, or went unmapped: it stands out by its mismatches, and every one of them becomes a variant at the wrong place.
 
-`GAFOverlapFilterExact="0"` gives the stock rule, whole-mapping deletion, as does a config without the attribute (one made from an older default).  The exact filter does nothing when `GAFOverlapFilterRatio` is 0 (no overlap filter at all), and, like the other overlap filters, is off in `--mgSplit`'s reference-only splitting pass.  It needs a cactus-gfa-tools with `gaffilter -x` (and its `--win-ident`, while `GAFOverlapFilterExactWinIdent` is on), which is checked when the workflow starts.  It replaces `GAFOverlapFilterTrim` (`gaffilter -t`), which has been removed: a config that still sets `GAFOverlapFilterTrim="1"` is an error, and `GAFOverlapFilterTrimMinMAPQ` and `GAFOverlapFilterTrimEdge` are ignored.
+`PAFOneToOneFilter="1"` in `<graphmap>` (the default; `"0"` turns it off) runs the one-to-one step of `paf-unalign` (from [cactus-gfa-tools](https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools)) once on the merged PAF of each mapping run.  Wherever two or more mappings of one input genome cover the same position of the same minigraph node, the ones whose local mismatch rate is less than `PAFOneToOneFilterMargin` (0.005, so one mismatch per 200 bases) above the best one's are kept, and that stretch is cut out of the others.  The rest of each mapping is kept, and the sequence that was cut is left unaligned there.  The first reference is never cut, and `--mgSplit`'s reference-only pass does not run the filter.  Each run logs how much was covered more than once and how much of that was cut.
+
+### Inversions Between Inverted Repeats (PAFDivergentStretchFilter)
+
+An inversion that arose by recombination between two inverted copies of a repeat has its breakpoints somewhere inside the copies.  minigraph tends to place them at the inner ends instead, so a contig that carries the inversion has its repeat arms mapped forward, each to the copy it does not come from.  They align, at the divergence between the two copies (5-10% is typical), and in the graph every one of those mismatches is a variant at the wrong place.  The right mapping of an arm, the inverted one extended outward into the other copy, is not among the mappings, so no filter can choose it.
+
+`PAFDivergentStretchFilter="1"` in `<graphmap>` (the default; `"0"` turns it off) adds the divergent step to that run of `paf-unalign`, after the one-to-one step and on the mappings it leaves.  It looks for divergent stretches along each contig, one strand at a time: runs of at least three 500 bp bins, each at 2% mismatch or more, and at `PAFDivergentStretchFilterMinRate` (0.03) together.  A stretch is cut out of the mappings when it is on the contig's minority strand (the strand fewer of its bases are mapped on), or within `PAFDivergentStretchFilterMaxDistance` (100 kb) of a mapping of at least 1 kb on that strand.  The rest of each mapping is kept, and the sequence that was cut is left unaligned there.  A divergent stretch with no strand switch near it is left alone, as it is as likely to be real divergence: the HLA class II genes are 5% and more from the reference over tens of kilobases in many haplotypes.  The first reference is never cut, and `--mgSplit`'s reference-only pass does not run the filter.  Each run logs how many stretches it found and how much it un-aligned.
+
+`PAFDivergentStretchRehome="1"` (the default; `"0"` turns it off) also gives the stretches that were cut the mapping they should have had: the rehome step of `paf-unalign`, in the same run.  Each stretch is mapped with minimap2 to the reference contig that the graph's reference segments spell, and a hit on the other strand is kept where it continues the inverted mapping beside the stretch, is clearly better than what was cut (at most half its mismatch rate), and does not overlap what the genome already has mapped.  It is written as new mappings to the graph's reference segments.  A stretch with no such hit stays unaligned.  The step needs the graph and the input genomes' sequences, and runs minimap2 on `<graphmap cpu>` threads.  Its job holds the sequences on disk, uncompressed, up to 128 GiB of them: with more, the genomes are split into batches of up to 128 GiB each, and each batch's mappings are filtered in a job of its own, which gives the same mappings.  A run without `--mgSplit` at HPRC scale (464 haplotypes, some 1.4 TB of sequence) makes about 11 such jobs; with `--mgSplit`, each chromosome's job holds only that chromosome's sequences (about 115 GB for chr1 at that scale), so each stays one job.  Its options (see `paf-unalign`'s usage) go in `PAFDivergentStretchFilterOptions`, and are refused when the step is off.
+
+Re-homing can make the largest snarl of a graph larger.  Where a haplotype carries a large inversion between inverted repeats, the re-homed arms join the sequence on either side of the inversion to each other, so one snarl spans the whole inversion, where before the inverted mapping was there but no snarl enclosed it.  In a 30-genome HPRC test build, a 7.3 Mb pericentric inversion of chr7 in one haplotype made the largest snarl grow from 5.5 to 9.4 Mb, while the counts of snarls over 10 kb and 100 kb went down.
+
+### Subtelomeres and Telomeres (ggs-ends, telomereAnchors)
+
+The last 100-500 kb of a chromosome, its subtelomere, is often a block shared with other chromosome ends, and which block an end carries varies between haplotypes.  In the HPRC v2.1 graph, 81% of 6p ends lost a block of at least 100 kb at the telomere to clipping (68% of 8p, 42% of 9q and 28% of 16p), nearly always one that came from another chromosome's end, and most ends lost 2-20 kb of telomere.  Two default options keep them:
+
+* minigraph's `--ggs-ends` (in `minigraphConstructOptions`, from the pinned [glennhickey/minigraph](https://github.com/glennhickey/minigraph)) adds the part of a contig that overhangs a chromosome end of the graph, if it is at least `--ggs-end-min` (10 kb) long, as a tip of its own.  Stock minigraph leaves such an overhang out of the graph, so `cactus-align` had nothing to align it to and the join clipped it.
+* `telomereAnchors="1"` in `<graphmap>` anchors every contig's telomere array to a synthetic telomere for an arm of its reference contig (`tel_<contig>p` or `tel_<contig>q`, added to the `_MINIGRAPH_` genome) in `cactus-align`.  A contig's reference contig is the one that the `rc:Z:` tags of its mappings put most of its aligned bases on (the reference's contigs take their own names), so an alignment job can hold any number of chromosomes.  An array is the job's telomere repeat read inward (`(CCCTAA)n` for `TTAGGG`, with its common variants; see below for other motifs), at least `telomereMinArray` (500 bp) long and starting within `telomereMaxOuter` (3 kb) of the contig end.  It is aligned to the target with its outer end pinned to the target's, the mappings that reached into it are trimmed back to its inner edge, and the alignment is given to CAF as a constraint, which no minimum chain length melts.  The reference's array is pinned one repeat unit further in than the others, so that their telomeres overhang the reference's outermost base by up to 14 bp, which the clip trims, and nearly all of them then pass through it: `vg haplotypes` only samples a chromosome end from the haplotypes whose paths pass through the reference's end.  Telomeres then align across haplotypes whatever subtelomere they hang off, the tips `--ggs-ends` made align among the haplotypes that carry the same block, and the clip keeps both, as they are now aligned to `_MINIGRAPH_`.
+
+The two go together: without the anchors, the join removes the new tips as stubs, and some nearby ends lose more than before.  On 40 HPRC haplotypes of chromosomes 5, 6, 8, 9, 12, 16, 19 and 20 (`--mgSplit`), the clip graph kept 99.9% of the telomere sequence, against 39% without either option (and 28% with `--ggs-ends` alone), and 98% of the subtelomere blocks from other chromosome ends, against none (3 of 131 were still clipped).  618 of the 640 haplotype ends reached the reference's end, so `vg haplotypes` could sample 37-40 of the 40 haplotypes at every chromosome end; with the reference pinned like the others, it was as few as 3.  The clip graph was 0.26% bigger, and clipping away from the chromosome ends did not change.  Sequence past an array that is not telomere (`(TTAAAG)n`, say) is left unaligned, and the array is anchored at its own outer edge.
+
+A haplotype's array is anchored only if the sequence behind it is aligned to the same reference contig: the contig's alignments to it, after the PAF filters, must cover at least `telomereSupportMin` (1 kb) of the `telomereSupportWindow` (50 kb) inward of the array.  Otherwise the telomere would be the only part of its end aligned to the arm, and the clip graph would keep it as a fragment cut off from the rest of its contig.  The alignments that count are those `cactus-align` gets, so a subtelomere that maps better to another chromosome (and is pruned there), fails a filter or was never mapped gives no support.  In the v4.0.0 HPRC graph that was the case for 717 of 18,910 haplotype telomeres: 469 of the 797 at acrocentric p arms, whose subtelomeres map to other acrocentrics, 83 of the 85 at chrYp (CHM13's PAR is masked, so they map to chrX), 113 at 4q and 10q, and 52 elsewhere.  The reference's arrays are anchored regardless.  Set either attribute to 0 to anchor every array.
+
+Each alignment job chooses its telomere motif from `telomereMotifs` in `<graphmap>`.  The default list covers vertebrates and most animals (`TTAGGG`), plants (`TTTAGGG`), most insects (`TTAGG`), nematodes (`TTAGGC`), beetles (`TCAGG`, `TTGGG`), green algae (`TTTTAGGG`), *Cestrum* (`TTTTTTAGGG`), ciliates (`TTGGGG`, `TTTTGGGG`) and *Allium* (`CTCGGTTATGGG`).  A job takes the motif that has a perfect run, read inward from the end, at the most contig ends, provided that is at least 2 ends, at least 4 times as many ends as have such a run read the other way (as a satellite would) and at least 3 times as many as any other motif has.  Otherwise it anchors nothing and says so in the log.  Genomes without regular telomeres (budding yeast, *Drosophila*) choose nothing.  If two motifs come too close, list the right one alone, which every job then takes.  An array must also hold a perfect run of `telomereMinRun` (72 bp) or 12 repeat units, whichever is longer.  That leaves out an interstitial telomeric repeat where a contig breaks next to one (they are degenerate: at most 54 bp perfect in CHM13, against at least 84 bp in the T2T telomeres of 21 HPRC haplotypes), which would otherwise join the telomere to the middle of the chromosome.  These thresholds were set on human data: in the maize Mo17 and tomato VF36 T2T assemblies they leave 11 of 44 telomeres unanchored, and the telomere arrays of the *C. elegans* CB4856 assembly (101-432 bp) are all under `telomereMinArray`.
+
+On 13 *Arabidopsis thaliana* genomes (`--mgSplit`, Col-CC as the reference), every chromosome's job chose `TTTAGGG` and anchored all 104 telomere arrays.  The clip graph kept 99.87% of the telomere sequence, against 69% with neither option (none of any Chr1q telomere), and `vg haplotypes` could sample 95 of the 96 haplotype ends, against 73.  `--ggs-ends` made minigraph's graph construction 57% slower there (30 minutes against 19).  On human chromosomes 16, 19 and 20 of the 40 haplotypes above, one `--noSplit` job anchored the same 245 ends as one job per chromosome, and kept the same 99.91% of the telomere sequence, with the same number of haplotypes reaching each end.  Alignments tagged `ct:i:1` in a pangenome PAF are what `cactus_consolidated` gets as constraints (`--constraintAlignments`), which CAF applies before each annealing round and again after the last melting.
+
+### Input Cut at Shared Anchors (`--pinEnds`)
+
+A pangenome can be built piece by piece: cut every assembly at anchors (sequences that all the haplotypes share exactly, such as unique k-mers or MUMs), align each piece of the genome on its own, and put the graphs back together.  For that, each piece's graph must begin and end on nodes that all of its paths share, and nothing in the alignment guarantees it: a mapping can stop short of a contig's end, and a short alignment at an end can be filtered out.
+
+`--pinEnds` (`cactus-pangenome`, `cactus-graphmap`, `cactus-graphmap-split` and `cactus-align`; `endPins="1"` in `<graphmap>`) guarantees it.  In each alignment job, every contig end that is an exact copy of an end of a contig of the reference (the first `--reference`) is aligned to it, as a constraint that is kept whatever else is filtered.  So if every piece begins with its left anchor and ends with its right one (neighbouring pieces overlap by the anchor), the paths of each piece's graph all begin on the reference's first nodes and end on its last, over at least the anchor, and two neighbours can be joined there.
+
+* A contig end matches a reference end if the two begin with the same `endPinMinLength` bp (20), read from the end inward.  The strand doesn't matter: a reversed contig's 3' end is pinned to the reference's 5' end.
+* The pin is everything the two share exactly from the end, up to `endPinMaxLength` bp (10000) and half of either contig: the whole anchor, and whatever identical sequence follows it.
+* Contig ends that match no reference end are left as they are: a contig that breaks inside the piece, a haplotype that lacks the anchor, a chromosome end.  The ends that `telomereAnchors` anchored are left to it.
+* A reference end is not pinned to if its first `endPinMinLength` bp have an `N`, are a repeat of a short unit (a microsatellite), or are those of another reference end, or if it is a telomere (of any of `telomereMotifs`, whether or not its repeat is perfect).  The two ends of one contig, or two contigs of one genome, that match the same reference end are not pinned.
+* The log of each alignment job has an `end pins` line, with how many contig ends it pinned and over how many bp.
+
+A pin covers only what a contig end shares exactly with the reference end, so it stops at the first difference: the rest of the contig's end still has to be mapped.  That mapping is easily lost where a piece was cut within a few kb of a rearrangement, because minigraph's graph chaining discards the alignment of the stretch between the cut and the rearrangement, and nothing later in the pipeline can align it.  Minigraph's `--gc-rescue` option keeps such a stretch.  It is in the default mapping options (`minigraphMapOptions`), and `--pinEnds` adds it to a config whose options lack it (`endPinRescue="0"` in `<graphmap>` turns that off).  In a 30 kb piece of human chr1 where one haplotype has two 12 kb blocks in the other order, 3 kb from each end, that haplotype shared 4 bp of its two 3 kb ends with the reference without either, 799 bp with the pins alone, and all but 10 bp with both.
+
+A piece's mappings are also shorter than a whole chromosome's, and Cactus drops every mapping block under `minGAFBlockLength` (250 kb) of a contig longer than that.  On a piece of more than 250 kb, that would remove the stretch `--gc-rescue` kept, along with the piece's other blocks under 250 kb (those between two rearrangements, for one), and a haplotype with no block of 250 kb would drop out of the piece's graph altogether.  So the contigs that get a pin keep their blocks from `endPinMinGAFBlockLength` (0) on.  This goes by the pin, not by the option: a contig with no pinned end is filtered as usual, so on input that was not cut `--pinEnds` changes nothing here.  With `minGAFBlockLength` lowered to 20 kb, to make the 30 kb piece above longer than it, the haplotype with the two 12 kb blocks drops out of the graph without `--pinEnds`, and with it the graph is the same as with the default.  Two things to know:
+
+* A piece that holds a satellite array keeps the short alignments inside it that a whole-genome build drops.  Set `endPinMinGAFBlockLength` to a length that suits the pieces to drop the shortest, or to `minGAFBlockLength`'s value to filter the pinned contigs like the others.
+* The overlap filter of the mapping stage still goes by `minGAFBlockLength` alone, so there a pinned contig's blocks under 250 kb do not trim its other blocks; where two of them overlap in the contig, the PAF overlap filter settles it instead, which drops the lesser one's lines rather than trimming them.  Pieces of up to 250 kb are not affected: all of their blocks count at every stage, with or without `--pinEnds`.
+
+When running the pipeline step by step:
+
+* Give `--pinEnds` to `cactus-graphmap`, `cactus-graphmap-split` and `cactus-align`: the first maps with `--gc-rescue` whatever the config's mapping options, the second and third keep the pinned contigs' short blocks, and the third pins.
+* `--gc-rescue` needs the minigraph that Cactus builds (`build-tools/downloadPangenomeTools`): an older one, such as that of the v4.0.0 release, exits on it.
+
+Each reference end with pins gets a target, `pin_<contig>_5p` or `pin_<contig>_3p`, in the `_MINIGRAPH_` genome of the HAL; the graphs (which don't keep that genome's paths) are otherwise the same.  Cutting the input and joining the graphs is not something Cactus does: the pieces are separate `cactus-pangenome` runs, and they are best joined before `cactus-graphmap-join`'s clipping, which treats the ends of each reference contig as chromosome ends.
 
 ### Pipeline
 
@@ -253,12 +285,12 @@ The Minigraph-Cactus pipeline is run via the `cactus-pangenome` command. It cons
 
 * `--mgCores` the number of cores for `minigraph` construction (default: all available)
 * `--mgMemory` the amount of memory for `minigraph` construction. The default estimate can be quite conservative (ie high), so if it is too high for your system, you can lower it with this option (default: estimate based on input size). 
-* `--mapCores` the number of cores for each `minigraph` mapping job (default: up to 6)
+* `--mapCores` the number of cores for each `minigraph` mapping job (default: up to 6). With `--mgSplit`, the per-chromosome mapping maps up to 4 GB of a chromosome's genomes in one `minigraph` call on up to 32 cores (`minigraphMapBatchBytes` and `minigraphMapBatchCores` in the `<graphmap>` section of the config). `--mapCores` still sizes the whole-genome mapping before the split, the jobs of genomes whose batch is too big for a job, and the compression of the merged GAF; on batch systems other than Slurm and single machine it also caps the cores of each batch. Set `minigraphMapBatchBytes="0"` to map each genome in a job of its own.
 * `--consCores` the number of cores for each `cactus-consolidated` job (default: all available)
 * `--consMemory` the amount of memory for each `cactus-consolidated` job. By default, it is estimated from the data. When running on [SLURM](./progressive.md#running-on-a-cluster), Cactus now automatically clamps this (and every other) memory request down to the largest available node, so an over-large estimate will no longer leave the job unschedulable. You can still set `--consMemory` explicitly if an estimate comes out *too low*, though a job that runs out of memory is already retried with double the memory by default (this seems to be more of an issue for non-human data).
-* `--indexCores` the number of cores for each `vg` indexing job (default: all available - 1)
+* `--indexCores` the number of cores for each `vg` indexing job, and for merging the chromosome HALs (up to 32) (default: all available - 1)
 * `--indexMemory` Like `--consMemory` above, you may want to set this when running on a cluster.
-* `--consRetainPages`: Whether `cactus-consolidated` keeps the memory pages it frees rather than returning them to the system (`auto`, `1` or `0`). Keeping them is much faster but takes 2-3x the peak memory. The default, `auto`, keeps them when twice the memory estimate, plus one further estimate of headroom, fits what the job can be given (the system memory on a single machine, or `--maxMemory`), and then requests twice the estimate; otherwise the pages are returned and the request is the estimate itself. Where that ceiling is not known, the pages are returned. Corresponds to `<consolidated retain_pages>` in the configuration.
+* `--consRetainPages`: Whether `cactus-consolidated` keeps the memory pages it frees rather than returning them to the system (`auto`, `1` or `0`). Keeping them is much faster but takes 2-3x the peak memory. The default, `auto`, keeps them when the job can be given enough memory for it (see [Running on a cluster](./progressive.md#running-on-a-cluster)).
 * The various output options: `--gbz`, `--gfa`, `--giraffe`, `--vcf`, `--odgi`, etc. which are explained in detail below. If you forget to add one of these and are missing the corresponding output, you will need to rerun `cactus-graphmap-join` (or use `vg` to manually make the file yourself).
 
 **PLEASE NOTE** While many Minigraph-Cactus parameters' default values were tuned on high-quality human assemblies from the HPRC where ample benchmarking data was available, we believe they will be suitable for other datasets and species, so long as the contigs can be mapped with [minigraph](https://github.com/lh3/minigraph). By default, [small contigs are filtered out](https://github.com/ComparativeGenomicsToolkit/cactus/blob/v2.4.4/src/cactus/cactus_progressive_config.xml#L319-L335) during chromosome assignment using more stringent thresholds. This might lead to a surprisingly low sensitivity on small, fragmented, diverse assemblies or difficult-to-assemble regions. Users wishing to *keep* these contigs in their graph can use the following option:
@@ -285,9 +317,9 @@ Then the pipeline will automatically determine, using the names and sizes (see t
 
 The individual parts of the pipeline can be run independently using the following commands.  See also the "step-by-step" yeast example below. 
 
-1) `cactus-minigraph <jobStore> <seqFile> <outputGFA> --reference`: Construct a minigraph in GFA format (may be gzipped) from a set of FASTA files (may also be gzipped).  This is a very thin wrapper over `minigraph -cxggs`.  The reference is added first and the remainder of samples are added in decreasing order of decreasing mash distance to the reference (see the `minigraphSortInput` parameter in the XML config to change or disable this).  Use the `--mapCores` option to specify the number of cores.
+1) `cactus-minigraph <jobStore> <seqFile> <outputGFA> --reference`: Construct a minigraph in GFA format (may be gzipped) from a set of FASTA files (may also be gzipped).  This is a very thin wrapper over `minigraph -cxggs`.  The reference is added first and the remainder of samples are added in decreasing order of decreasing mash distance to the reference (see the `minigraphSortInput` parameter in the XML config to change or disable this).  Use the `--mgCores` option to specify the number of cores.
 
-2) `cactus-graphmap <jobStore> <seqFile> <inputGFA> <outputPAF> --reference`: Map each input assembly back to the graph using `minigraph`.  The number of cores for each mapping job can be set with `--mapCores`.  
+2) `cactus-graphmap <jobStore> <seqFile> <inputGFA> <outputPAF> --reference`: Map each input assembly back to the graph using `minigraph`.  The number of cores for each mapping job can be set with `--mapCores`.  With `--batch`, a chromosome's assemblies are mapped together in calls of up to `minigraphMapBatchBytes` (see `--mapCores` above).  
 
 3) **(Optional)** `cactus-graphmap-split <jobStore> <seqFile> <inputGFA> <inputPAF> --reference --outDir`: Split the input assemblies and PAF into chromosomes using the rGFA tags in the GFA. Doing so reduces the memory requirements in the following steps.  It assigns each contig to a single chromosome according to the alignment in the input PAF, so all inter-chromosomal events will be filtered out.  Contigs that can't be assigned to a chromosome are deemed "ambiguous" and not considered in later steps.
 
@@ -300,8 +332,8 @@ The individual parts of the pipeline can be run independently using the followin
 `cactus-pangenome` (options also available in `cactus-graphmap-join`) normalizes, clips and filters the graph in addition to producing some useful indexes.  It can produce up to three graphs (now in a single invocation) in addition to the direct minigraph output, and a variety of indexes for any combination of them. The different graphs can be distinguished by their filenames.  Suppose the tool as run with `--outName yeast`, then you may have these files in the output:
 
 * `yeast.sv.gfa.gz`: This graph is output by `minigraph`, then zipped by `rgfa-zip` unless `zipAlleles="0"` (see [above](#zipping-alleles-onto-the-reference-zipalleles); the graph as `minigraph` built it is beside it as `yeast.sv.unzipped.gfa.gz`).  It contains SVs only, and doesn't have embedded paths for the input sequences.
-* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. It and its indexes will have `.full` in their filenames. 
-* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed. "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
+* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. A few edges are cut at the ends of the (first) reference's paths so that each ends in a tip, as `--haplo full` needs, which splits the haplotypes that crossed them (toggled by `fullStubbify` in `<graphmap_join>`). It and its indexes will have `.full` in their filenames. 
+* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed, along with up to 50kb of the tangled fringe around each (`--clipFlank`), as are edges that span more than 10Mb of the reference (`--delEdgeFilter`). "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
 * `yeast.d2.gfa.gz`: This `filter` graph is made by removing nodes covered by fewer than 2 haplotypes (this value can be changed using the `--filter` option) from the `clip` graph. **Note** in newer versions of vg, you can usually get away without allele frequency filtering by way of haplotype sampling (using the `--haplo` option (without `--giraffe`)) to make an index for this). 
 
 The `clip` graph is a subgraph of the `full` graph and the `filter` graph is a subgraph of the `clip` graph. Put another way, any node in the `filter` graph exists with the exact same ID and sequence in the `clip` graph, etc. 
@@ -336,41 +368,26 @@ Note: per-chromosome output options (`--chrom-vg`, `--chrom-og`, `--viz`, `--dra
 
 ### Starting From an Existing Graph or Mappings
 
-`cactus-pangenome --inGFA` starts the pipeline from a minigraph GFA you already have instead of
-building one, and `--inGAF` does the same for that graph's mappings. What it does with them depends
-only on how the seqfile's genomes compare to the graph's:
+`cactus-pangenome --inGFA` starts the pipeline from a minigraph GFA you already have (the `<outName>.sv.gfa.gz` of a previous run) instead of building one, and `--inGAF` reuses that run's mappings (its `<outName>.gaf.gz`).  What happens depends on how the seqfile's genomes compare to the graph's:
 
 | seqfile vs. graph | what happens |
 |---|---|
-| names genomes the graph lacks | those are constructed into it; everything already there is left alone |
-| names exactly the graph's genomes | nothing is constructed — the run resumes from the graph |
+| names genomes the graph lacks | those are added to the graph; everything already there is left alone |
+| names exactly the graph's genomes | nothing is constructed: the run resumes from the graph |
 | omits a genome the graph has | error: genomes cannot be removed from a minigraph |
 
-So the same two options cover adding genomes to a finished pangenome and re-running the back half of
-the pipeline on one, without having to drive `cactus-graphmap-split`, `cactus-align --batch` and
-`cactus-graphmap-join` by hand.
+So the same two options cover adding genomes to a finished pangenome and re-running the later stages of the pipeline on one.  Either way, the seqfile needs every genome's FASTA, since `cactus-align` reads them, and everything after the minigraph stages is recomputed in full.
 
-Adding genomes while reusing mappings with `--inGAF` needs `zipAlleles="0"` in the `<graphmap>`
-section of the configuration XML (see [Zipping Alleles onto the Reference](#zipping-alleles-onto-the-reference-zipalleles)):
-the zip, on by default, rewrites the nodes of the extended graph that the reused mappings are
-anchored to.  The examples below that add genomes with `--inGAF`, including the step-by-step pair
-(give both commands the config), assume a `--configFile` that sets it.  Resuming needs no such
-change: nothing is constructed, so nothing is zipped.
-
-**Adding genomes.** `seqfile.txt` lists every genome, the ones already in the graph as well as the
-new ones:
+**Adding genomes.** `seqfile.txt` lists every genome, the ones already in the graph as well as the new ones:
 
 ```
 cactus-pangenome ./js ./seqfile.txt --reference GRCh38 --outDir pg2 --outName pg \
-  --inGFA pg1/pg.sv.gfa.gz --inGAF pg1/pg.gaf.gz
+  --inGFA pg1/pg.sv.gfa.gz --inGAF pg1/pg.gaf.gz --configFile config.xml
 ```
 
-This matters because `minigraph` construction is iterative in the input genomes and dominates the
-wall time of a large run — weeks, for an HPRC-scale release. Adding 50 genomes to a graph of 450
-costs 50 genomes' worth of construction, not 500.
+`minigraph` construction is iterative in the input genomes and dominates the run time of a large pangenome, so adding 50 genomes to a graph of 450 costs 50 genomes' worth of construction, not 500.  Reusing the mappings with `--inGAF` while adding genomes needs a config that sets `zipAlleles="0"` in `<graphmap>`, as `config.xml` does above (see [Zipping Alleles onto the Reference](#zipping-alleles-onto-the-reference-zipalleles)).  Without `--inGAF`, or with `--remap`, every genome is mapped again and the default config can be used.
 
-**Resuming.** Give the same command a seqfile whose genomes the graph already holds, and there is
-nothing to construct and nothing to map:
+**Resuming.** Give the same command a seqfile whose genomes the graph already holds, and there is nothing to construct (or to zip: the graph is used as it is):
 
 ```
 # resume at cactus-graphmap: re-map everything against the graph, then split, align, join
@@ -382,10 +399,7 @@ cactus-pangenome ./js ./seqfile.txt --reference GRCh38 --outDir pg2 --outName pg
   --inGFA pg1/pg.sv.gfa.gz --inGAF pg1/pg.gaf.gz
 ```
 
-The seqfile still needs every genome's FASTA either way, since `cactus-align` reads them.
-
-The step-by-step interface has the same two options, and they interoperate with the one-shot one in
-both directions:
+The step-by-step interface has the same two options (when adding genomes with `--inGAF`, give both commands the `zipAlleles="0"` config):
 
 ```
 cactus-minigraph ./js ./seqfile.txt pg2/pg.sv.gfa.gz --reference GRCh38 \
@@ -394,114 +408,13 @@ cactus-graphmap  ./js ./seqfile.txt pg2/pg.sv.gfa.gz pg2/pg.paf --reference GRCh
   --outputFasta pg2/pg.sv.gfa.fa.gz --inGAF pg1/pg.gaf.gz
 ```
 
-Everything after these two stages — `cactus-graphmap-split`, `cactus-align`, and especially
-`cactus-graphmap-join`'s `vg` indexing — is recomputed in full, and the output is an ordinary
-pangenome that can itself be used as an `--inGFA`/`--inGAF` input again.
+Things to know:
 
-#### What `--inGAF` does
-
-`cactus-graphmap` runs `minigraph` without `--vc`, so the GAF it publishes as `<outName>.gaf.gz` is
-in *stable* coordinates: rGFA `SN`/`SO` sequence names and offsets. Adding genomes to a graph never
-moves those. New nodes are appended and existing ones are only ever split, so the stable sequence a
-node covers stays exactly where it was.
-
-That means an existing genome's mappings do not have to be recomputed against the extended graph —
-they can be re-derived from the published GAF by the same `gaf2unstable` / `gaf2paf` conversion that
-produced the PAF in the first place, which resolves the stable coordinates into the new, finer node
-ids for free. `--inGAF` is the option that does this, and it turns the mapping stage from hours
-of `minigraph` into minutes of file conversion.
-
-`--inGAF` is optional. Without it — extending a published release for which only the GFA is
-available, say — every genome is mapped again, which is the fallback and costs a full mapping stage.
-
-**The GFA and the GAF must come from the same graphmap run.** They describe the same node
-boundaries, and reusing mappings against a graph that has different ones fails.
-
-With `--mgSplit` that means the `.refonly.` files, not the plain ones. Such a run has two
-construction passes: a whole-genome one that `cactus-minigraph --refOnly` builds from the
-references alone, and the per-chromosome one whose graphs `cactus-graphmap-join` merges into
-`<outName>.sv.gfa.gz` at the end of the run. The first pass therefore publishes its graph, mappings
-and node fasta under a `<outName>.refonly.` prefix — `refonly.sv.gfa.gz`, `refonly.gaf.gz`,
-`refonly.paf`, `refonly.sv.gfa.fa.gz` — so that they are not mistaken for, or overwritten by, the
-merged graph they do not describe. `<outName>.refonly.sv.gfa.gz` and `<outName>.refonly.gaf.gz` are
-a genuine pair and can be extended together; the merged `<outName>.sv.gfa.gz` has no GAF to go with
-it, so extend it with `--inGFA` alone. That still keeps the saving that matters, since
-construction is the expensive half.
-
-A sample of the reused mappings is resolved against the graph before anything else runs, so a
-mismatched pair fails in one job with a diagnosis rather than in every per-genome job after the
-fan-out. The tell is a GAF whose paths only ever walk through the reference genomes, however many
-samples the graph holds.
-
-#### Why an extended pangenome is not identical to one built all at once
-
-This section is about *adding* genomes. Resuming from a graph that needs nothing constructed does
-not enter into it: the graph is handed back unchanged, and with `--remap` (or without `--inGAF`)
-the mappings are made against it exactly as a from-scratch run would make them.
-
-For adding, there are exactly two sources of difference, and it is worth being precise about which
-is which.
-
-**1. Construction order.** `minigraph` construction is iterative in the input genomes, so the order
-they go in decides the graph. Building `A B C D` in one go sorts all four by mash distance to the
-reference; building `A C` and then extending with `B D` gives the effective order `A C B D`,
-because the genomes already in the graph cannot be reordered around the ones being added. There is
-no way around this, and it is why an extended graph is not the graph you would have got from
-scratch.
-
-It is the *only* construction-side difference, though: with the order pinned
-(`minigraphSortInput="none"` in the config), extending and building in one go produce a **byte
-identical** graph. That equivalence is what `make pangenome_extend_construction_test_local` checks,
-on `A B` + `C D` versus `A B C D`.
-
-**2. Reused mappings.** The genomes being *added* are mapped against the whole extended graph, so
-they are mapped exactly as a from-scratch run would map them. The genomes already in the graph are
-not: their alignments are the ones they had against the graph before it, re-expressed, so they
-never see nodes contributed by the newly added genomes.
-
-This is largely self-limiting — a node is only in the graph because some genome carries that
-allele, and an existing genome carrying it would have contributed it when the graph was first built
-— but it is not nothing, and where it bites is near-identical alleles, where an existing genome
-might now prefer a new genome's node. Measured against a from-scratch mapping on the very same
-graph:
-
-| | agreement |
-|---|---|
-| evolver primates, 2 extended by 2 | all 1183 alignments at identical coordinates; 5 CIGARs differ by a 2bp indel shift |
-| yeast, 3 strains extended by 3 | 97.8% of alignments at identical coordinates; the reused genomes' aligned bases differ by at most 0.09% |
-
-In both, the genomes that were *added* come out identical to a from-scratch mapping, because they
-are mapped against the whole extended graph. All the divergence is in the reused ones.
-
-`--remap` removes this second difference entirely: every genome is mapped against the extended
-graph, which reproduces a from-scratch mapping byte for byte, leaving construction order as the
-only thing that differs. It costs the full mapping stage — which, unlike construction, is
-embarrassingly parallel.
-
-#### Other caveats
-
-* The graph must have been built with a compatible configuration (`minigraphConstructOptions`, the
-  `<graphmap>` `assemblyName`) and with the same `--reference`.
-* `--mgSplit` and `--collapse` are not supported with `--inGFA`. `--mgSplit` has per-chromosome
-  graphs and mappings that would need extending as well; `--collapse` self-alignments come from
-  `minimap2` rather than from the GAF, so there is nothing in the GAF to reuse.
-* `zipAlleles` cannot be used with `--inGAF` to add genomes unless `--remap` is given: it rewrites
-  the extended graph after construction, so the reused mappings would no longer resolve against it.
-  It is on by default, so set `zipAlleles="0"` to add genomes while reusing mappings.
-  `cactus-pangenome` checks this once it has read the graph, before constructing anything, but
-  standalone `cactus-graphmap --inGAF` cannot tell whether its graph was zipped, so the
-  `cactus-minigraph --inGFA` run that extended it needs `zipAlleles="0"` too.  Resuming, with
-  nothing to add, is not affected.
-* Standalone `cactus-graphmap --inGAF` still imports and sanitizes every genome's FASTA even
-  though the reused ones are not mapped. On the `cactus-pangenome` path that work is not wasted —
-  `cactus-align` needs those FASTAs anyway.
-* A reused GAF needs one adjustment beyond re-running the conversion, handled by
-  `trim_unstable_gaf` in `cactus_graphmap.py`: `gaf2paf` reads a record's path start as an offset
-  into its *first* step, and splitting a node makes the steps finer while leaving the offset where
-  it was, so the offset can end up past the first of the nodes that replaced it. The steps it
-  reaches past hold none of the alignment, so they are taken off the front and back. This belongs
-  in `gaf2unstable`, which is the thing changing the granularity; it is done in cactus so that
-  reusing mappings does not wait on a `cactus-gfa-tools` release.
+* **The GFA and the GAF must come from the same run**: a mismatched pair fails when mapping starts, after any construction.  A pangenome made with `--mgSplit` has no such pair: its `<outName>.refonly.*` files are only its reference-only first pass, and its merged `<outName>.sv.gfa.gz` has no GAF to go with it, so extend that with `--inGFA` alone.
+* `--inGAF` is optional: without it, every genome is mapped again.  Reusing mappings is much faster, because minigraph's GAF is in stable coordinates, which adding genomes to a graph does not change, so the mappings only need to be converted again.  Do not reuse a GAF made by Cactus v3.3.0 or older: some of its CIGARs are reversed.
+* An extended pangenome is not identical to one built all at once.  The new genomes are added to the graph after the existing ones, rather than in the order a single run would have sorted them all into.  And the existing genomes' reused mappings never see the nodes that the new genomes add: `--remap` maps every genome again to avoid that.
+* The graph must have been built with a compatible configuration (`minigraphConstructOptions`, the `<graphmap>` `assemblyName`) and with the same `--reference`.
+* `--mgSplit` and `--collapse` are not supported with `--inGFA`.
 
 ### VCF Output
 
@@ -511,9 +424,9 @@ The `--vcf` option runs `vg deconstruct` to represent the graph as sites of vari
 |--------|------------|------------|
 | `.raw.vcf.gz` | `--vcf` | The `vg deconstruct` output, with sample ploidies padded so they agree across chromosomes. Nested sites are kept, marked with the `LV` (nesting level) and `PS` (parent snarl) tags. |
 | `.vcf.gz` | `--vcf`, `--vcfbub` non-zero | The raw VCF put through [vcfbub](https://github.com/pangenome/vcfbub), which drops sites nested inside a larger site and pops open any site whose **reference** allele is longer than 100kb. **Use this one** unless you want to handle nesting yourself. |
-| `.wave.vcf.gz` | `--vcfwave` | [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md) realigns each alt allele against the reference and breaks it into primitive SNPs and indels. Built from the raw VCF, not from `.vcf.gz`: it runs its own `vcfbub` filtering on the longest **allele** rather than the reference allele, so it pops more sites and drops `INFO/AT`. |
+| `.wave.vcf.gz` | `--vcfwave` (see below) | [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md) realigns each alt allele against the reference and breaks it into primitive SNPs and indels. Built from the raw VCF, not from `.vcf.gz`: it runs its own `vcfbub` filtering on the longest **allele** rather than the reference allele, so it pops more sites and drops `INFO/AT`. |
 | `.L<NN>.vcf.gz`, `.L<NN>.raw.vcf.gz` | `--vcfL` | Allele-clustered copies of the two VCFs above, written *in addition* to them (see below). |
-| `.gref.*` | `--gref` | The same set over again, deconstructed against the synthetic [graph reference paths](#graph-reference-paths---gref) instead of the reference sample. Experimental. |
+| `.gref.*` | `--gref` | The sites on the synthetic [graph reference](#graph-reference-paths---gref) fragments, which the VCFs above lack, in a set of their own (`.gref.raw.vcf.gz`, `.gref.vcf.gz` and so on) for each `--vcf` type whose graph has them, beside the first `--reference`'s VCFs. Experimental. |
 
 Those suffixes attach to a base name that records which graph and which reference the VCF came from:
 
@@ -522,13 +435,17 @@ Those suffixes attach to a base name that records which graph and which referenc
 * `--vcf filter` contributes `d<N>`, where `N` is the `--filter` threshold: `<outName>.d2.vcf.gz`
 * a `--vcfReference SAMPLE` that is *not* the first `--reference` contributes its sample name: `<outName>.SAMPLE.vcf.gz`. VCFs built on the first reference carry no sample component
 
-These combine, so `--reference CHM13 GRCh38 --vcfReference GRCh38 --vcf filter --vcfwave` writes `<outName>.GRCh38.d2.wave.vcf.gz`.
+These combine, so `--reference CHM13 GRCh38 --vcfReference GRCh38 --vcf filter --vcfwave` writes `<outName>.GRCh38.d2.wave.vcf.gz`. The gref VCFs follow the same rule, with `gref` after the graph component: `<outName>.gref.vcf.gz` from the clip graph, `<outName>.full.gref.vcf.gz` from the full one.
 
 Switch off `vcfbub` with `--vcfbub 0` or specify a different threshold with `--vcfbub N`.
 
-The `bcftoolsNorm` config attribute left-aligns indels in the `vcfbub` VCF. It is **off** by default, since left-shifting can leave overlapping variants behind. The wave VCF is normalized by default instead, under `vcfwaveNorm`.
+The `bcftoolsNorm` config attribute left-aligns indels in the `vcfbub` VCF. It is **off** by default. The wave VCF is normalized by default instead, under `vcfwaveNorm`. Both left-align with `vcfleftshift` (from Cactus's [vcflib fork](https://github.com/glennhickey/vcflib)). It trims and shifts indels the way `bcftools norm -f` does, but never moves an indel onto or across another variant on one of its haplotypes, so it doesn't change any haplotype's sequence.
 
-Also new in v2.8.2, the `--vcfwave` option writes an additional VCF normalized with [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md), which does a good job of smoothing out small variants in complex regions but can take a while on larger graphs. `vcfwave` is included in the Cactus docker images but **not** the Cactus binary release, so you must either run Cactus from inside Docker, run outside it with `--binariesMode docker`, or [build vcfwave yourself](https://github.com/vcflib/vcflib) and put it on your `PATH`. Use `--vcfwaveCores` and `--vcfwaveMemory` to set the cores and memory for each `vcfwave` job.
+Normalization then joins the records at each position that share a REF into one multiallelic record. Records with different REFs at a position, such as deletions of different lengths, stay separate, so no allele is padded out to a longer REF. A normalized VCF can therefore have several records at one position. Its records can also overlap: vcfwave decomposes alleles into pieces that can start inside each other's REF. The `vcfbub` VCF has neither, so use it for tools that need non-overlapping variants. To join every record at a position into one, as Cactus used to, set the `vcfJoinMultiallelic` config attribute to `any` (`bcftools norm -m +any`). That pads each allele to the longest REF at its position. The other settings are `both` (`bcftools norm -m +both`, which joins SNPs and indels separately) and `none`.
+
+Also new in v2.8.2, the `--vcfwave` option writes an additional VCF normalized with [vcfwave](https://github.com/vcflib/vcflib/blob/master/doc/vcfwave.md), which does a good job of smoothing out small variants in complex regions but can take a while on larger graphs. `vcfwave` is included in the Cactus docker images and binary release. In a source checkout, `build-tools/downloadVCFWave` builds it into `bin/`. Use `--vcfwaveCores` and `--vcfwaveMemory` to set the cores and memory for each `vcfwave` job.
+
+`--vcfwave` takes graph types like `--vcf` does, and each must also be a `--vcf` type, since the wave VCF is made from that graph's raw VCF. Given no types, it waves every `--vcf` type. So `--vcf full clip --vcfwave clip` writes `<outName>.wave.vcf.gz` but no `<outName>.full.wave.vcf.gz`. A gref VCF is waved when its graph type is a `--vcfwave` type.
 
 The experimental `--vcfL` option passes `-L` to `vg deconstruct`, merging alt alleles whose traversals are at least that similar (length-weighted Jaccard). It is lossy: a merged sample is genotyped as the allele it was merged into, possibly the reference allele, and the difference survives only in the `TS`/`TL` FORMAT fields. So it never replaces the ordinary VCFs; clustered copies appear beside them tagged `L<NN>`, e.g. `--vcfL 0.95` gives `<outName>.L95.vcf.gz`. No clustered `.wave.vcf.gz` is written, since `vcfwave` undoes the merging `-L` does.
 
@@ -538,21 +455,36 @@ A normalized VCF then goes through `merge_duplicates.py` (from the [collapse-bub
 
 **Experimental.** Non-reference sequence reaches a reference-based VCF only as ALT alleles, so variation *inside* an insertion or a non-reference SV allele has no reference position of its own: it appears in `.raw.vcf.gz` as nested `LV>0` records, which `vcfbub` then drops from `.vcf.gz`. `--gref` gives that sequence coordinates so it can be addressed directly.
 
-`vg paths -u` computes a *graph reference path cover*: it finds the parts of the graph the reference does not walk, and promotes fragments of the haplotype paths covering them into synthetic reference paths. These form a new sample, `gref_<reference>`, holding a copy of the reference paths plus fragments suffixed `_<N>_alt` (`gref_GRCh38#0#chr1_1_alt`). Deconstructing against that sample puts the non-reference material in the VCF.
+`vg paths -u` computes a *graph reference path cover*: it finds the parts of the graph the reference does not walk, and promotes fragments of the haplotype paths covering them into synthetic reference paths. These form a new sample, `gref_<reference>`, holding a copy of the reference paths plus fragments suffixed `_<N>_alt` (`gref_GRCh38#0#chr1_1_alt`). Deconstructing against that sample gives the non-reference material sites of its own.
 
 ```
 cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference GRCh38 --vcf --gref
 ```
 
-`--gref` takes the graph to build from: `full`, `clip` or `filter`, defaulting to `clip`. `--minGrefLen` sets the minimum fragment length (default `50`, or the `minGrefLen` config attribute). Only the first `--reference` sample is used, as its paths are the ones guaranteed acyclic. `--gref clip` requires clipping to be enabled, `--gref filter` requires filtering to be enabled, and neither can be combined with `--collapse`.
+`--gref` takes the graph type to compute the paths on: `full` (the default), `clip` or `filter`. `--minGrefLen` sets the minimum fragment length (default `50`, or the `minGrefLen` config attribute). Only the first `--reference` sample is used, as its paths are the ones guaranteed acyclic. `--gref clip` requires clipping to be enabled, `--gref filter` requires filtering to be enabled, and `--gref` cannot be combined with `--collapse`.
+
+From there on the gref paths are part of the graph. Every graph type after that one has them, from the clipping that makes it, and so does every output made from those graphs: the GFA, GBZ, `.hapl` and Giraffe indexes, `--chrom-vg` and `--chrom-og` graphs, and `--odgi`. There are no separate gref graphs. `clip-vg` and `vg clip` never count a gref path as support for anything, so a clipped graph is the same with or without them, and they cut one wherever they remove a node or an edge it uses. Each piece keeps its offset into the whole path as a subrange: `gref_GRCh38#0#chr1_1_alt[1200-3400]` in vg's path names, the start and end columns of a GFA W line. A gref coordinate therefore names the same base in every graph of a run. That is why the default is `full`: the full, clip and filter graphs then share one set of gref paths. `--gref clip` instead computes a different cover on the clip graph, with fragments numbered and placed differently, and leaves the full graph without one.
+
+The pieces are not filtered by `--minGrefLen`, so they can be shorter than it, and a fragment that clipping removed entirely has no piece. Take gref sequence from the graph the paths were computed on, where every contig is whole: `vg paths -F` on a cut-down graph writes one record per piece.
+
+The gref paths are reference-sense, like the reference's, and nothing made against the reference changes with them in the graph. Its VCFs are the ones the graph would give without them. vg's `surject` and `giraffe` pick the reference's paths as BAM targets rather than the gref paths, unless asked for them (`vg surject -n gref_<reference>`, `vg giraffe --ref-name gref_<reference>`). The panacus statistics, the clipping statistics in `<outName>.stats`, and the reference gaps among them leave the gref paths out, as they are not a genome of the panel. The `--viz` images show them as one more row.
+
+With `--vgFull`, `--vgClip` or `--vgFilter`, nothing is clipped, so nothing computes gref paths. The graphs keep the ones they were made with, which `--chrom-vg` writes along with the rest. `--gref` then names the first of the types given that has them, and each graph of that type or after it must have them. It decides which types get `.gref` VCFs. To add gref paths to graphs that were made without them, run from `--vg`.
 
 | File | What it is |
 |------|------------|
-| `<outName>.gref.gbz`, `.gref.gfa.gz` | The source graph with the `gref_<reference>` sample added. |
-| `<outName>.gref.vcf.gz` etc. | The VCF set from the [table above](#vcf-output) (`.raw`, `.wave`, `.L<NN>`), deconstructed against `gref_<reference>` rather than the reference sample. |
-| `<outName>.gref.gref-segs.tsv.gz` | Where every synthetic fragment came from (see below). |
+| `<outName>.gref.vcf.gz` etc. | The sites on the gref fragments, in a set like the one in the [table above](#vcf-output) (`.raw`, `.wave`, `.L<NN>`), beside the VCFs of each graph type that has gref paths: `<outName>.gref.vcf.gz` beside the clip graph's `<outName>.vcf.gz`, and `<outName>.full.gref.vcf.gz` and `<outName>.d2.gref.vcf.gz` beside the others. |
+| `<outName>.gref.gref-segs.tsv.gz` | Where every synthetic fragment came from (see below). There is one table, for the graph the paths were computed on. A clipped graph's pieces are subranges of its fragments. |
 
-The gref graph adds paths only, no nodes or edges, so it is topologically identical to the base graph and gets no topology indexes of its own. Use the base graph's `<outName>.snarls`, `.dist` and `.hapl` with `gref.gbz`. `.gref.snarls` and `.gref.hapl` are not produced.
+Up to v4.0.0, `--gref` took one graph type, `clip` by default, and wrote a gref copy of that graph (`<outName>.gref.gbz`, `.gref.gfa.gz`, `.gref.hapl`) beside the graph without them, and a `.gref.vcf.gz` of all the sites of the gref paths.
+
+A `.gref` VCF is deconstructed against `gref_<reference>` and keeps the sites on the fragments. The sites on the copies of the reference contigs are the reference's VCF's, record for record, so the two VCFs together are the whole graph, except for the fragments `vg` could not trace back to a reference contig. It names those after the sample they came from (`gref_<sample>`, with `.` for `ref_contig` in the segment table below), and their sites are in neither VCF. The two VCFs have the same samples, so to get them in one file, concatenate them:
+
+```
+bcftools concat pg.vcf.gz pg.gref.vcf.gz -Oz -o pg.all.vcf.gz
+```
+
+Each fragment contig in the `.gref` header has the length the fragment has in the graph the paths were computed on, which is also its length in the FASTA that normalizes the `.gref` VCFs. With `--vgFull`, `--vgClip` or `--vgFilter`, the lengths and the FASTA both come from the graphs of the `--gref` type. They are the whole lengths if those are the graphs the paths were computed on, and otherwise the most of each fragment that is left in them.
 
 The segment table maps a gref coordinate back onto an assembly one. Tab-separated, one row per fragment, with a header naming the columns; the first six are a valid BED6.
 
@@ -565,17 +497,17 @@ SAMP2#0#chr1   200          700        gref_REF#0#chr1_1_alt   1     +      REF#
 
 Two things to know before joining this table to the VCF. `gref_contig` is a full path name while the VCF's CHROM is the bare contig, so strip the `gref_<SAMPLE>#<HAP>#` prefix to match them. And most fragments have no VCF contig at all: a fragment with no variation among the samples produces no record, and so no `##contig` line. The VCF's gref contigs are a subset of this table's, not the same set.
 
-The gref VCF holds two coordinate systems, and the same sample sequence appears in both: as an ALT allele at a reference-contig site, and as the reference for a gref contig's own records. `RC`/`RS`/`RD` join them, giving the reference-contig site that contains a gref-contig record. `RC=chr22 RS=15470047` on a `chr22_2_alt` record means that fragment sits in the site called at `chr22:15470047`. `RS` is that site's position, not the fragment's own extent, so it can fall before the fragment's `ref_start` in the segment table. The tags survive `vcfbub` and `vcfwave` (`INFO/AT` does not), but the record they name may not be in the file. `vcfbub` may have dropped it, the containing site being the larger one and `--vcfbub` popping sites above its length limit; and a site that only the reference and its own gref copy span has no variant to report, so it never had a record to drop. The tags still give its position either way.
+The two VCFs are two coordinate systems, and the same sample sequence appears in both: as an ALT allele at a site of the reference's VCF, and as the reference for a fragment's own records in the `.gref` VCF. `RC`/`RS`/`RD` join them, giving the reference-contig site that contains a fragment's record. `RC=chr22 RS=15470047` on a `chr22_2_alt` record means that fragment sits in the site called at `chr22:15470047`. `RS` is that site's position, not the fragment's own extent, so it can fall before the fragment's `ref_start` in the segment table. The tags survive `vcfbub` and `vcfwave` (`INFO/AT` does not), but the record they name may not be in the reference's VCF. `vcfbub` may have dropped it, the containing site being the larger one and `--vcfbub` popping sites above its length limit; and a site with no variant among the samples has no record to drop. The tags still give its position either way.
 
-Do not pool reference-contig and gref-contig records when computing allele frequencies or site counts, or that sequence is counted twice. In `.wave.vcf.gz`, match `RS` with a tolerance: realignment can shift the reference-contig record a few bases from where `RS` points.
+So when computing allele frequencies or site counts, do not pool the two VCFs' records, or those of a VCF concatenated from them: that sequence would be counted twice. With `.wave.vcf.gz`, match `RS` with a tolerance: realignment can shift the reference-contig record a few bases from where `RS` points.
 
-`vg` counts `LV` within each reference contig rather than as absolute depth in the snarl tree, so gref-contig sites reach `LV=0` and the whole VCF goes through a single `vcfbub --max-level 0` pass.
+`vg` counts `LV` within each reference contig rather than as absolute depth in the snarl tree, so a fragment's own top-level sites are at `LV=0`, and `vcfbub --max-level 0` keeps the same ones in the `.gref.vcf.gz` that it would keep in a VCF of the whole graph.
 
 ### Realigning Tandem Repeats (`--pgrealign`)
 
-**Experimental.** [pgrealign](https://github.com/benedictpaten/pgrealign) realigns chosen regions of a graph, by default its tandem repeats. For each region, between two snarl boundary nodes of the reference, it aligns the alleles that the paths spell there to one another (a star alignment around the reference's allele, with abPOA, so that each allele's alignment to the reference is its optimal one; or, where the reference does not span the region, around the allele closest to the others) and replaces the region's nodes with a graph built from that alignment. Every path spells the same sequence afterwards: only how the paths share nodes inside the realigned regions changes.
+**Experimental.** [pgrealign](https://github.com/benedictpaten/pgrealign) realigns chosen regions of a graph, by default its tandem repeats. For each region, between two snarl boundary nodes of the reference, it aligns the alleles that the paths spell there to one another and replaces the region's nodes with a graph built from that alignment. Every path spells the same sequence afterwards: only how the paths share nodes inside the realigned regions changes.
 
-`--pgrealign` runs it on each chromosome graph that `cactus-align` wrote, before the join's full phase normalizes it (GFAffix, path normalization), so the full, clip and filter graphs, and everything built from them, carry the realignment. pgrealign works on the GFA that the GFAffix step reads, so it adds no conversion of its own to the full phase.
+`--pgrealign` runs it on each chromosome graph that `cactus-align` wrote, before the join's full phase normalizes it, so the full, clip and filter graphs, and everything built from them, carry the realignment.
 
 ```
 cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 --vcf --giraffe --pgrealign
@@ -583,15 +515,15 @@ cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 -
 
 The regions come from targets on the first `--reference`:
 
-* `--pgrealign` alone finds each chromosome's tandem repeats on its reference path, with `pgrealign catalog`: pgrealign's trfind for repeats with periods of 7 bp or more, and for the shorter ones strf, pgrealign's reimplementation of the part of TRF (Tandem Repeats Finder) that RepeatMasker 4.1 uses to find its Simple_repeat records. That is how pgrealign's own CHM13 catalogue was built, from RepeatMasker's annotation in place of strf: on CHM13 chr20, this finds 98% of that catalogue's entries and writes 1.9 times as many, as RepeatMasker also filters TRF's repeats in ways `catalog` does not.
+* `--pgrealign` alone finds each chromosome's tandem repeats on its reference path, with `pgrealign catalog`.
 * `--pgrealign <BED>` takes the targets from a BED instead. Its contigs are named as the contig field of the reference's path names (`chr1` for `CHM13#0#chr1`), as in pgrealign's CHM13 v2.0 catalogue, [catalogs/chm13v2.0_tr.bed.gz](https://github.com/benedictpaten/pgrealign/tree/main/catalogs).
 
 It writes two kinds of report to `<outName>.stats/`:
 
 | File | Contents |
 | --- | --- |
-| `pgrealign-stats.tsv` | One row per chromosome: the targets, the regions of each status that pgrealign's `regions` and `extract` stages gave, the regions it realigned and those it did not (too large for realign's limits, or with an allele unrelated to the others), the nodes it replaced, and the graph's length before and after. |
-| `pgrealign.<chrom>.tar.gz` | pgrealign's own outputs for the chromosome: the catalogue, `regions.tsv.gz`, the extracted alleles (`extract/packages.jsonl.gz`), the alignments (`msas.jsonl.gz`), each with its manifest, and a `summary.json` of every stage. With `pgrealignQC="1"`, also `qc.tsv`, how well each alignment agrees with optimal pairwise alignments, beside the original graph's. |
+| `pgrealign-stats.tsv` | One row per chromosome: the targets, the regions it realigned and those it did not, the nodes it replaced, and the graph's length before and after. |
+| `pgrealign.<chrom>.tar.gz` | pgrealign's own outputs for the chromosome, with a `summary.json` of every stage. |
 
 These `<graphmap_join>` config attributes pass options to the pgrealign stages:
 
@@ -600,17 +532,40 @@ These `<graphmap_join>` config attributes pass options to the pgrealign stages:
 | `pgrealignCatalogOptions` | `--strf strf` | Options to `pgrealign catalog`, when no BED is given. `--trf <binary>` in place of `--strf strf` runs a TRF binary instead. |
 | `pgrealignRegionsOptions` | | Options to `pgrealign regions`, such as `--pad` and `--max-span`. |
 | `pgrealignExtractOptions` | | Options to `pgrealign extract`, such as `--max-internal-bp`. |
-| `pgrealignRealignOptions` | | Options to `pgrealign realign`, such as `--max-cells`, `--max-work`, `--min-share`, `--centre` and `--max-excess`. Its limits are sizes of the alignment, as a window and a band are for cactus's own alignments, never sizes of the machine: `--max-cells` (450 million) is the largest alignment run unbanded, and 7 times as many cells the largest alignment of any kind; `--max-work` (2 × 10^11) bounds the cells of a region's alignments in all. A region too big for them is left as it is (`too_big`), and realign has no time limit, so the realigned graph depends only on the input and the config: on any machine or batch system, and with any memory, the same regions are realigned the same way. The memory and time realign needs follow from them. Its `-j` and `--max-memory` come from the job's cores (`--indexCores`) and memory, and a job with too little memory for the largest region `realign --plan` admits starts again with enough: for human graphs, jobs of up to 140 GiB. A run that cannot have that stops, naming the region and the options, rather than realign less; a smaller `--max-cells` needs less, and changes the result. Each chromosome's skipped regions are counted in a warning. |
-| `pgrealignVerify` | `1` | Check that every path of the realigned graph spells what it did before, failing the job if not. It compares the full phase's graph, once GFAffix has run and it is back in vg's format, with the graph `cactus-align` wrote. |
-| `pgrealignQC` | `0` | Run `pgrealign qc` on each chromosome. It can take longer than the realignment. |
+| `pgrealignRealignOptions` | | Options to `pgrealign realign`, such as `--max-cells`, `--max-work`, `--min-share`, `--centre` and `--max-excess`. |
+| `pgrealignVerify` | `1` | Check that every path of the realigned graph spells what it did before, failing the job if not. |
+| `pgrealignQC` | `0` | Run `pgrealign qc` on each chromosome, adding a `qc.tsv` to its outputs. It can take longer than the realignment. |
 
 Things to know:
 
 * Only a reference contig that has one whole path in a chromosome graph is realigned. A graph without one, such as an unplaced bin, passes through unchanged.
-* A region is left as it is when one of its alleles is unrelated to the others or reversed against them, as at an inversion or a non-homologous structural variant: pgrealign's `not_homologous` (an allele sharing less than `--min-share`, 0.5, of its 15-mers with the region's central allele, usually the reference's) and `complex` (an inversion) statuses. Aligned forward, such an allele would be threaded through the others by chance matches, each a variant of its own. On the HPRC CHM13 graph this is 0.25% of the realigned regions, at loci such as chrX's MAGEA and MAGED4B.
-* Clipping can come out slightly differently, as it judges sequence aligned by the nodes it shares with the minigraph paths, which realignment changes. On the yeast test data, each genome's clipped sequence moved by at most 0.2% of its input, in both directions.
-* pgrealign runs the `pgrealign`, `abpoa`, `trfind` and `strf` commands. Cactus's `make` builds the last three from its submodules, and `pip install` installs pgrealign from its own, as do the Docker image and the binary release.
+* A region is left as it is when it is too big for realign's limits (`--max-cells` and `--max-work`), or when one of its alleles is unrelated to the others or reversed against them, as at an inversion or a non-homologous structural variant. Each chromosome's skipped regions are counted in a warning.
+* realign's limits are sizes of the alignment, not of the machine, so the same regions are realigned the same way whatever the machine and its memory. Each chromosome's alignments run in a job of their own, which asks for the memory, cores and time that pgrealign's plan of them gives: memory for twice its largest region (up to about 125 GiB for human graphs), or as much of that as `--maxMemory` allows, and as many of `--indexCores` as its regions keep busy within it. The run stops if `--maxMemory` does not allow for the largest region.
+* Clipping can come out slightly differently, as it judges sequence aligned by the nodes it shares with the minigraph paths, which realignment changes.
 * It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options, and it has not been tried with `--collapse`.
+
+### Realigning Centromeres (`--centrolign`)
+
+**Experimental.** [centrolign](https://github.com/jeizenga/centrolign) aligns megabase-scale tandem arrays, such as the active α-satellite arrays of centromeres, which Minigraph-Cactus leaves largely unaligned. `--centrolign` runs it on each chromosome graph that `cactus-align` wrote, before the join's full phase: [pgrealign](https://github.com/benedictpaten/pgrealign) finds each haplotype's copy of an array, centrolign aligns the copies, in groups of similar haplotypes, and the array's nodes are replaced with the graphs centrolign made. Every path spells the same sequence afterwards.
+
+```
+cactus-pangenome ./js ./seqfile.txt --outDir pg --outName pg --reference CHM13 --centrolign
+```
+
+The arrays are intervals on the first `--reference`:
+
+* `--centrolign` alone finds the tandem arrays of each chromosome that its graph leaves unaligned: those whose haplotypes go around the reference on sequence that no other haplotype has.
+* `--centrolign <BED>` takes the intervals from a BED instead. Its contigs are named as the contig field of the reference's path names (`chr12` for `CHM13#0#chr12`).
+
+Things to know:
+
+* The realigned haplotypes, other than the reference, are in the full graph only: clipping removes them from the clip and filter graphs.
+* With `--pgrealign` too, pgrealign runs first and leaves the `--centrolign` intervals to centrolign.
+* Each array is realigned in a region of its own. Where two arrays' regions would overlap, or a haplotype goes straight from one into the other, only one of them is realigned: the one where the graph leaves the most haplotype sequence unaligned. With a BED, it is the one with the higher score in the BED's fifth column, or the longer one when an interval has no score. The others are listed in the chromosome's `summary.json`.
+* `--centrolignMaxGroup N` sets the most haplotypes of an array that are aligned together, in one centrolign job (default 128; 0 for no limit). Haplotypes in different groups are not aligned to each other, so larger groups align more of the array, but a job's time and memory grow with its group.
+* `<outName>.stats/` gets a `centrolign-stats.tsv`, with one row per chromosome, and a `centrolign.<chrom>.tar.gz` of each chromosome's reports.
+* Its parameters are the `centrolign` attributes of `<graphmap_join>` in the [config](../src/cactus/cactus_progressive_config.xml), which describes each.
+* It cannot be combined with the `--vgFull`/`--vgClip`/`--vgFilter` bypass options.
 
 ### Haplotype Sampling Instead of Filtering (NEW)
 
@@ -640,6 +595,7 @@ Further reading:
 * `stats/`: Tables describing the graph and a complete accounting of input sequence that did *not* make it in. See [Statistics and Clipping Reports](#statistics-and-clipping-reports).
 * `og`: [odgi](https://github.com/pangenome/odgi)'s native format, can be read and written by `odgi`. Very useful for [visualization](#visualization).
 * `snarl-stats.tsv.gz`: Table with one row per snarl (bubble) in the graph, sorted in decreasing order of the distance they span on the (first) reference sample.  See the table header for a description of each column, and note that snarls can be nested in eachother.  This table is produced with the `--snarlStats` option.  
+
 #### Validating the Output
 
 `--validate` checks each chromosome alignment against the sequence that went into it -- see [Validating the Output](./progressive.md#validating-the-output).  `cactus-validate` recognises a pangenome from the HAL itself, so it needs no extra options, but checking the merged `<outName>.full.hal` against your original seqfile needs `--allowMissing`: contigs that were not binned to a reference chromosome are left out of the alignment, and `_MINIGRAPH_` is removed from the merged HAL.
@@ -745,7 +701,8 @@ means it is a fragment of a longer input contig.
 `refgaps.bed.gz` is different in kind: the reference is never clipped, so it loses nothing. These
 are instead regions of the reference that **no other assembly aligns to** (runs of at least
 `refGapMinLength`, 10kb by default). This sequence is present in the graph and is never counted as
-clipped.
+clipped. They are measured on the clipped graph (or the full graph if there is no clip phase), never
+the `--filter` graph, where reference covered only by rare alleles would look unaligned.
 
 ##### `<outName>.WARNING`
 
@@ -776,7 +733,7 @@ If you want to revert to the previous logic of only the `vg giraffe`-specific fi
 
 ## Patching Assemblies (cactus-panpatch)
 
-[panpatch](https://github.com/glennhickey/panpatch) uses a pangenome graph to patch an assembly into telomere-to-telomere chromosomes — filling N-gaps, scaffolding contigs, and (with `--requireTelomeres`) completing telomeres. `cactus-panpatch` is a Toil workflow that builds the required graphs and runs `panpatch` all in a single script and, with the `--batch` option, can process many samples at once.
+[panpatch](https://github.com/glennhickey/panpatch) uses a pangenome graph to patch an assembly into telomere-to-telomere chromosomes — filling N-gaps, scaffolding contigs, completing telomeres (with panpatch's `-T`, a contig that cannot be given a telomere at both ends reverts to its input) and, given [BEDs of suspected assembly errors](#assembly-error-beds), replacing those regions with donor sequence. `cactus-panpatch` is a Toil workflow that builds the required graphs and runs `panpatch` all in a single script and, with the `--batch` option, can process many samples at once.
 
 `cactus-panpatch` takes a seqfile listing assemblies of the same sample.  The target (to be patched) assembly comes first, with donor assemblies following in priority order.  For example:
 
@@ -794,6 +751,21 @@ By default patching is reference-free: because Minigraph-Cactus references must 
 
 If the target assembly is not chromosome scale (you want the patching to scaffold across its contigs), you can include a chromosome-scale reference genome (ex hs1) as the first line of the seqfile, and then flag it as a reference using the `--reference` option (it must be haploid).
 
+The main options are below. The `cactus-pangenome` construction options (`--mgCores`, `--mapCores`, `--consCores`, `--refContigs` etc.) are accepted too, except `--noSplit`, `--inGFA`, `--inGAF` and `--remap`.
+
+* `--sample`: the sample to patch followed by its donors in priority order, by sample name (default: every non-reference sample in the seqfile, in seqfile order).
+* `--outName`: the name of the output files (default: the name of the sample being patched).
+* `--excludeBed`: panpatch's `-b`, BED regions of the target to leave untouched.
+* `--panpatchOptions`: any other [panpatch option](https://github.com/glennhickey/panpatch#options), as one quoted string, ex `--panpatchOptions "-T --min-cover 0.9"` (`-T` requires a telomere at both ends).
+* `--assemblyErrorBeds`, `--maxTargetErrorTandem`: BEDs of suspected assembly errors, and how much of a target interval may be tandem repeat before it is ignored (see [below](#assembly-error-beds)).
+* `--keepGraphs`, `--fromGraphs`: keep the chromosome graphs, and patch them again later without rebuilding them (see [below](#re-running-on-kept-graphs)).
+* `--keepPangenome`: keep the intermediate `cactus-pangenome` output in `<outDir>/<name>.cactus-scratch/`, which is otherwise deleted once the run has succeeded.
+* `--indexMemory`, `--halExportMemory`: an upper bound on the memory of the per-chromosome vg and panpatch jobs, and a lower bound (default 24Gi) on that of the per-chromosome `hal2vg` jobs.
+
+panpatch never swaps rDNA: it carries the human rDNA unit (KY962518.1) built in, as rDNA copies are too alike for any k-mer check to verify a swap. `--panpatchOptions --patch-rdna` turns this off; it has no effect on genomes without human rDNA.
+
+Filling an `N` gap is judged differently from swapping sequence. A gap's length is only a placeholder, so a fill that replaces mostly `N` is held to panpatch's `--max-graft-size-change` only when it makes the contig shorter, however much longer it makes it. A fill may also remove sequence: where the assembly has the same sequence on both sides of a gap, a donor spanning the gap has it once, and its fill keeps one copy (panpatch `--dedup-recovery`; see [Duplicates either side of a gap](https://github.com/glennhickey/panpatch#duplicates-either-side-of-a-gap)). Otherwise, a fill that also replaces real sequence beside the gap may not fall short of that sequence by more than `--max-swap-size-change` (10 kb), as a swap may not change its length by more.
+
 ### Patching many samples
 
 `--batch` patches many samples in one workflow; the argument is a chromfile with one `<name> <seqfile>` line per sample (as with `cactus-align --batch`), and works with or without `--reference`:
@@ -806,13 +778,17 @@ PAN027   PAN027.seqfile.txt
 cactus-panpatch ./js chromfile.txt --outDir patched --batch
 ```
 
-Each sample writes its own patched FASTA(s), `<name>.bed`, and per-patch report `<name>.tsv` into `--outDir`. Across all samples, a single `panpatch-summary.tsv` rolls those reports up: one row per sample with accepted patches by category (`gap_fill`, `scaffold`, `telomere`, and the error-BED `bed_gap` subset), telomere-to-telomere output contigs, and a `TOTAL` row.
+Each sample writes its own patched FASTA(s), `<name>.bed`, and per-patch report `<name>.tsv` into `--outDir` (reference-free, there is one of each per haplotype: `<name>.hap1.fa.gz`, `<name>.hap1.bed`, `<name>.hap1.tsv`, ...). Each FASTA is bgzipped, with `samtools faidx` indexes beside it (`.fa.gz.fai` and `.fa.gz.gzi`). The report is [panpatch's](https://github.com/glennhickey/panpatch#the-report), with a `gap_origin` column added (see [below](#assembly-error-beds)). Across all samples, a single `panpatch-summary.tsv` rolls those reports up: one row per run (a sample, or one haplotype of it when reference-free) with its input contigs and output records, the telomere-to-telomere contigs (a telomere at both ends and no `N` gap) before and after patching (`input_t2t`, `t2t`), accepted patches by category (`gap_fill`, `scaffold`, `telomere`, and `bed_gap`, the gap fills and telomere patches over error-BED intervals), the `rejected` candidates, and a `TOTAL` row.
 
-The `t2t_contigs` / `contigs_analyzed` columns, and the `#Contig` lines at the end of each `<name>.tsv`, describe the assembly that was actually written: one line per output record, with its telomere cap status measured on the final sequence after any error-BED regions were reverted. (You can reproduce them for any assembly with `panpatch --telomere-report <assembly.fa[.gz]>`.)
+Every record of a patched assembly that is one input contig keeps that contig's name (as cactus reads it from the FASTA header), patched or not, so a reference-free output is named exactly like its input; a reference-based patched chromosome is `<chrom>_hap_<N>`. The report and the bed name the assemblies as the seqfile does (`SAMPLE#HAP#CONTIG`). Every input contig is checked to reach the output (as a record of its own, part of a patched record, or taken over by an accepted patch): if one would not, the run fails rather than silently drop it.
 
-### Masking assembly errors
+Reference-free, each chromosome graph holds one of the target's contigs, and the target's smaller contigs are binned together (`chrOther`), so a gap fill in a chromosome cannot see a small contig that already holds the sequence it puts in: an assembler often leaves the contents of a gap it could not close as a contig of its own. cactus-panpatch therefore gives each chromosome's panpatch the target's contigs outside the chromosome graphs ([`--other-contigs`](https://github.com/glennhickey/panpatch#a-contig-the-patch-takes-in)). A gap fill that takes one of them in whole is kept, and the contig is moved: its own record is left out of the output, and a `moved` report row names it and the record that now holds it. A gap fill that would put in only part of one is not made. To keep the gap and the contig instead, pass `--panpatchOptions "--contained-contigs reject"`. On the HPRC pilot this moved 4 contigs of 274–618 kb, and turned down 3 partial fills on chr14.
 
-If you have BED files of *suspected assembly errors* — for the target, for donors, or for any subset of them — `--assemblyErrorBeds` will steer patching away from them. The argument is a manifest with one `<seqfile-event-name> <bed-path>` line per assembly (a subset is fine); the event name is the assembly's first-column name in the seqfile (e.g. `PAN028-verkko#1`), so a single manifest covers every sample in a `--batch`:
+The `t2t` columns, and the `#Contig` lines at the end of each `<name>.tsv`, describe the assembly that was actually written: one line per output record, with its telomere status and the `N` gaps left in it (`gaps=`), measured on the final sequence. (You can reproduce them for any assembly with `panpatch --telomere-report <assembly.fa[.gz]>`.)
+
+### Assembly error BEDs
+
+If you have BED files of *suspected assembly errors* — for the target, for donors, or for any subset of them — `--assemblyErrorBeds` will use them to guide the patching. The argument is a manifest with one `<seqfile-event-name> <bed-path>` line per assembly (a subset is fine); the event name is the assembly's first-column name in the seqfile (e.g. `PAN028-verkko#1`), so a single manifest covers every sample in a `--batch`:
 
 ```
 PAN028-verkko#1   errors/PAN028.hap1.bed     # <- target haplotype 1
@@ -822,21 +798,48 @@ PAN028-hifiasm#2  errors/hifiasm.hap2.bed     # <- a donor
 cactus-panpatch ./js chromfile.txt --outDir patched --batch --assemblyErrorBeds manifest.txt
 ```
 
-Each interval is treated almost like a run of `N`s:
+The assemblies are not changed: the graphs are built from them as they are, and the intervals are passed to `panpatch --error-bed` (see [Error regions](https://github.com/glennhickey/panpatch#error-regions) in panpatch's README):
 
-* In a **donor**, the region is never used to patch — its sequence is kept out of every output.
-* In the **target**, the region is patched (replaced with a donor) when a donor spans it, exactly as a gap would be; when it *can't* be patched it is left as the **original sequence** (never `N`, so the result is non-destructive).
+* In a **donor**, a flagged interval is never used to patch — its sequence is kept out of every patch.
+* In the **target**, a flagged interval is replaced with donor sequence where a donor can be threaded across it, and otherwise left as it is.
 
-BED contig names are the assembly's own fasta-header first token, with coordinates 0-based half-open in that assembly's frame. This is distinct from `--excludeBed`, which protects a region of the target from being touched at all and is given in graph path-name coordinates.
+Because the flagged sequence is still aligned, a donor that agrees with the target there shares its nodes in the graph, and a patch changes the target only where the donor differs. A donor that is identical across a flagged interval is reported as rejected, with reason `nothing to patch`. A replacement is checked like any other patch.
 
-Because a masked target error looks like a gap, the per-patch report distinguishes the two with a `gap_origin` column: `bed-gap` for a fill over an error interval, `N-gap` for a genuine pre-existing `N` gap (`.` for non-gap patches). This column is always present in the report — without `--assemblyErrorBeds` every gap-fill is simply an `N-gap`. The reference is never masked.
+**Without error BEDs**, panpatch has nothing to tell an error in a donor's assembly from a real difference between the assemblies: it has neither reads nor annotation. On the 18-sample HPRC pilot (TTT targets, hprc-r2 donors of the same samples), run without them, it filled 12 more `N` gaps, and the reads contradicted 7 of them; the donors' QC flags kept all 12 out.
 
-One thing to watch out for: **error intervals at contig tips interact with telomere patching.** Error BEDs frequently flag the first or last interval of a contig, and masking one takes that contig's telomere with it — so panpatch sees a capless end and may complete it from a donor even where the original tip was fine. The result is still non-destructive (an end that cannot be completed reverts to the original sequence), and the flagged sequence is genuinely replaced rather than merely extended, so the end still carries a telomere. But it is now the donor's telomere, which is a real change to the assembly. If you are measuring whether patching improved telomere completeness, compare against the **unmasked** assembly: measured against the masked input, the masking's own effect shows up as an improvement.
+**Contig ends need no special handling in the BEDs.** Nearly every contig end is flagged, mostly because read coverage falls off there, and such a flag often runs far in. panpatch treats it like any other flag. A donor's flagged end goes into no patch, so no telomere patch takes it. A target's flagged end is replaced only by a patch whose flanks can anchor it, and a telomere array cannot: cactus aligns every haplotype's array at an end to one synthetic telomere, so the arrays share nodes, but a tandem repeat pins no position. Half of the 10 kb beside each end of a swap must be unique sequence (panpatch `--min-graft-complexity` and `--graft-complexity-window`), so a swap of the subtelomere needs unique sequence between it and the telomere. On the HPRC pilot, each telomere patch that brought in donor sequence took a donor end its own QC had flagged, and the reads bore the flags out; and 30 swaps of flagged subtelomere at contig ends were anchored on their outer side only by the telomere, of which the reads contradicted 10. panpatch `--error-bed-end-margin N` restores an exemption for flags within N bp of a contig end: ignored on the target, and on a donor by a telomere patch from that end. Telomere patching itself is kept small: a telomere patch may replace at most 20 kb of the target's end (panpatch `-M`), may graft only the donor's telomere array, never more than 2 kb of donor subtelomere nor 2 kb more than it replaces (panpatch `--max-subtelomere-graft`), may not take off more than 1 kb more telomere repeat than it brings in (panpatch `--max-telomere-loss`), and must bring in at least 500 bp of donor sequence (panpatch `--min-telomere-graft`). Telomeres are poorly represented in reads, so read-based QC can rarely vouch for more than that.
+
+**Very long target intervals are ignored.** A target interval longer than 1 Mb, after joining intervals that touch or overlap, is not used (panpatch `--error-bed-max-len`). A QC call that long only says that something is wrong somewhere in it, and a swap that size cannot be verified: a donor of the same haplotype passes every check while it changes bases scattered over megabases. In the HPRC pilot's QC consensus, one error-class interval ran 34.9 Mb, though two tools agreed on only 8 kb of it; a donor then replaced 23.4 Mb of it while differing at 145 bases. A donor's intervals are kept, however long.
+
+**Target intervals in tandem repeats are ignored.** A target interval more than half of which is tandem repeat or `N`, after joining intervals that touch or overlap, is not used (`--maxTargetErrorTandem`, default 0.5; 1 turns this off). cactus-panpatch finds the tandem repeats in the target's own sequence with [FasTAN](https://github.com/thegenemyers/FASTAN), which comes with Cactus, so no satellite annotation is needed. In a satellite array or another tandem repeat, a donor is no more reliable than the target, and none of panpatch's checks can verify a swap: k-mer recovery and flank anchoring pass a copy of any array of the same family. An interval that is mostly `N` flags the gap itself, which is filled (or not) as a gap either way. On the 18-sample HPRC pilot, patching with the error BEDs left unfiltered made exactly the patches that BEDs filtered with a satellite annotation did. The swaps it kept out were in HSat3 on the acrocentric short arms, in alpha and beta satellite next to centromeres, or beside an `N` gap, on intervals 61-90% tandem repeat or `N`; no interval under a swap it kept was over 38%. rDNA, whose unit is too long a period for FasTAN, is left to panpatch, which never swaps it (see above). A donor's intervals are all kept.
+
+BED contig names are the assembly's own fasta-header first token, with coordinates 0-based half-open in that assembly's frame. An event in the manifest that matches no target or donor in any seqfile is an error (the reference is never patched, so it cannot have a BED). This is distinct from `--excludeBed`, which protects a region of the target from being touched at all and is given in graph path-name coordinates.
+
+In the per-patch report, panpatch gives a replaced error interval and a filled `N` gap the same type, `gap-fill`. The `gap_origin` column tells them apart: `bed-gap` for a gap fill, or a telomere patch, whose replaced span overlaps one of the target's error intervals (other than one over 1 Mb, which panpatch ignores, one ignored as tandem repeat, or, with panpatch `--error-bed-end-margin`, a contig-end flag), `N-gap` for any other gap fill, and `.` for every other row. This column is always present in the report — without `--assemblyErrorBeds` every gap-fill is simply an `N-gap`.
+
+The two kinds of interval work differently, so the target's and the donors' BEDs should be filtered differently. A target interval gets replaced, while a donor interval simply can't be used:
+
+* **Target: flag only what you are confident is an error.** Every flagged target interval that a donor can be threaded across, and that differs from it at 300 or more bases within some 2 kb (panpatch `--min-swap-change` and `--swap-change-window`), is swapped for donor sequence, if the swap passes panpatch's other checks. A donor that differs less only exchanges a few short stretches, and on the HPRC pilot the reads backed the target at as many of these as the donor. A loose target BED therefore turns into many swaps, and these add new QC flags (elsewhere as well as on the swaps) about as fast as they remove old ones. For HPRC assemblies, keep what both read types flag: the stretches where a call from the HiFi reads (e.g. Flagger or NucFlag on HiFi) overlaps a call from the ONT reads (e.g. Flagger on ONT). Two tools on the same reads are not independent, as they see the same alignments, while an error that both read types show is unlikely to be an artifact of either. On the HPRC pilot, this kept 375 Mb of the 861 Mb that two or more tools flagged, and gave the same patched assemblies: every swap made had calls from both read types. There is no need to filter out satellite: intervals in tandem repeats are ignored (see above).
+* **Donors: flag everything any tool flags.** A flagged donor region is never used: a patch that would need it is not made, and for a telomere patch the report says why (*donor's run to its telomere crosses one of its --error-bed intervals*). Flagging too much of a donor can only cost a patch, but flagging too little can carry that donor's error into the output.
+
+**Short donor contigs are passed over.** panpatch makes no patch from a donor contig, or the piece of one that a chromosome graph holds, shorter than a fifth of the target contig it would patch (panpatch `--min-donor-fraction`; 0 turns it off). A contig that short has too little sequence around the patch to show where it belongs, and in sequence that several chromosomes share, it can be aligned to the wrong one. On the HPRC pilot, the one swap from such a donor (a 6 Mb unplaced contig, on a 47 Mb chr21 contig) put chr13 short-arm sequence on chr21.
+
+### Re-running on kept graphs
+
+Building the graphs is nearly all of the compute; panpatch itself takes minutes. With `--keepGraphs`, the chromosome graphs panpatch ran on are kept in `<outDir>/<name>.chroms/`. A later run with `--fromGraphs <DIR>`, where `<DIR>` is that run's `--outDir`, patches those graphs instead of building them, and writes to an `--outDir` of its own (not `<DIR>`, whose outputs it would otherwise overwrite):
+
+```
+cactus-panpatch ./js chromfile.txt --outDir patched --batch --keepGraphs
+cactus-panpatch ./js chromfile.txt --outDir patched-strict --batch --fromGraphs patched \
+    --assemblyErrorBeds other-manifest.txt
+```
+
+The graphs do not depend on `--assemblyErrorBeds`, `--excludeBed` or any panpatch option, so this is the way to compare BEDs or tune panpatch's parameters. Give the same seqfile or chromfile (and `--reference`, `--sample` and `--outName`, if used) as the run that built the graphs. `<DIR>` must be a local directory, and `--fromGraphs` cannot be combined with `--keepGraphs` or `--keepPangenome`.
 
 ### Cluster example
 
 ```
-cactus-panpatch ./js chromfile.txt --outDir patched --batch --requireTelomeres \
+cactus-panpatch ./js chromfile.txt --outDir patched --batch --assemblyErrorBeds manifest.txt \
     --batchSystem slurm --maxMemory 1.5T --retryCount 10 \
     --consCores 16 --mgCores 32 --mapCores 16
 ```
@@ -1087,15 +1090,7 @@ total 72M
 2.1M chrII.raw.vg  4.4M chrIV.raw.vg   1.6M chrV.raw.vg   2.4M chrVII.raw.vg  1.7M chrX.raw.vg     3.1M chrXII.raw.vg  2.4M chrXIV.raw.vg   2.5M chrXVI.raw.vg
 ```
 
-`hal2vg` works out where the pinch blocks whose members disagree on a base divide, and makes those
-nodes as it builds the graph.  Older versions of `hal2vg` split those blocks in the pinch graph
-itself, which needed much more memory on large alignments.  The graph is the same up to node IDs and
-the orientation some nodes are stored in, except that the `.raw.vg` can have a few more nodes, where
-the old conversion would have merged two into one.  `cactus-graphmap-join` removes those when it
-unchops the graph after normalizing it with GFAffix.  To use the old conversion, add
-`--legacyConversion` to `hal2vgOptions` in the `<hal2vg>` section of the
-[cactus config](../src/cactus/cactus_progressive_config.xml), and Cactus will ask for 30 times the
-HAL's size in memory for each `hal2vg` job, rather than 10.
+`hal2vg` uses a conversion that needs about half the memory of the one in older versions.  To use the old one, add `--legacyConversion` to `hal2vgOptions` in the `<hal2vg>` section of the [cactus config](../src/cactus/cactus_progressive_config.xml).
 
 ### Yeast: Joining the Chromosome Alignments
 
@@ -1377,7 +1372,6 @@ cactus-align --batch ${MYJOBSTORE} ./chromfile.txt ${MYBUCKET}/align-hprc-${VERS
 Important:
 * we use `--filter 9` and `--giraffe` to make giraffe indexes on the subgraph covered by at least 9/90 haplotypes (filter does not apply to the reference).
 * we use `--reference GRCh38 CHM13v2` to specify an additional reference. In this case `CHM13v2` will still be clipped (but not filtered), and it will be treated as a reference path in vg (and therefore easier to query).  You can add `--vcfReference GRCh38 CHM13v2` to make a VCF based on CHM13 too.
-* we use `--indexCores 63` to allow indexing and hal merging to be done in parallel, which can save quite a bit of time. 
 
 ```
 cactus-graphmap-join ${MYJOBSTORE} --vg $(for j in $(for i in `seq 22`; do echo chr$i; done ; \

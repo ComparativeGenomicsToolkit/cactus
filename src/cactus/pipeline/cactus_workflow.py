@@ -9,18 +9,19 @@
 
 import os
 import copy
+import shutil
 import sys
-from toil.lib.bioio import system
-from toil.lib.bioio import getLogLevelString
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.conversions import bytes2human
 from sonLib.nxnewick import NXNewick
 from cactus.shared.common import makeURL
-from cactus.shared.common import cactus_call
+from cactus.shared.common import cactus_call, fasta_raw_size
+from cactus.shared.common import system, getLogLevelString
 from cactus.shared.configWrapper import ConfigWrapper
 from cactus.shared.common import findRequiredNode, getOptionalAttrib
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+from cactus.paf.paf import multifurcation_pair_secondaries
 
 ############################################################
 ############################################################
@@ -71,6 +72,22 @@ def bar_base_aligner(tree, ancestor_event, config_node, name=None):
             return deep_aligner
     return base_aligner
 
+def pecan_repeat_mask(tree, ancestor_event, config_node, name=None):
+    """ The <pecan repeatMaskMatrixBiggerThanThis> bar uses for this ancestor: <pecan
+    shallowRepeatMaskMatrixBiggerThanThis> when its ingroups are less than <pecan shallowRepeatMaskDivergence>
+    apart, else None, to leave the config's own. """
+    pecan_node = findRequiredNode(config_node, 'bar').find('pecan')
+    shallow_divergence = getOptionalAttrib(pecan_node, 'shallowRepeatMaskDivergence', typeFn=float, default=0.0)
+    shallow_mask = getOptionalAttrib(pecan_node, 'shallowRepeatMaskMatrixBiggerThanThis', typeFn=int, default=None)
+    if shallow_divergence > 0 and shallow_mask is not None:
+        divergence = ingroup_divergence(tree, ancestor_event)
+        if divergence < shallow_divergence:
+            RealtimeLogger.info('cactus_consolidated({}): ingroups {:g} apart, below shallowRepeatMaskDivergence {:g}, so pecan anchors with repeatMaskMatrixBiggerThanThis {} rather than {}'.format(
+                name if name else ancestor_event, divergence, shallow_divergence, shallow_mask,
+                getOptionalAttrib(pecan_node, 'repeatMaskMatrixBiggerThanThis', typeFn=str, default='')))
+            return shallow_mask
+    return None
+
 def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                                cons_cores = None, cons_memory = None, intermediate_results_url = None, chrom_name = None,
                                cons_retain_pages = None):
@@ -84,7 +101,8 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # compute resource requirements
     total_sequence_size = 0
     for seq_name, seq_id in seq_id_map.items():
-        seq_size = seq_id.size
+        # uncompressed: a pangenome's are bgzipped (FastaFileID)
+        seq_size = fasta_raw_size(seq_id)
         if seq_name in outgroups:
             seq_size = int(seq_size * (og_size_scale / 100.))
         total_sequence_size += seq_size
@@ -121,6 +139,7 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # runs), so it gets a model of its own, capped by the power law, which it was not fitted far enough to replace
     # (see <consolidated pecan_memory_base_gb> in the config)
     base_aligner = bar_base_aligner(tree, ancestor_event, config_node, name)
+    repeat_mask = pecan_repeat_mask(tree, ancestor_event, config_node, name) if base_aligner == 'pecan' else None
     if base_aligner != 'pecan':
         estimate = max(estimate, int(4e9))
     else:
@@ -141,7 +160,7 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     big_window = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenome', typeFn=int, default=0) if poa_node is not None else 0
     big_threshold = getOptionalAttrib(poa_node, 'partialOrderAlignmentWindowBigGenomeThreshold', typeFn=float, default=0) if poa_node is not None else 0
     if big_window > 0 and big_threshold > 0:
-        biggest_genome = max([seq_id.size for seq_id in seq_id_map.values()] or [0])
+        biggest_genome = max([fasta_raw_size(seq_id) for seq_id in seq_id_map.values()] or [0])
         if biggest_genome >= big_threshold and big_window < poa_window:
             RealtimeLogger.info('cactus_consolidated({}): largest genome is {}, at or above the {} threshold, so the poa window drops from {} to {}'.format(
                 name, bytes2human(biggest_genome), bytes2human(int(big_threshold)), poa_window, big_window))
@@ -226,13 +245,21 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     # be optimistic.  `disk` is the size term because it already combines the sequence and paf
     # sizes in the proportions that drive the work (5:2).
     #
+    # For the pangenome it was optimistic, so walltime_banded_coefficient_secs is back up to 1100:
+    # divided by 2, not 4.  At 550, 13 of 80 first attempts on chromosomes of 128 to 465 genomes
+    # were killed at their time limit (chr9, chr15, chr14, chr1 and chr22), the slowest needing
+    # 1.66x its request.  Replayed at 1100 against those and 795 completed chromosome alignments
+    # of 6 to 465 genomes, none runs over, and the slowest (a chr9) is at 0.83 of its request.
+    # The exponent is left alone, which leaves small pangenomes over-asked: a 30-genome
+    # chromosome that takes up to 7 minutes is asked for up to 2.8 h.
+    #
     # Only the two measured banding values are in real use, so this selects between them rather
     # than interpolating a curve through data that does not exist.  Anything between them takes
     # the unbanded model, which is the conservative side.
     banding_limit = getOptionalAttrib(findRequiredNode(config_node, 'bar'), 'bandingLimit', typeFn=int, default=0)
     banding_threshold = getOptionalAttrib(cons_node, 'walltime_banding_threshold', typeFn=int, default=100000)
     if banding_limit and banding_limit < banding_threshold:
-        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=550.0)
+        wt_coef = getOptionalAttrib(cons_node, 'walltime_banded_coefficient_secs', typeFn=float, default=1100.0)
         wt_exp = getOptionalAttrib(cons_node, 'walltime_banded_exponent', typeFn=float, default=0.35)
     else:
         # the progressive fit's exponent was 0.906 and rounded to 0.95 here, which is near enough
@@ -241,7 +268,19 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
         # boundary, and always upward.  The banded exponent below is a different matter -- 0.35 is
         # genuinely concave, and linearising it either under-provisions the middle of the range by
         # 1.7x or over-provisions the top by 4.4x -- so that one stays.
-        wt_coef = getOptionalAttrib(cons_node, 'walltime_coefficient_secs', typeFn=float, default=400.0)
+        #
+        # Those 576 alignments were abPOA's.  pecan, the base aligner by default since v4.0.0, is
+        # several times faster in bar and no different anywhere else, so it gets a coefficient of
+        # its own.  Over 29 pecan alignments -- the four ancestors of busco5, in bigeval's run of
+        # master just before v4.0.0 and in six development runs, at 6 to 37 GB of `disk`, and
+        # salamander Anc3 at 551 GB -- consolidated took 42 to 141 s per GB, where the abPOA
+        # coefficient is 400.  The slowest is always busco5's root, the fish-tetrapod split.
+        # Salamander Anc3 took 51 (7.8 h, against 40.8 h with abPOA), and was asked for 6.4 days.
+        # 100 leaves that worst case 1.8x under the request once cactus_walltime()'s factor is on.
+        if base_aligner == 'pecan':
+            wt_coef = getOptionalAttrib(cons_node, 'walltime_pecan_coefficient_secs', typeFn=float, default=100.0)
+        else:
+            wt_coef = getOptionalAttrib(cons_node, 'walltime_coefficient_secs', typeFn=float, default=400.0)
         wt_exp = 1.0
     walltime_secs = wt_coef * ((disk / 1e9) ** wt_exp) if disk > 0 else 0
     # bar is 63.5% of consolidated's time across those 576 alignments, caf 20.3%, reference
@@ -256,7 +295,8 @@ def cactus_cons_with_resources(job, tree, ancestor_event, config_node, seq_id_ma
     cons_job = job.addChildJobFn(cactus_cons, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                                  intermediate_results_url=intermediate_results_url, chrom_name=chrom_name, cores = cons_cores,
                                  memory=cactus_clamp_memory(mem), disk=disk, retain_pages=retain_pages,
-                                 poa_window=poa_window, base_aligner=base_aligner, walltime=cactus_walltime(walltime_secs))
+                                 poa_window=poa_window, base_aligner=base_aligner, repeat_mask=repeat_mask,
+                                 walltime=cactus_walltime(walltime_secs))
     return cons_job.rv()
 
 def hal_format(config_node):
@@ -267,12 +307,20 @@ def hal_format(config_node):
 
 def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_id,
                 intermediate_results_url = None, chrom_name = None, retain_pages = None,
-                poa_window = None, base_aligner = None):
+                poa_window = None, base_aligner = None, repeat_mask = None):
     ''' run cactus_consolidated '''
+
+    # a multifurcation's alignments come with the alignments of each pair of its ingroups as secondaries, which
+    # CAF must only use where they do not put two segments of one species in a block
+    pair_secondaries = multifurcation_pair_secondaries(len(tree.getChildren(tree.getNodeId(ancestor_event))),
+                                                       config_node)
+    pair_secondary_filter = pair_secondaries and not getOptionalAttrib(findRequiredNode(config_node, 'caf'),
+                                                                       'secondaryAlignmentFilter', default='')
 
     # cactus_consolidated reads its settings from the config, so the resolved page retention
     # goes into the copy it is given (this job's copy of the node, so nothing else sees it)
-    if retain_pages is not None or poa_window is not None or base_aligner is not None:
+    if retain_pages is not None or poa_window is not None or base_aligner is not None or repeat_mask is not None or \
+       pair_secondary_filter:
         config_node = copy.deepcopy(config_node)
         if retain_pages is not None:
             findRequiredNode(config_node, 'consolidated').set('retain_pages', str(retain_pages))
@@ -284,6 +332,11 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
         # likewise the base aligner, if <bar deepAligner> chose it for this ancestor
         if base_aligner is not None:
             findRequiredNode(config_node, 'bar').set('baseAligner', base_aligner)
+        # and pecan's repeat masking, if <pecan shallowRepeatMaskDivergence> chose it for this ancestor
+        if repeat_mask is not None:
+            findRequiredNode(config_node, 'bar').find('pecan').set('repeatMaskMatrixBiggerThanThis', str(repeat_mask))
+        if pair_secondary_filter:
+            findRequiredNode(config_node, 'caf').set('secondaryAlignmentFilter', 'sharedSpecies')
 
     # Build up a genome -> fasta map.
     work_dir = job.fileStore.getLocalTempDir()
@@ -299,17 +352,103 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     paf_path = os.path.join(work_dir, f'{ancestor_event}.paf')
     job.fileStore.readGlobalFile(paf_id, paf_path)
 
+    # In a pangenome alignment, anchor every contig's telomere array to a synthetic telomere target for its reference
+    # contig's arm, added to the minigraph genome (see <graphmap telomereAnchors>).  The anchors are tagged ct:i:1,
+    # which makes them constraints below.  The rc:Z: tags of a contig's PAF lines give its reference contig, so a job of
+    # several (--noSplit's "all", chrOther, cactus-align without --batch) gets a pair of targets for each; chrom_name
+    # only labels the log.  The reference (bar's poaReferenceEvent, which cactus-align sets from --reference) is keyed
+    # by its own contig names, and anchored a repeat unit further in, so the haplotypes' paths reach its end.  The
+    # telomere motif is the one of telomereMotifs that the job's contig ends choose, or the only one given
+    graphmap_node = config_node.find('graphmap')
+    mg_event = getOptionalAttrib(graphmap_node, 'assemblyName', default='_MINIGRAPH_')
+    telomere_ends = set()   # the contig ends that the telomere anchors take
+    mg_changed = False      # whether the minigraph genome's fasta got targets added
+    if mg_event in seq_path_map and getOptionalAttrib(graphmap_node, 'telomereAnchors', typeFn=bool, default=False):
+        from cactus.refmap.telomere_anchors import anchor_telomeres, anchor_summary, config_motifs
+        anchored_paf_path = os.path.join(work_dir, f'{ancestor_event}.anchored.paf')
+        anchored_mg_path = os.path.join(work_dir, f'{mg_event}.anchored.fa')
+        label = chrom_name or ancestor_event
+
+        def log_choice(text, warning):   # the worker's own log is dropped when the job succeeds
+            job.fileStore.logToMaster(f'{"WARNING: " if warning else ""}telomere anchors ({label}): {text}')
+        anchors = anchor_telomeres(label, seq_path_map, paf_path, anchored_paf_path, anchored_mg_path,
+                                   minigraph_event=mg_event,
+                                   min_array=getOptionalAttrib(graphmap_node, 'telomereMinArray', typeFn=int, default=500),
+                                   max_outer=getOptionalAttrib(graphmap_node, 'telomereMaxOuter', typeFn=int, default=3000),
+                                   min_run=getOptionalAttrib(graphmap_node, 'telomereMinRun', typeFn=int, default=72),
+                                   motifs=config_motifs(graphmap_node),
+                                   threads=job.cores,
+                                   reference=getOptionalAttrib(config_node.find('bar'), 'poaReferenceEvent') or None,
+                                   log_choice=log_choice,
+                                   support_window=getOptionalAttrib(graphmap_node, 'telomereSupportWindow', typeFn=int,
+                                                                    default=0),
+                                   support_bp=getOptionalAttrib(graphmap_node, 'telomereSupportMin', typeFn=int, default=0))
+        if anchors:
+            # the input PAF goes, so the disk holds no more PAFs than it was sized for
+            job.fileStore.deleteLocalFile(paf_id)
+            paf_path = anchored_paf_path
+            # replaced, not written through: the fasta read above may be a link into the file store's cache
+            os.replace(anchored_mg_path, seq_path_map[mg_event])
+            mg_changed = True
+            telomere_ends = {(a['contig'], a['end']) for a in anchors}
+        else:
+            # with nothing anchored the outputs are copies of the inputs
+            os.remove(anchored_paf_path)
+            os.remove(anchored_mg_path)
+        job.fileStore.logToMaster(f'telomere anchors ({label}): {anchor_summary(anchors)}')
+
+    # In a pangenome alignment of input that was cut at anchors, pin the contig ends that are exact copies of an end
+    # of a reference contig to it, through a target for that end added to the minigraph genome (see <graphmap
+    # endPins>).  The pins are constraints too, written to a file of their own, which joins the others below.  The
+    # ends the telomere anchors took are left to them
+    pins_paf_path = None
+    if mg_event in seq_path_map and getOptionalAttrib(graphmap_node, 'endPins', typeFn=bool, default=False):
+        from cactus.refmap.end_pins import pin_ends, pin_summary
+        from cactus.refmap.telomere_anchors import config_motifs
+        pins_paf_path = os.path.join(work_dir, f'{ancestor_event}.pins.paf')
+        pinned_mg_path = os.path.join(work_dir, f'{mg_event}.pinned.fa')
+        label = chrom_name or ancestor_event
+        pins = pin_ends(label, seq_path_map, pins_paf_path, pinned_mg_path,
+                        getOptionalAttrib(config_node.find('bar'), 'poaReferenceEvent') or None,
+                        minigraph_event=mg_event,
+                        min_length=getOptionalAttrib(graphmap_node, 'endPinMinLength', typeFn=int, default=20),
+                        max_length=getOptionalAttrib(graphmap_node, 'endPinMaxLength', typeFn=int, default=10000),
+                        skip_ends=telomere_ends, threads=job.cores, motifs=config_motifs(graphmap_node))
+        if pins:
+            os.replace(pinned_mg_path, seq_path_map[mg_event])
+            mg_changed = True
+        else:
+            pins_paf_path = None
+        job.fileStore.logToMaster(f'end pins ({label}): {pin_summary(pins)}')
+
+    if mg_changed:
+        # the HAL's minigraph genome now has the targets, so the fasta it is validated against needs them too
+        seq_id_map = dict(seq_id_map)
+        seq_id_map[mg_event] = job.fileStore.writeGlobalFile(seq_path_map[mg_event])
+
     # Split the alignments file into primary and secondary
     primary_alignment_file = os.path.join(work_dir, f'{ancestor_event}_primary.paf')
     # grep exits 1 when nothing matched, which is fine and has to be tolerated,
     # but it exits 2 when the write itself failed.  `|| true` cannot tell those
     # apart, so a full disk here used to leave a short paf and carry on.
-    system(f"grep -v 'tp:A:S' {paf_path} > {primary_alignment_file} || [ $? -eq 1 ]")  # Alignments that are not-secondaries
+    # (the patterns hold real tabs, as grep has no -P on macOS or in busybox)
+    constraint_tag = "-e '\tct:i:1\t' -e '\tct:i:1$'"
+    system(f"grep -v -e 'tp:A:S' {constraint_tag} {paf_path} > {primary_alignment_file} || [ $? -eq 1 ]")  # Alignments that are not-secondaries or constraints
+
+    # Alignments tagged ct:i:1 are constraints, which caf keeps whatever the length of the chain they end up in
+    constraint_alignment_file = os.path.join(work_dir, f'{ancestor_event}_constraint.paf')
+    system(f"grep {constraint_tag} {paf_path} > {constraint_alignment_file} || [ $? -eq 1 ]")
+    if pins_paf_path:
+        with open(pins_paf_path, 'rb') as pins_file, open(constraint_alignment_file, 'ab') as constraint_file:
+            shutil.copyfileobj(pins_file, constraint_file)
+    if os.path.getsize(constraint_alignment_file) == 0:
+        constraint_alignment_file = None
 
     # Optionally parse our secondary alignments
     use_secondary_alignments = int(config_node.find("blast").attrib["outputSecondaryAlignments"])  # We should really switch to
     # the empty string being false instead of 0
     assert use_secondary_alignments == 0 or use_secondary_alignments == 1
+    use_secondary_alignments = use_secondary_alignments or pair_secondaries
     if use_secondary_alignments:
         secondary_alignment_file = os.path.join(work_dir, f'{ancestor_event}_secondary.paf')
         system(f"grep 'tp:A:S' {paf_path} > {secondary_alignment_file} || [ $? -eq 1 ]")  # Alignments that are secondaries
@@ -317,6 +456,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
     # Optionally copy the alignments to a specified location for debug purposes
     if config_node.find("caf").attrib["writeInputAlignmentsTo"]:
         system(f'cp {paf_path} {config_node.find("caf").attrib["writeInputAlignmentsTo"]}/{ancestor_event}.paf')
+        if pins_paf_path:
+            system(f'cat {pins_paf_path} >> {config_node.find("caf").attrib["writeInputAlignmentsTo"]}/{ancestor_event}.paf')
 
     # Temporary place to store the output c2h file
     tmpHal = os.path.join(work_dir, f'{ancestor_event}.c2h')
@@ -349,6 +490,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
         args += ["--outputFile", tmpHal, "--outputHalFastaFile", tmpFasta]
     if use_secondary_alignments:  # Optionally add the secondary alignments
         args += ["--secondaryAlignments", secondary_alignment_file]
+    if constraint_alignment_file:
+        args += ["--constraintAlignments", constraint_alignment_file]
 
     # jemalloc reads MALLOC_CONF once, before main, so transparent huge pages cannot be switched on
     # through mallctl the way page retention is.  Prefixing `env` puts it in front of this one
@@ -420,7 +563,8 @@ def cactus_cons(job, tree, ancestor_event, config_node, seq_id_map, og_map, paf_
         url = prefix + ".reference.fa"
         job.fileStore.exportFile(referenceID, makeURL(url))
 
-    return (ancestor_event, halID, fastaID, referenceID)
+    # seq_id_map is returned as the alignment saw it (with telomere targets, if any), for export_hal's validation
+    return (ancestor_event, halID, fastaID, referenceID, seq_id_map)
 
 
 if __name__ == '__main__':

@@ -16,7 +16,7 @@ with open(versionFile, 'w') as versionFH:
 
 setup(
     name = "Cactus",
-    version = "3.3.0",
+    version = "4.0.0",
     author = "Benedict Paten",
     package_dir = {'': 'src'},
     packages = find_packages(where='src'),
@@ -37,7 +37,9 @@ setup(
         'networkx>=2,!=2.8.1',
         'pytest',
         'biopython',
-        'pysam'],
+        'pysam',
+        # for the telomere anchors of pangenome alignment (refmap/telomere_anchors.py)
+        'edlib'],
 
     entry_points= {
         'console_scripts': ['cactus = cactus.progressive.cactus_progressive:main',
@@ -45,6 +47,7 @@ setup(
                             'cactus-prepare = cactus.progressive.cactus_prepare:main',
                             'cactus-prepare-toil = cactus.progressive.cactus_prepare:main_toil',
                             'cactus-blast = cactus.blast.cactus_blast:main',
+                            'cactus-hspz = cactus.paf.cactus_hspz:main',
                             'cactus-refmap = cactus.refmap.cactus_refmap:main',
                             'cactus-minigraph = cactus.refmap.cactus_minigraph:main',
                             'cactus-graphmap = cactus.refmap.cactus_graphmap:main',

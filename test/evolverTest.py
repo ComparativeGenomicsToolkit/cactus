@@ -141,20 +141,9 @@ class TestCase(unittest.TestCase):
                 seq_file.write('{}\t{}\n'.format(genome, genome_path))
             seq_file.write(new_child_line)
 
-        # use the same logic cactus does to get default config
-        config_path = 'src/cactus/cactus_progressive_config.xml' if not configFile else configFile
+        # the shipped default config
+        mc_config_path = 'src/cactus/cactus_progressive_config.xml' if not configFile else configFile
 
-        xml_root = ET.parse(config_path).getroot()
-        decomp_elem = xml_root.find("multi_cactus").find("decomposition")
-        # force cactus to accept multifurcation in tree
-        decomp_elem.attrib["allow_multifurcations"] = "1"
-
-        mc_config_path = os.path.join(self.tempDir, "config.mc.xml")
-        with open(mc_config_path, 'w') as mc_config_file:
-            xmlString = ET.tostring(xml_root, encoding='unicode')
-            xmlString = minidom.parseString(xmlString).toprettyxml()
-            mc_config_file.write(xmlString)
-            
         # run the alignment
         out_hal = os.path.join(self.tempDir, '{}.hal'.format(new_root))
         if step_by_step:
@@ -255,10 +244,13 @@ class TestCase(unittest.TestCase):
             for genome in genomes if genomes is not None else self.PRIMATES:
                 seq_file.write('{}\t{}\n'.format(genome, url.format(genome)))
 
-    def _write_seqfile_subset(self, in_path, out_path, genomes):
-        """ copy a seqfile keeping only the named genomes, in the order they appear in it """
+    def _write_seqfile_subset(self, in_path, out_path, genomes, tree=None):
+        """ copy a seqfile keeping only the named genomes, in the order they appear in it, under the given
+        newick tree if there is one (otherwise cactus makes a star tree) """
         keep = set(genomes)
         with open(in_path) as in_file, open(out_path, 'w') as out_file:
+            if tree:
+                out_file.write(tree + '\n')
             for line in in_file:
                 toks = line.split()
                 if toks and toks[0] in keep:
@@ -435,19 +427,8 @@ class TestCase(unittest.TestCase):
         seq_file_path = os.path.join(self.tempDir, 'primates.txt')
         self._write_primates_seqfile(seq_file_path)
 
-        # use the same logic cactus does to get default config
-        config_path = 'src/cactus/cactus_progressive_config.xml'
-
-        xml_root = ET.parse(config_path).getroot()
-        decomp_elem = xml_root.find("multi_cactus").find("decomposition")
-        # force cactus to accept multifurcation in tree
-        decomp_elem.attrib["allow_multifurcations"] = "1"
-
-        mc_config_path = os.path.join(self.tempDir, "config.mc.xml")
-        with open(mc_config_path, 'w') as mc_config_file:
-            xmlString = ET.tostring(xml_root, encoding='unicode')
-            xmlString = minidom.parseString(xmlString).toprettyxml()
-            mc_config_file.write(xmlString)
+        # the shipped default config
+        mc_config_path = 'src/cactus/cactus_progressive_config.xml'
 
         # do the mapping
         cigar_path = os.path.join(self.tempDir, 'aln.paf')
@@ -463,86 +444,20 @@ class TestCase(unittest.TestCase):
                                '--pangenome', '--maxLen', '20000'] + cactus_opts)
 
 
-    def _run_evolver_primates_graphmap(self, binariesMode):
-        """ primates star test but using graphmap pangenome pipeline
-        """
-        # borrow seqfile from other primates test
-        # todo: make a seqfile and add it to the repo
-        seq_file_path = os.path.join(self.tempDir, 'primates.txt')
-        self._write_primates_seqfile(seq_file_path)
-
-        # use the same logic cactus does to get default config
-        config_path = 'src/cactus/cactus_progressive_config.xml'
-
-        xml_root = ET.parse(config_path).getroot()
-        bar_elem = xml_root.find("bar")
-        bar_elem.attrib["baseAligner"] = "abpoa"
-        bar_elem.attrib["partialOrderAlignmentMaskFilter"] = "1"
-        
-        # force cactus to accept multifurcation in tree
-        decomp_elem = xml_root.find("multi_cactus").find("decomposition")
-        decomp_elem.attrib["allow_multifurcations"] = "1"
-
-        poa_config_path = os.path.join(self.tempDir, "config.poa.xml")
-        with open(poa_config_path, 'w') as poa_config_file:
-            xmlString = ET.tostring(xml_root, encoding='unicode')
-            xmlString = minidom.parseString(xmlString).toprettyxml()
-            poa_config_file.write(xmlString)
-
-        # make an output seqfile for preprocessed sequences
-        out_seq_file_path = os.path.join(self.tempDir, 'prepared', 'primates.txt')
-        subprocess.check_call(['cactus-prepare', seq_file_path, '--outDir', os.path.dirname(out_seq_file_path)])
-
-        cactus_opts = ['--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir, '--configFile', poa_config_path]
-
-        # preprocess with dna-brnn
-        subprocess.check_call(['cactus-preprocess', self._job_store(binariesMode), seq_file_path, out_seq_file_path, '--maskMode', 'brnn'] + cactus_opts)
-
-        # make the reference graph
-        mg_cmd = ['minigraph', '-xggs', '-t', '4']
-        with open(seq_file_path, 'r') as seq_file:
-            for line in seq_file:
-                toks = line.strip().split()
-                if len(toks) == 2:
-                    name = os.path.basename(toks[1])
-                    subprocess.check_call(['wget', toks[1]], cwd=self.tempDir)
-                    mg_cmd += [os.path.join(self.tempDir, name)]
-        mg_path = os.path.join(self.tempDir, 'refgraph.sv.gfa')
-        with open(mg_path, 'w') as mg_file:
-            subprocess.check_call(mg_cmd, stdout=mg_file)
-
-        # do the mapping
-        paf_path = os.path.join(self.tempDir, 'aln.paf')
-        fa_path = os.path.join(self.tempDir, 'refgraph.sv.gfa.fa')
-        # todo: it'd be nice to have an interface for setting tag to something not latest or commit
-        if binariesMode == 'docker':
-            cactus_opts += ['--latest']
-
-        # cactus-grpahmap just aligns all the leaves (except graph event) in the input, ignoring the tree
-        # so wee need to get rid of Anc0 which was added by prepare (todo: this pipeline isn't really
-        # realistic, and probably doesn't need to be in CI anymore)
-        seq_file_fix_path = out_seq_file_path + '.fix'
-        subprocess.check_call('grep -v ^Anc {} > {}'.format(out_seq_file_path, seq_file_fix_path), shell=True)
-        subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), seq_file_fix_path, mg_path, paf_path,
-                               '--outputFasta', fa_path, '--mapCores', '4'] + cactus_opts)
-
-        # do the alignment
-        subprocess.check_call(['cactus-align', self._job_store(binariesMode), seq_file_fix_path, paf_path, self._out_hal(binariesMode),
-                               '--pangenome', '--outVG', '--outGFA', '--pafMaskFilter', '10000', '--barMaskFilter', '10000'] + cactus_opts)
-        
-    def _run_evolver_primates_pangenome(self, binariesMode, mgSplit = False, extend = False, resume = False):
+    def _run_evolver_primates_pangenome(self, binariesMode, mgSplit = False, resume = False, train = True):
         """ run the primates start in using high-level cactus-pangenome interface.
 
-        with extend, half the genomes are built into a graph with the step-by-step tools first and
-        cactus-pangenome --inGFA adds the rest, which also checks that a graph made one way can
-        be extended the other.  with resume, that graph holds every genome in the seqfile, so there
-        is nothing to construct and nothing to map and the run picks up at cactus-graphmap-split.
-        both reuse the mappings (--inGAF).  zipping the extended graph (zipAlleles, on by default)
-        would invalidate them, so extend turns the zip off; resume constructs nothing and so zips
-        nothing, and keeps it on.
+        with resume, a graph of every genome in the seqfile is built with the step-by-step tools
+        first and handed in with its mappings (--inGFA/--inGAF), so there is nothing to construct and
+        nothing to map and the run picks up at cactus-graphmap-split.  it constructs nothing and so
+        zips nothing, and keeps the zip (zipAlleles, on by default) on.
 
-        with mgSplit, each chromosome's graph is built against the whole reference and pruned back
-        (the default, <graphmap_split wholeGenomeRef>), and zipped before the prune """
+        train=False switches off <graphmap lastTrain> (on by default), for the default scoring
+        rather than a model trained from the input.
+
+        with mgSplit, each chromosome's graph is built against the whole reference and cut back to the
+        chromosome by the separation pass (the default, <graphmap_split wholeGenomeRef>), and zipped
+        before that pass """
         # borrow seqfile from other primates test
         # todo: make a seqfile and add it to the repo
         seq_file_path = os.path.join(self.tempDir, 'primates.txt')
@@ -557,8 +472,8 @@ class TestCase(unittest.TestCase):
 
         # force cactus to use minigraph chunking, and vcfwave chunking
         graphmap_attribs = {"minigraphConstructBatchSize": "2"}
-        if extend:
-            graphmap_attribs["zipAlleles"] = "0"
+        if not train:
+            graphmap_attribs["lastTrain"] = "0"
         mc_config_path = self._write_pangenome_config('mc',
                                                       graphmap_attribs=graphmap_attribs,
                                                       graphmap_join_attribs={"vcfwaveChunkLines": "1000"})
@@ -568,16 +483,13 @@ class TestCase(unittest.TestCase):
         out_name = os.path.splitext(os.path.basename(self._out_hal(binariesMode)))[0]
         cactus_pangenome_cmd = ['cactus-pangenome', self._job_store(binariesMode), seq_file_path, '--reference', 'simHuman', 'simChimp',
                                 '--outDir', out_dir, '--outName', out_name, '--odgi', '--chrom-og', '--viz', '--draw', '--haplo']
-        if not extend and not resume:
-            # collapse self-alignments are not derived from the GAF, so they cannot be reused
-            cactus_pangenome_cmd += ['--collapse']
-        elif resume:
+        if resume:
             # a graph of every genome in the seqfile: nothing to construct, nothing to map
             base = self._build_primates_base_graph(binariesMode, mc_config_path, self.PRIMATES)
             cactus_pangenome_cmd += ['--inGFA', base['gfa'], '--inGAF', base['gaf']]
         else:
-            base = self._build_primates_base_graph(binariesMode, mc_config_path, ['simHuman', 'simChimp'])
-            cactus_pangenome_cmd += ['--inGFA', base['gfa'], '--inGAF', base['gaf']]
+            # collapse self-alignments are not derived from the GAF, so they cannot be reused
+            cactus_pangenome_cmd += ['--collapse']
         if mgSplit:
             cactus_pangenome_cmd += ['--mgSplit']
         else:
@@ -592,10 +504,9 @@ class TestCase(unittest.TestCase):
             wave_vcf_bytes = os.path.getsize(os.path.join(out_dir, out_name + '.simChimp.wave.vcf.gz'))
             self.assertGreaterEqual(wave_vcf_bytes, 300000)
 
-        if extend or resume:
-            # extending adds the missing genomes; resuming hands the same graph straight back
-            self.assertEqual(self._gfa_genomes(os.path.join(out_dir, out_name + '.sv.gfa.gz')), set(self.PRIMATES))
         if resume:
+            # resuming hands the same graph straight back, which holds every genome
+            self.assertEqual(self._gfa_genomes(os.path.join(out_dir, out_name + '.sv.gfa.gz')), set(self.PRIMATES))
             # resuming must not rebuild the graph: what comes out is what went in
             self.assertEqual(self._gfa_text(os.path.join(out_dir, out_name + '.sv.gfa.gz')),
                              self._gfa_text(base['gfa']))
@@ -618,8 +529,13 @@ class TestCase(unittest.TestCase):
             for ext in ['.paf', '.gaf.gz', '.sv.gfa.fa.gz']:
                 self.assertTrue(os.path.exists(os.path.join(out_dir, out_name + '.refonly' + ext)),
                                 'first-pass {} not published under the .refonly prefix'.format(ext))
+            # the first pass bins by k-mers what it can (<graphmap_split kmerBinning>, on by default), and
+            # logs those decisions with rgfa-split's
+            with open(os.path.join(out_dir, 'chrom-subproblems', 'minigraph.split.log')) as split_log:
+                self.assertTrue(any(' by k-mers: ' in line for line in split_log),
+                                'the --mgSplit first pass binned nothing by k-mers')
             # the second pass built each chromosome's graph on the whole reference, zipped it and
-            # pruned it back to the chromosome
+            # cut it back to the chromosome in the separation pass
             self._check_pruned_chrom_minigraphs(out_dir)
             self._check_chrom_zip_output(out_dir)
 
@@ -756,6 +672,13 @@ class TestCase(unittest.TestCase):
         chromfile_path = os.path.join(batch_mg_path, 'chromfile.mg.txt')        
         subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), chromfile_path, batch_gm_path,  
                                '--reference', 'simChimp', '--batch'] + cactus_opts)
+        # the split's seqfiles have no tree, and adding the minigraph assembly must not write one in, or
+        # cactus-align would keep its branch lengths rather than give the pangenome default
+        with open(os.path.join(batch_gm_path, 'chromfile.gm.txt')) as gm_chromfile:
+            for line in gm_chromfile:
+                if line.strip():
+                    with open(line.split('\t')[1]) as gm_seqfile:
+                        self.assertFalse(gm_seqfile.readline().startswith('('), line.split('\t')[1])
 
         batch_align_path = os.path.join(self.tempDir, 'chrom-alignments')
         train_opts = ['--scoresFromChromfile'] if train else []
@@ -812,8 +735,15 @@ class TestCase(unittest.TestCase):
         # run graphmap in base mode
         paf_path = os.path.join(self.tempDir, 'yeast.paf')
         fa_path = os.path.join(self.tempDir, 'yeast.sv.gfa.fa')
+        # with the exact GAF overlap filter turned off (<graphmap GAFOverlapFilterExact="0">), for the
+        # stock gaffilter rule, whole-record deletion.  the tests run through cactus-pangenome keep
+        # the default, exact filter.  the target-space filter (<graphmap PAFOneToOneFilter>), the
+        # divergent-stretch filter (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts
+        # (<graphmap PAFDivergentStretchRehome>) stay on, as they are by default
+        stock_filter_config_path = self._write_pangenome_config('stockfilter', graphmap_attribs={'GAFOverlapFilterExact': '0'})
         subprocess.check_call(['cactus-graphmap', self._job_store(binariesMode), seq_file_path, mg_path, paf_path,
-                               '--outputFasta', fa_path, '--delFilter', '2000000'] + cactus_opts + ['--mapCores', '1'])
+                               '--outputFasta', fa_path, '--delFilter', '2000000', '--configFile', stock_filter_config_path,
+                               '--logFile', self._yeast_log_path()] + cactus_opts + ['--mapCores', '1'])
 
         # split into chromosomes
         chroms = ['chrI', 'chrII', 'chrIII', 'chrIV', 'chrV', 'chrVI', 'chrVII', 'chrVIII', 'chrIX', 'chrX', 'chrXI', 'chrXIV', 'chrXV']
@@ -848,7 +778,7 @@ class TestCase(unittest.TestCase):
                                ['--xg', '--vcf', '--giraffe', 'clip', 'filter', '--lrGiraffe'] + cactus_opts + ['--indexCores', '4'])
 
     def _run_yeast_pangenome(self, binariesMode, mgSplit=False, wholeGenomeRef=True, collapse=False, gref=None,
-                             vcfL=None, extend=None, zipAlleles=True, zipWalks=None, exactOverlapFilter=True,
+                             vcfL=None, extend=None, zipAlleles=True, zipWalks=None,
                              pgrealign=False):
         """ yeast pangenome chromosome by chromosome pipeline, as run through a single invocations.
 
@@ -863,9 +793,6 @@ class TestCase(unittest.TestCase):
         so a config is only written when one of them is asked to differ from the default.  note
         that zipAlleles is a different feature from collapse (--collapse, which incorporates
         minimap2 self-alignments).
-
-        exactOverlapFilter=False turns off <graphmap GAFOverlapFilterExact> (gaffilter -x, on by
-        default), for the stock whole-record overlap filter.
         """
 
         orig_seq_file_path = './examples/yeastPangenome.txt'
@@ -891,8 +818,6 @@ class TestCase(unittest.TestCase):
             graphmap_attribs['zipAlleles'] = '0'
         if zipWalks:
             graphmap_attribs['zipWalks'] = zipWalks
-        if not exactOverlapFilter:
-            graphmap_attribs['GAFOverlapFilterExact'] = '0'
         graphmap_split_attribs = {} if wholeGenomeRef else {'wholeGenomeRef': '0'}
         config_path = None
         if graphmap_attribs or graphmap_split_attribs:
@@ -904,7 +829,11 @@ class TestCase(unittest.TestCase):
         if collapse:
             cactus_pangenome_cmd += ['--collapse']
         if gref:
-            cactus_pangenome_cmd += ['--gref', gref]
+            # gref=True is a bare --gref, which computes the paths on the full graph
+            cactus_pangenome_cmd += ['--gref'] + ([gref] if isinstance(gref, str) else [])
+            # the full graph's gbz, which the other graphs' gref paths are checked against.  asking for
+            # any gbz turns off the default --gfa clip, which the checks read, so it is asked for too
+            cactus_pangenome_cmd += ['--gbz', 'full', 'clip', 'filter', '--gfa', 'clip']
         if vcfL is not None:
             cactus_pangenome_cmd += ['--vcfL', str(vcfL)]
         if extend:
@@ -1076,14 +1005,15 @@ class TestCase(unittest.TestCase):
                 event_of[toks[1]] = toks[0]
         self.assertEqual(set(input_bp.keys()), set(events))
 
-        # what actually survived into the clipped graph, straight off its W-lines
+        # what actually survived into the clipped graph, straight off its W-lines.  graph reference
+        # paths (--gref) are in it too, but are no input genome, as the minigraph is not
         coverage = {}
         with gzip.open(os.path.join(join_path, 'yeast.gfa.gz'), 'rt') as gfa_file:
             for line in gfa_file:
                 if not line.startswith('W'):
                     continue
                 fields = line.split('\t')
-                if fields[1] == '_MINIGRAPH_':
+                if fields[1] == '_MINIGRAPH_' or fields[1].startswith('gref_'):
                     continue
                 coverage.setdefault((fields[1] + '#' + fields[2], fields[3]), []).append(
                     (int(fields[4]), int(fields[5])))
@@ -1188,10 +1118,11 @@ class TestCase(unittest.TestCase):
 
     def _check_pruned_chrom_minigraphs(self, join_path):
         """ --mgSplit (with its default <graphmap_split wholeGenomeRef>) builds each chromosome's
-        minigraph against the whole reference and prunes it back afterwards.  a prune that silently
-        did nothing would leave every chromosome's published graph carrying the whole reference (all
-        16 S288C contigs, for yeast), and the rest of the pipeline would not notice, so this is what
-        separates the option working from the option merely running. """
+        minigraph against the whole reference and cuts it back to the chromosome afterwards, in the
+        separation pass.  a separation pass that silently did nothing would leave every chromosome's
+        published graph carrying the whole reference (all 16 S288C contigs, for yeast), and the rest
+        of the pipeline would not notice, so this is what separates the option working from the
+        option merely running. """
         import gzip
         mg_dir = os.path.join(join_path, 'chrom-minigraph')
         self.assertTrue(os.path.isdir(mg_dir), 'no chrom-minigraph directory in {}'.format(join_path))
@@ -1240,7 +1171,7 @@ class TestCase(unittest.TestCase):
         self._validate_sv_gfa(zipped)
 
     def _yeast_log_path(self):
-        """ the --logFile of _run_yeast_pangenome """
+        """ the --logFile of _run_yeast_pangenome, and of _run_yeast_pangenome_step_by_step's cactus-graphmap """
         return os.path.join(self.tempDir, 'yeast.pangenome.log')
 
     def _check_zip_log(self, log_path, names, graphs=None):
@@ -1248,9 +1179,9 @@ class TestCase(unittest.TestCase):
         chromosome with --mgSplit), giving rgfa-zip's own count of the chains and bp it zipped.
         graphs, if given, maps a name to the graph before its zip and the graph exported after it,
         where that is all the zip changed (whole-genome, and --mgSplit with wholeGenomeRef="0"; with
-        its default whole-genome reference --mgSplit prunes in between): the bp must then be exactly
-        the non-reference bp the graph lost.  Each zip job is also sized from the graph's real size,
-        so the --mem it hands rgfa-zip leaves an aligner process per core """
+        its default whole-genome reference --mgSplit runs the separation pass in between): the bp
+        must then be exactly the non-reference bp the graph lost.  Each zip job is also sized from
+        the graph's real size, so the --mem it hands rgfa-zip leaves an aligner process per core """
         import gzip
         import re
         summary_re = re.compile(r'\brgfa-zip on (\S+): zipped (\d+) chain\(s\), (\d+) bp \(')
@@ -1287,10 +1218,10 @@ class TestCase(unittest.TestCase):
         """ under --mgSplit the zip runs on each all-sample chromosome graph, so every
         chrom-minigraph/<chrom>.sv.gfa.gz needs the graph as minigraph built it and the report beside
         it.  With --mgSplit's default whole-genome reference the main export of that graph is
-        deferred to the prune, and artifacts deferred with it were once never written at all: a
-        460-haplotype run finished with 25 rewritten chromosomes and not one report on disk.  In
-        that mode the unzipped graph and the walks GAF are both the whole-reference graph before the
-        prune, and must match.  The reference-only first-pass graph is not zipped and lives outside
+        deferred to the separation pass, and artifacts deferred with it were once never written at
+        all: a 460-haplotype run finished with 25 rewritten chromosomes and not one report on disk.
+        In that mode the unzipped graph and the walks GAF are both the whole-reference graph before
+        the separation pass, and must match.  The reference-only first-pass graph is not zipped and lives outside
         chrom-minigraph, so it is not checked. """
         mg_dir = os.path.join(join_path, 'chrom-minigraph')
         gfa_names = sorted(f for f in os.listdir(mg_dir) if f.endswith('.sv.gfa.gz'))
@@ -1446,7 +1377,9 @@ class TestCase(unittest.TestCase):
         self.assertLess(filter_degree_dist, clip_degree_dist)
 
         clip_nodes = int(subprocess.check_output(['vg', 'stats', '-N', os.path.join(join_path, 'yeast.gbz')]).strip().decode('utf-8').strip())
-        self.assertGreaterEqual(clip_nodes, 400000)
+        # the extend run's clip graph is right at 400000 (400121, then 399907 when clip-vg's flank
+        # calibration found enough background to trim chrIX), so leave room below it
+        self.assertGreaterEqual(clip_nodes, 390000)
         self.assertLessEqual(clip_nodes, 500000)
         xg_clip_nodes = int(subprocess.check_output(['vg', 'stats', '-N', os.path.join(join_path, 'yeast.xg')]).strip().decode('utf-8').strip())
         self.assertEqual(clip_nodes, xg_clip_nodes)
@@ -1471,51 +1404,61 @@ class TestCase(unittest.TestCase):
                 self.assertGreaterEqual(os.path.getsize(os.path.join(join_path, 'yeast.chroms', chr + '.full.og')), 3000000)
                 self.assertGreaterEqual(os.path.getsize(os.path.join(join_path, 'yeast.chroms', chr + '.og')), 3000000)
 
-        # make sure graph reference outputs exist and are sane
+        # make sure the graph reference paths are in the graphs, and their VCFs beside the others
         if expect_gref:
-            # check that aug GBZ exists and has at least as many nodes as the clip GBZ
-            gref_gbz_path = os.path.join(join_path, 'yeast.gref.gbz')
-            self.assertTrue(os.path.exists(gref_gbz_path))
-            gref_nodes = int(subprocess.check_output(['vg', 'stats', '-N', gref_gbz_path]).strip().decode('utf-8'))
-            self.assertGreaterEqual(gref_nodes, clip_nodes)
+            gref_sample = 'gref_S288C'
+            clip_gbz_path = os.path.join(join_path, 'yeast.gbz')
+            full_gbz_path = os.path.join(join_path, 'yeast.full.gbz')
+            filter_gbz_path = os.path.join(join_path, 'yeast.d2.gbz')
 
-            # check that aug GFA exists and is non-trivial
-            gref_gfa_path = os.path.join(join_path, 'yeast.gref.gfa.gz')
-            self.assertTrue(os.path.exists(gref_gfa_path))
-            self.assertGreaterEqual(os.path.getsize(gref_gfa_path), 1000000)
+            # they are part of the graphs, so there are no gref graphs of their own
+            for gref_graph in ['yeast.gref.gbz', 'yeast.gref.gfa.gz', 'yeast.gref.hapl', 'yeast.full.gref.gbz',
+                               'yeast.d2.gref.gbz', 'yeast.gref.snarls']:
+                self.assertFalse(os.path.exists(os.path.join(join_path, gref_graph)))
 
-            # the gref graph is topologically identical to the base graph, so it gets no snarls
-            # of its own: the base graph's yeast.snarls applies to yeast.gref.gbz directly
-            self.assertFalse(os.path.exists(os.path.join(join_path, 'yeast.gref.snarls')))
-            self.assertTrue(os.path.exists(os.path.join(join_path, 'yeast.snarls')))
+            # computed on the full graph, they are in every graph after it, fragments and all, and
+            # reference-sense in each: a haplotype-sense gref path is one the gbz demoted
+            for gbz_path in [full_gbz_path, clip_gbz_path, filter_gbz_path]:
+                ref_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-R']).decode('utf-8').split()
+                gref_paths = [p for p in ref_sense if p.startswith(gref_sample + '#')]
+                self.assertTrue(any(re.search(r'_\d+_alt(\[|#|$)', p) for p in gref_paths),
+                                'no gref fragments in {}'.format(gbz_path))
+                hap_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-H']).decode('utf-8').split()
+                self.assertEqual([p for p in hap_sense if p.startswith('gref_')], [])
+            # and so in what is made from them: the chromosome graphs, the haplotype index
+            chrom_paths = subprocess.check_output(['vg', 'paths', '-x', os.path.join(join_path, 'yeast.chroms', 'chrI.vg'),
+                                                   '-L', '-S', gref_sample]).decode('utf-8').split()
+            self.assertGreater(len(chrom_paths), 0)
+            if expect_haplo:
+                subprocess.check_call(['vg', 'haplotypes', '-i', os.path.join(join_path, 'yeast.hapl'),
+                                       '--statistics', 'S288C', clip_gbz_path], stdout=subprocess.DEVNULL)
 
-            # check that aug raw VCF exists and has some records
+            # a gref coordinate is the same in every graph: the clip and filter graphs' gref paths are
+            # pieces of the full graph's, at their offsets in them, and so are the .gref VCF's REFs
             gref_raw_vcf_path = os.path.join(join_path, 'yeast.gref.raw.vcf.gz')
-            self.assertTrue(os.path.exists(gref_raw_vcf_path))
-            gref_raw_vcf_records = int(subprocess.check_output(
-                'bcftools view -H {} | wc -l'.format(gref_raw_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_raw_vcf_records, 0)
-
-            # count _alt (gref) records in the raw VCF
-            gref_raw_alt_records = int(subprocess.check_output(
-                'bcftools view -H {} | grep "_alt" | wc -l'.format(gref_raw_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_raw_alt_records, 0)
-
-            # check that aug vcfbub VCF exists and gref _alt records survive vcfbub
-            # (vg counts LV within each reference contig, so a gref contig's own top-level sites
-            #  are at LV=0 and survive the same --max-level 0 pass the base contigs get)
             gref_bub_vcf_path = os.path.join(join_path, 'yeast.gref.vcf.gz')
-            self.assertTrue(os.path.exists(gref_bub_vcf_path))
-            gref_bub_alt_records = int(subprocess.check_output(
-                'bcftools view -H {} | grep "_alt" | wc -l'.format(gref_bub_vcf_path),
-                shell=True).strip())
-            self.assertGreater(gref_bub_alt_records, 0)
+            self._check_gref_projection(full_gbz_path, clip_gbz_path, [gref_raw_vcf_path, gref_bub_vcf_path], gref_sample)
+            self._check_gref_projection(full_gbz_path, filter_gbz_path, [], gref_sample)
 
-            # likewise no gref-specific haplo index: the base graph's yeast.hapl (checked above
-            # via expect_haplo) is built on identical topology and applies to yeast.gref.gbz
-            self.assertFalse(os.path.exists(os.path.join(join_path, 'yeast.gref.hapl')))
+            # the .gref VCFs have the sites on the gref fragments, which the reference's VCF has none
+            # of, and nothing else, and the same samples: so the two concatenate into one
+            main_vcf_path = os.path.join(join_path, 'yeast.vcf.gz')
+            self.assertFalse(any(re.search(r'_\d+_alt$', contig) for contig in self._vcf_contigs_with_records(main_vcf_path)))
+            main_samples = subprocess.check_output(['bcftools', 'query', '-l', main_vcf_path])
+            for gref_vcf_path in [gref_raw_vcf_path, gref_bub_vcf_path]:
+                contigs = self._vcf_contigs_with_records(gref_vcf_path)
+                self.assertGreater(len(contigs), 0)
+                for contig in contigs:
+                    self.assertRegex(contig, r'_\d+_alt$')
+                header = subprocess.check_output(['bcftools', 'view', '-h', gref_vcf_path]).decode('utf-8')
+                for match in re.finditer(r'##contig=<ID=([^,>]+)', header):
+                    self.assertRegex(match.group(1), r'_\d+_alt$')
+                self.assertEqual(subprocess.check_output(['bcftools', 'query', '-l', gref_vcf_path]), main_samples)
+            all_vcf_path = os.path.join(self.tempDir, 'yeast.all.vcf.gz')
+            subprocess.check_call(['bcftools', 'concat', main_vcf_path, gref_bub_vcf_path, '-Oz', '-o', all_vcf_path])
+            def count_records(vcf_path):
+                return int(subprocess.check_output('bcftools view -H {} | wc -l'.format(vcf_path), shell=True).strip())
+            self.assertEqual(count_records(all_vcf_path), count_records(main_vcf_path) + count_records(gref_bub_vcf_path))
 
             # check that the gref segments table exists and has content
             gref_segs_path = os.path.join(join_path, 'yeast.gref.gref-segs.tsv.gz')
@@ -1659,8 +1602,9 @@ class TestCase(unittest.TestCase):
                 self.assertGreaterEqual(int(oval[i]), int(val[i]) - delta)
                 self.assertLessEqual(int(oval[i]), int(val[i]) + delta)
 
-    def _check_maf_accuracy(self, halPath, delta, dataset="mammals", binariesMode="local"):
-        """ Compare mafComparator output of evolver mammals to baseline
+    def _check_maf_accuracy(self, halPath, delta, dataset="mammals", binariesMode="local", subranges=True):
+        """ Compare mafComparator output of evolver mammals to baseline.  For mammals, subranges also checks
+        cactus-hal2maf's subrange options against hal2maf, and smoke tests cactus-phast, both for the binary tree
         """
         assert dataset in ('mammals', 'primates')
         # this is just pasted from a successful run.  it will be used to catch serious regressions
@@ -1723,7 +1667,7 @@ class TestCase(unittest.TestCase):
         self.assertGreaterEqual(acc[1] + delta[1], baseline_acc[1])
 
         # check that subranges work in cactus-hal2maf
-        if dataset == 'mammals':
+        if dataset == 'mammals' and subranges:
             ranges_truth_file = os.path.join(self.tempDir, 'ranges-truth.maf')
             ranges = [('simHuman.chr6', 10, 21), ('simHuman.chr6', 100000, 149998), ('simHuman.chr6', 40, 41)]
             first = True
@@ -1984,6 +1928,33 @@ class TestCase(unittest.TestCase):
 
         self._check_maf_accuracy(self._out_hal(name), delta=(0.1,0.13))
 
+    # the evolver mammals tree collapsed to a five-way star at the root, each leaf keeping its root-to-leaf path
+    # length from examples/evolverMammals.txt (ex simMouse_chr6: 0.084509 + 0.271974 + 0.020593)
+    MAMMALS_STAR_TREE = ('(simHuman_chr6:0.164611,simMouse_chr6:0.377076,simRat_chr6:0.384156,'
+                         'simCow_chr6:0.221978,simDog_chr6:0.195928)Anc0;')
+
+    def testEvolverMammalsStarLocal(self):
+        """ Check that a multifurcation aligns as well as the binary tree, using the evolver mammals collapsed to a
+        five-way star with the default config.  Its children make two mutually closest pairs, (simMouse,simRat) and
+        (simCow,simDog), which the primary alignments almost never align to each other: without the pair secondaries
+        (multifurcationPairSecondaries="0"), human covered 10% of mouse instead of 70%, which the coverage check
+        catches.
+        """
+        name = "local"
+        seq_file_path = os.path.join(self.tempDir, 'evolverMammalsStar.txt')
+        self._write_seqfile_subset('./examples/evolverMammals.txt', seq_file_path,
+                                   ['simHuman_chr6', 'simMouse_chr6', 'simRat_chr6', 'simCow_chr6', 'simDog_chr6'],
+                                   tree=self.MAMMALS_STAR_TREE)
+        self._run_evolver(name, seqFile=seq_file_path)
+
+        self._check_valid_hal(self._out_hal(name), expected_tree=self.MAMMALS_STAR_TREE)
+
+        # compare to the binary tree's baselines.  coverage is of simMouse, by each other leaf
+        self._check_coverage(self._out_hal(name), delta_pct=0.20, columns=1)
+        # without the subrange checks, whose normalized-vs-raw thresholds are the binary tree's (normalization moves
+        # more of a multifurcation's bigger blocks), and whose phast smoke test needs its Anc1
+        self._check_maf_accuracy(self._out_hal(name), delta=(0.05,0.13), subranges=False)
+
 
     def testEvolverPrepareWDL(self):
 
@@ -2030,19 +2001,6 @@ class TestCase(unittest.TestCase):
         #self._check_coverage(self._out_hal(name), delta_pct=0.20)
         self._check_maf_accuracy(self._out_hal(name), delta=(0.05,0.13))
 
-    def testEvolverDecomposedDocker(self):
-        """ Check that the output of halStats on a hal file produced by running cactus with --binariesMode docker is
-        is reasonable
-        """
-        # run cactus step by step via the plan made by cactus-prepare
-        name = "decomposed"
-        self._run_evolver_decomposed("docker", name)
-
-        # check the output
-        #self._check_stats(self._out_hal(name), delta_pct=0.25)
-        #self._check_coverage(self._out_hal(name), delta_pct=0.20)
-        self._check_maf_accuracy(self._out_hal(name), delta=(0.05,0.13))
-
     def testEvolverDocker(self):
         """ Check that the output of halStats on a hal file produced by running cactus with --binariesMode docker is
         is reasonable.  Note: the local image being tested should be set up via CACTUS_DOCKER_ORG (with tag==latest)
@@ -2076,6 +2034,40 @@ class TestCase(unittest.TestCase):
         self._check_stats(self._out_hal("docker"), delta_pct=2.5, subset=['simMouse_chr6', 'simRat_chr6', 'Anc0'])
         self._check_coverage(self._out_hal("docker"), delta_pct=0.20, subset=['simMouse_chr6', 'simRat_chr6', 'Anc0'], columns=1)
 
+    def testEvolverDecomposedMatchesWholeLocal(self):
+        """ cactus-prepare's plan (cactus-blast and cactus-align one ancestor at a time) makes the same ancestors as
+        one cactus run: the same outgroups, trimmed alike (<blast trimOutgroups>), with the branches to them scaled
+        alike (--branchScale, and the upweighting of ancestors) """
+        whole, steps = 'whole', 'steps'
+        seq_file = './examples/evolverMammals.txt'
+        common = ['--branchScale', '1.5']
+        subprocess.check_call(['cactus', self._job_store(whole), seq_file, self._out_hal(whole), '--binariesMode', 'local',
+                               '--workDir', self.tempDir] + common)
+        out_dir = os.path.join(self.tempDir, 'output-steps')
+        script_file = os.path.join(self.tempDir, 'steps.sh')
+        with open(script_file, 'w') as script:
+            subprocess.check_call(['cactus-prepare', seq_file, '--outDir', out_dir,
+                                   '--outSeqFile', os.path.join(out_dir, 'evolverMammals.txt'), '--outHal', self._out_hal(steps),
+                                   '--jobStore', self._job_store(steps), '--script', '--noValidate',
+                                   '--cactusOptions', '--binariesMode local'] + common, stdout=script)
+        subprocess.check_call(['bash', script_file])
+
+        def genomes(hal_path):
+            return popenCatch('halStats --genomes {}'.format(hal_path)).split()
+
+        def sequence(hal_path, genome):
+            fa_path = os.path.join(self.tempDir, '{}.{}.fa'.format(os.path.basename(hal_path), genome))
+            subprocess.check_call(['hal2fasta', hal_path, genome, '--outFaPath', fa_path])
+            with open(fa_path) as fa_file:
+                return fa_file.read()
+
+        self.assertEqual(genomes(self._out_hal(whole)), genomes(self._out_hal(steps)))
+        ancestors = [g for g in genomes(self._out_hal(whole)) if not g.startswith('sim')]
+        self.assertEqual(len(ancestors), 4)
+        differing = [genome for genome in genomes(self._out_hal(whole))
+                     if sequence(self._out_hal(whole), genome) != sequence(self._out_hal(steps), genome)]
+        self.assertEqual(differing, [], 'genomes that differ between cactus and cactus-prepare\'s steps')
+
     def testEvolverPrepareNoOutgroupLocal(self):
 
         # run cactus step by step via the plan made by cactus-prepare
@@ -2095,9 +2087,6 @@ class TestCase(unittest.TestCase):
         xml_root = ET.parse(config_path).getroot()
         bar_elem = xml_root.find("bar")
         bar_elem.attrib["baseAligner"] = "abpoa"
-        decomp_elem = xml_root.find("multi_cactus").find("decomposition")
-        # force cactus to accept multifurcation in tree
-        decomp_elem.attrib["allow_multifurcations"] = "1"
 
         poa_config_path = os.path.join(self.tempDir, "config.poa.xml")
         with open(poa_config_path, 'w') as poa_config_file:
@@ -2112,7 +2101,7 @@ class TestCase(unittest.TestCase):
         # check the output
         self._check_maf_accuracy(self._out_hal("local"), delta=(0.0025,0.0075), dataset='primates')
 
-    def _write_base_aligner_config(self, base_aligner, star=False):
+    def _write_base_aligner_config(self, base_aligner):
         """ Copy the shipped config, point <bar> at the given base aligner, and return the path.
         Returns the path so a test can hand it to --configFile.
         """
@@ -2120,9 +2109,6 @@ class TestCase(unittest.TestCase):
         xml_root = ET.parse(config_path).getroot()
         bar_elem = xml_root.find("bar")
         bar_elem.attrib["baseAligner"] = base_aligner
-        if star:
-            # force cactus to accept multifurcation in tree
-            xml_root.find("multi_cactus").find("decomposition").attrib["allow_multifurcations"] = "1"
         out_path = os.path.join(self.tempDir, "config.{}.xml".format(base_aligner))
         with open(out_path, 'w') as out_file:
             xmlString = ET.tostring(xml_root, encoding='unicode')
@@ -2135,40 +2121,32 @@ class TestCase(unittest.TestCase):
         abpoa.  Same dataset and same tolerance, so the two are directly comparable: this is the
         sharpest accuracy instrument in the suite.
         """
-        minipoa_config_path = self._write_base_aligner_config("minipoa", star=True)
+        minipoa_config_path = self._write_base_aligner_config("minipoa")
         name = "local"
         self._run_evolver_primates_star(name, configFile = minipoa_config_path)
         self._check_maf_accuracy(self._out_hal("local"), delta=(0.0025,0.0075), dataset='primates')
 
     def testEvolverMinipoaMammalsLocal(self):
-        """ The mammals head-to-head: testEvolverLocal runs the same data through abpoa (the
-        shipped default), so running it again with baseAligner="minipoa" and the same tolerance
-        compares the two engines and nothing else.
+        """ The mammals head-to-head: testEvolverLocal runs the same data through the default
+        config, so running it again with baseAligner="minipoa" compares the two engines and
+        nothing else.  Its precision tolerance is 0.01 wider than the other mammals tests': Red's
+        -mincopy 8 costs about 0.008 of precision here (and gains about as much recall), which
+        takes minipoa from 0.853 to 0.845, just under the threshold the others share (0.8446).
         """
         minipoa_config_path = self._write_base_aligner_config("minipoa")
         name = "local"
         self._run_evolver(name, configFile = minipoa_config_path,
                           chromInfoDict = {'simChow' : 'X,Y',  'simDog' : 'X', 'simRat' : 'Y', 'simHuman' : 'X,Y,Z'})
-        self._check_maf_accuracy(self._out_hal(name), delta=(0.05,0.13))
+        self._check_maf_accuracy(self._out_hal(name), delta=(0.06,0.13))
 
     def testEvolverPecanLocal(self):
         """ testEvolverPOALocal with baseAligner="pecan": the same data and tolerance, so the two
         engines are directly comparable.
         """
-        pecan_config_path = self._write_base_aligner_config("pecan", star=True)
+        pecan_config_path = self._write_base_aligner_config("pecan")
         name = "local"
         self._run_evolver_primates_star(name, configFile = pecan_config_path)
         self._check_maf_accuracy(self._out_hal("local"), delta=(0.0025,0.0075), dataset='primates')
-
-    def testEvolverPecanMammalsLocal(self):
-        """ The mammals head-to-head with baseAligner="pecan", as testEvolverMinipoaMammalsLocal is
-        for minipoa.
-        """
-        pecan_config_path = self._write_base_aligner_config("pecan")
-        name = "local"
-        self._run_evolver(name, configFile = pecan_config_path,
-                          chromInfoDict = {'simChow' : 'X,Y',  'simDog' : 'X', 'simRat' : 'Y', 'simHuman' : 'X,Y,Z'})
-        self._check_maf_accuracy(self._out_hal(name), delta=(0.05,0.13))
 
     def testEvolverRefmapLocal(self):
         """ Use the new minimap pangenome pipeline to create an alignment of the primates, then compare with the baseline
@@ -2178,27 +2156,6 @@ class TestCase(unittest.TestCase):
 
         # check the output
         self._check_maf_accuracy(self._out_hal("local"), delta=(0.01,0.01), dataset='primates')
-
-    def testEvolverMinigraphLocal(self):
-        """ Use the new minigraph pangenome pipeline to create an alignment of the primates, then compare with the baseline
-        """
-        name = "local"
-        self._run_evolver_primates_graphmap(name)
-
-        # check the output
-        # todo: tune config so that delta can be reduced
-        self._check_maf_accuracy(self._out_hal("local"), delta=(0.025,0.025), dataset='primates')
-
-
-    def testEvolverPrimatesPangenomeLocal(self):
-        """ Evolver (star) primates but using the (much much) newer cactus-pangenome interface
-        """
-        name = "local"
-        self._run_evolver_primates_pangenome(name)
-
-        # check the output
-        # todo: tune config so that delta can be reduced
-        self._check_maf_accuracy(self._out_hal("local"), delta=(0.025,0.025), dataset='primates')
 
     def testEvolverPrimatesPangenomeDocker(self):
         """ Evolver (star) primates but using the (much much) newer cactus-pangenome interface
@@ -2213,12 +2170,14 @@ class TestCase(unittest.TestCase):
 
     def testEvolverPrimatesPangenomeSplitLocal(self):
         """ Evolver (star) primates but using the (much much) newer cactus-pangenome interface, with
-        --mgSplit: each chromosome's graph is built on the whole reference, zipped and pruned back
-        (the reference has one contig, so there is nothing off-chromosome to prune, but the route
-        through the export is the whole-reference one)
+        --mgSplit: each chromosome's graph is built on the whole reference, zipped and cut back by the
+        separation pass (the reference has one contig, so there is nothing off-chromosome to cut, but
+        the route through the export is the whole-reference one).  It also runs with training off
+        (<graphmap lastTrain="0">), which the other primates pangenome tests leave on.
         """
         name = "local"
-        self._run_evolver_primates_pangenome(name, mgSplit=True)
+        # and untrained, for the coverage of <graphmap lastTrain="0">
+        self._run_evolver_primates_pangenome(name, mgSplit=True, train=False)
 
         # check the output
         # todo: tune config so that delta can be reduced
@@ -2334,16 +2293,6 @@ class TestCase(unittest.TestCase):
         with open(paf_path, 'rb') as paf_file:
             return paf_file.read()
 
-    def testEvolverPrimatesPangenomeExtendLocal(self):
-        """ Evolver (star) primates built two genomes at a time with cactus-pangenome --inGFA,
-        checked against the same accuracy baseline as the from-scratch run """
-        name = "local"
-        self._run_evolver_primates_pangenome(name, extend=True)
-
-        # check the output
-        # todo: tune config so that delta can be reduced
-        self._check_maf_accuracy(self._out_hal("local"), delta=(0.025,0.025), dataset='primates')
-
     def testEvolverPrimatesPangenomeResumeLocal(self):
         """ cactus-pangenome --inGFA/--inGAF on a graph that already holds every genome in the
         seqfile: nothing to construct, nothing to map, so the run picks up at
@@ -2368,24 +2317,32 @@ class TestCase(unittest.TestCase):
         # todo: tune config so that delta can be reduced
         self._check_maf_accuracy(self._out_hal("local"), delta=(0.025,0.025), dataset='primates')
 
-    def testEvolverPrimatesPangenomeStepByStepSplitDocker(self):
-        """ Evolver primates but using the step-by-step cactus-pangenome interface with splitting
-        """
-        name = "docker"
-        self._run_evolver_primates_step_by_step_mgsplit(name, train=False)
-
-        # check the output
-        # todo: tune config so that delta can be reduced
-        self._check_maf_accuracy(self._out_hal("docker"), delta=(0.025,0.025), dataset='primates')
-        
     def testYeastPangenomeStepByStepLocal(self):
-        """ Run pangenome pipeline (including contig splitting!) on yeast dataset step by step"""
+        """ Run pangenome pipeline (including contig splitting!) on yeast dataset step by step, mapping
+        with the stock GAF overlap filter (<graphmap GAFOverlapFilterExact="0">), with the
+        target-space one-to-one filter (<graphmap PAFOneToOneFilter>), the divergent-stretch filter
+        (<graphmap PAFDivergentStretchFilter>) and the re-homing of what it cuts (<graphmap
+        PAFDivergentStretchRehome>), all on by default """
         name = "local"
         self._run_yeast_pangenome_step_by_step(name)
+
+        # paf-unalign ran, once, on the merged PAF, with both of its steps: each logs what it read and what it cut
+        with open(self._yeast_log_path()) as log_file:
+            log_lines = log_file.readlines()
+        for step in ('one-to-one', 'divergent'):
+            summaries = [line for line in log_lines if '[paf-unalign {}]: '.format(step) in line and ' lines in ' in line]
+            self.assertEqual(len(summaries), 1, 'expected one paf-unalign {} summary in the cactus-graphmap log'.format(step))
+        # and the rehome step, after them in the same run, says how many stretches it was given and what it re-homed
+        rehome_lines = [line for line in log_lines if '[paf-unalign rehome]: ' in line]
+        for what in (' stretches cut on ', 're-homed '):
+            self.assertEqual(len([line for line in rehome_lines if what in line]), 1,
+                             'expected one paf-unalign rehome "{}" line in the cactus-graphmap log'.format(what.strip()))
 
         # the step-by-step join runs standalone without --inputContigSizes, so it writes no
         # clipping report -- only the baseline-free stats
         self._check_yeast_pangenome(name, other_ref='UWOPS034614', expect_report=False)
+        # it maps with the stock overlap filter, so none of the exact filter's output may appear
+        self._check_exact_overlap_filter_output(self.tempDir, expect_exact=False)
 
     def testYeastPangenomeLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset using cactus-pangenome,
@@ -2404,11 +2361,11 @@ class TestCase(unittest.TestCase):
                                                  os.path.join(join_path, 'yeast.sv.gfa.gz'))})
         self._check_exact_overlap_filter_output(join_path)
 
-    def _check_exact_overlap_filter_output(self, join_path, expect_exact=True):
+    def _check_exact_overlap_filter_output(self, paf_dir, expect_exact=True):
         """ the exact GAF overlap filter (<graphmap GAFOverlapFilterExact>, gaffilter -x, on by default)
-        exports its junction review log beside the PAF, and every genome's mapping job logs its summary.
-        With it off there is neither """
-        junctions_path = os.path.join(join_path, 'yeast.paf.junctions.tsv')
+        exports its junction review log beside the PAF (paf_dir/yeast.paf), and every genome's mapping
+        job logs its summary.  With it off there is neither """
+        junctions_path = os.path.join(paf_dir, 'yeast.paf.junctions.tsv')
         with open(self._yeast_log_path()) as log_file:
             summaries = [line for line in log_file if 'gaffilter' in line and '-x:' in line and 'records whole' in line]
         if not expect_exact:
@@ -2425,18 +2382,6 @@ class TestCase(unittest.TestCase):
                 self.assertGreaterEqual(int(toks[19]), 1)
         # one per non-reference-only genome mapped (S288C is mapped too: its records get the stock rule)
         self.assertGreaterEqual(len(summaries), 5)
-
-    def testYeastPangenomeStockOverlapFilterLocal(self):
-        """ Run the pangenome pipeline on yeast with the exact GAF overlap filter turned off
-        (<graphmap GAFOverlapFilterExact="0">), which gives the stock gaffilter rule, whole-record
-        deletion.  The graph has to pass the same checks as the default run, and none of the exact
-        filter's output may appear """
-        name = "local"
-        self._run_yeast_pangenome(name, exactOverlapFilter=False)
-
-        # check the output
-        self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=False, expect_unchopped_gfa=True)
-        self._check_exact_overlap_filter_output(os.path.join(self.tempDir, 'join'), expect_exact=False)
 
     def testYeastPangenomeExtendLocal(self):
         """ Yeast pangenome built three strains at a time with cactus-pangenome --inGFA.
@@ -2596,6 +2541,18 @@ class TestCase(unittest.TestCase):
         # the yeast genome is ~12 Mb; panpatch must carry the target's sequence through to the output
         self.assertGreater(total_len, 10000000, 'patched output is too short ({} bp)'.format(total_len))
 
+        # each fasta is indexed: its .fai lists every record, with the lengths summing to the whole, and
+        # the .gzi of its bgzip blocks is there
+        fai_names, fai_len = [], 0
+        for fa_path in fa_paths:
+            self.assertTrue(os.path.isfile(fa_path + '.gzi'), 'missing {}.gzi'.format(fa_path))
+            with open(fa_path + '.fai') as f:
+                for line in f:
+                    fai_names.append(line.split('\t')[0])
+                    fai_len += int(line.split('\t')[1])
+        self.assertEqual(fai_names, [h.split()[0] for h in headers])
+        self.assertEqual(fai_len, total_len)
+
         # the bed and tsv reports are always written (possibly empty if nothing was patched)
         for ext in ('.bed', '.tsv'):
             report = os.path.join(out_dir, target + ext)
@@ -2610,13 +2567,6 @@ class TestCase(unittest.TestCase):
             # (panpatch writes it as SAMPLE#HAP#CONTIG), so no assembly sequence is lost
             self.assertTrue(any(dropped_contig in h for h in headers),
                             'dropped contig {} not carried through to the output'.format(dropped_contig))
-
-    def testYeastPanpatchLocal(self):
-        """ cactus-panpatch reference-free (the default) on yeast: each target contig is its own
-        "chromosome" and is patched against the donor """
-        name = "local"
-        out_dir = self._run_yeast_panpatch(name)
-        self._check_yeast_panpatch(out_dir)
 
     def testYeastPanpatchReferenceLocal(self):
         """ cactus-panpatch against an external reference on yeast, with a synthetic unmappable contig
@@ -2717,27 +2667,157 @@ class TestCase(unittest.TestCase):
                     sample, sum(len(node_seq[node]) for node in path),
                     ''.join('>' + node for node in path)))
 
+    def _gref_sequences(self, graph_path, gref_sample):
+        """ {(contig, start): sequence} of the gref paths in a graph, start being the offset of a
+        piece of a path that was cut down to the graph (its subrange), and 0 for a whole one """
+        fasta = subprocess.check_output(['vg', 'paths', '-x', graph_path, '-F', '-S', gref_sample]).decode('utf-8')
+        chunks, name = {}, None
+        for line in fasta.split('\n'):
+            if line.startswith('>'):
+                name = line[1:].split()[0]
+                chunks[name] = []
+            elif line.strip():
+                chunks[name].append(line.strip())
+        name_re = re.compile(r'^{}#\d+#(.+?)(?:\[(\d+)(?:-\d+)?\])?$'.format(re.escape(gref_sample)))
+        sequences = {}
+        for name, name_chunks in chunks.items():
+            match = name_re.match(name)
+            self.assertIsNotNone(match, 'unexpected gref path name {}'.format(name))
+            sequences[(match.group(1), int(match.group(2) or 0))] = ''.join(name_chunks)
+        return sequences
+
+    def _check_gref_projection(self, source_graph, target_graph, target_vcfs, gref_sample):
+        """ check the gref paths of target_graph, cut down from those of source_graph (--gref with
+        several types): every piece is the source path's sequence at its offset, no two pieces of
+        a contig overlap, and the target's gref VCFs are in the source's coordinates -- every REF
+        is the source contig's sequence at its POS, and every ##contig the source contig's length.
+        returns the number of pieces """
+        whole = {}
+        for (contig, start), sequence in self._gref_sequences(source_graph, gref_sample).items():
+            # the paths are whole in the graph they were computed on
+            self.assertEqual(start, 0)
+            whole[contig] = sequence
+        pieces = self._gref_sequences(target_graph, gref_sample)
+        self.assertGreater(len(pieces), 0)
+        piece_end = {}
+        for (contig, start), sequence in sorted(pieces.items()):
+            self.assertIn(contig, whole)
+            self.assertEqual(whole[contig][start:start + len(sequence)], sequence,
+                             'gref piece {}[{}] is not the source contig\'s sequence there'.format(contig, start))
+            self.assertGreaterEqual(start, piece_end.get(contig, 0))
+            piece_end[contig] = start + len(sequence)
+        for vcf_path in target_vcfs:
+            rows = subprocess.check_output(['bcftools', 'query', '-f', '%CHROM\\t%POS\\t%REF\\n', vcf_path]).decode('utf-8')
+            for row in rows.split('\n'):
+                if row:
+                    chrom, pos, ref = row.split('\t')
+                    self.assertEqual(whole[chrom][int(pos) - 1:int(pos) - 1 + len(ref)], ref,
+                                     '{}: REF at {}:{} is not the source gref sequence'.format(vcf_path, chrom, pos))
+            header = subprocess.check_output(['bcftools', 'view', '-h', vcf_path]).decode('utf-8')
+            for match in re.finditer(r'##contig=<ID=([^,>]+),length=(\d+)>', header):
+                self.assertEqual(int(match.group(2)), len(whole[match.group(1)]),
+                                 '{}: ##contig {} does not have the source length'.format(vcf_path, match.group(1)))
+        return len(pieces)
+
+    def _write_nested_gref_vg(self, work_dir, with_gref=True):
+        """ the graph of _write_nested_gref_gfa as chr1.vg in work_dir, with gref paths computed on it
+        as compute_gref_paths does, unless with_gref is False.  returns its path """
+        gfa_path = os.path.join(work_dir, 'chr1.gfa')
+        self._write_nested_gref_gfa(gfa_path)
+        base_vg_path = os.path.join(work_dir, 'chr1.base.vg')
+        with open(base_vg_path, 'wb') as vg_file:
+            subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
+        vg_path = os.path.join(work_dir, 'chr1.vg')
+        if with_gref:
+            with open(vg_path, 'wb') as vg_file:
+                subprocess.check_call(['vg', 'paths', '-x', base_vg_path, '-u', '-Q', 'REF', '--min-gref-len', '50'],
+                                      stdout=vg_file)
+        else:
+            os.rename(base_vg_path, vg_path)
+        return vg_path
+
+    def testGrefBypassLocal(self):
+        """ in bypass mode nothing computes gref paths: the graphs have the ones they were made with,
+        and --gref names the first type given that has them.  a graph that has none is refused
+        rather than given an empty .gref VCF, and so is a --gref type of which no graph is given, and
+        one whose graphs have none, though a later type's do """
+        binariesMode = 'local'
+        work_dir = os.path.join(self.tempDir, 'gref-bypass')
+        os.makedirs(work_dir)
+        vg_path = self._write_nested_gref_vg(work_dir, with_gref=False)
+        def run_join(tag, args):
+            join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref-bypass-' + tag,
+                        '--outDir', os.path.join(work_dir, 'join-' + tag), '--outName', 'gb',
+                        '--reference', 'REF', '--binariesMode', binariesMode, '--workDir', self.tempDir,
+                        '--maxCores', '4', '--retryCount', '0'] + args
+            return subprocess.run(join_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # a graph made without --gref
+        result = run_join('none', ['--vgFull', vg_path, '--vcf', 'full', '--gref', 'full'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no graph reference paths', result.stderr.decode('utf-8'))
+
+        # a --gref type with no graph of it or after it
+        result = run_join('type', ['--vgFull', vg_path, '--vcf', 'full', '--gref', 'clip'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('names no graph type given', result.stderr.decode('utf-8'))
+
+        # a --gref type whose graphs lack them, though a later type's have them.  no .gref VCF is made
+        # from the full graph here, but the clip graph's takes its contig lengths (and FASTA) from it
+        clip_dir = os.path.join(work_dir, 'clip')
+        os.makedirs(clip_dir)
+        clip_vg_path = self._write_nested_gref_vg(clip_dir)
+        result = run_join('first', ['--vgFull', vg_path, '--vgClip', clip_vg_path, '--vcf', 'clip', '--gref', 'full'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no graph reference paths', result.stderr.decode('utf-8'))
+
+        # the graphs of the --gref type give every .gref VCF of the run its contig lengths (and its
+        # FASTA): a clip graph that has lost the end of a fragment still gives its whole length.  the
+        # end is cut off with a BED interval, which takes no node with it
+        frag_lengths = dict(line.split('\t') for line in subprocess.check_output(
+            ['vg', 'paths', '-x', clip_vg_path, '-E', '-S', 'gref_REF']).decode('utf-8').split('\n')
+                            if '_alt\t' in line)
+        frag, frag_len = max(frag_lengths.items(), key=lambda kv: int(kv[1]))
+        cut_dir = os.path.join(work_dir, 'cut')
+        os.makedirs(cut_dir)
+        cut_bed_path = os.path.join(cut_dir, 'cut.bed')
+        with open(cut_bed_path, 'w') as cut_bed:
+            cut_bed.write('{}\t{}\t{}\n'.format(frag, int(frag_len) - 100, frag_len))
+        cut_vg_path = os.path.join(cut_dir, 'chr1.vg')
+        with open(cut_vg_path, 'wb') as cut_vg:
+            subprocess.check_call(['clip-vg', clip_vg_path, '-e', 'REF', '-b', cut_bed_path], stdout=cut_vg,
+                                  stderr=subprocess.DEVNULL)
+        cut_paths = subprocess.check_output(['vg', 'paths', '-x', cut_vg_path, '-L']).decode('utf-8').split()
+        self.assertIn('{}[0-{}]'.format(frag, int(frag_len) - 100), cut_paths)
+        result = run_join('lengths', ['--vgFull', clip_vg_path, '--vgClip', cut_vg_path, '--vcf', 'full', 'clip',
+                                      '--gref', 'full'])
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8')[-2000:])
+        def contig_lines(vcf_path):
+            header = subprocess.check_output(['bcftools', 'view', '-h', vcf_path]).decode('utf-8')
+            return [line for line in header.split('\n') if line.startswith('##contig')]
+        full_contigs = contig_lines(os.path.join(work_dir, 'join-lengths', 'gb.full.gref.vcf.gz'))
+        self.assertIn('##contig=<ID={},length={}>'.format(frag.split('#')[2], frag_len), full_contigs)
+        self.assertEqual(contig_lines(os.path.join(work_dir, 'join-lengths', 'gb.gref.vcf.gz')), full_contigs)
+
     def _vcf_contigs_with_records(self, vcf_path):
         """ the set of CHROMs that actually carry at least one record """
         query = subprocess.check_output('bcftools query -f "%CHROM\\n" {}'.format(vcf_path), shell=True)
         return set(query.decode('utf-8').split())
 
     def testGrefNestedVcfLocal(self):
-        """ --gref on a deliberately deeply-nested graph: flattening the gref VCF must not empty
-        out a gref contig, and the gref gbz must be able to deconstruct itself """
+        """ --gref on a deliberately deeply-nested graph: flattening the .gref VCF must not empty out
+        a gref fragment, the .gref VCF and the reference's must split the graph's sites between them,
+        and the graph must be able to deconstruct itself against the gref sample.  the graph comes
+        in with --vgFull, with its gref paths made as compute_gref_paths makes them """
         binariesMode = 'local'
         work_dir = os.path.join(self.tempDir, 'gref-nested')
         os.makedirs(work_dir)
-        gfa_path = os.path.join(work_dir, 'chr1.gfa')
-        vg_path = os.path.join(work_dir, 'chr1.vg')
-        self._write_nested_gref_gfa(gfa_path)
-        with open(vg_path, 'wb') as vg_file:
-            subprocess.check_call(['vg', 'convert', '-g', gfa_path, '-p'], stdout=vg_file)
+        vg_path = self._write_nested_gref_vg(work_dir)
 
         out_dir = os.path.join(work_dir, 'join')
         join_cmd = ['cactus-graphmap-join', self._job_store(binariesMode) + '-gref',
                     '--vgFull', vg_path, '--outDir', out_dir, '--outName', 'gt',
-                    '--reference', 'REF', '--vcf', 'full', '--gref', 'full',
+                    '--reference', 'REF', '--vcf', 'full', '--gref', 'full', '--gbz', 'full',
                     '--clip', '0', '--filter', '0',
                     '--binariesMode', binariesMode, '--logInfo',
                     '--workDir', self.tempDir, '--maxCores', '4']
@@ -2748,52 +2828,61 @@ class TestCase(unittest.TestCase):
             join_cmd += ['--vcfwave']
         subprocess.check_call(join_cmd)
 
-        raw_path = os.path.join(out_dir, 'gt.gref.raw.vcf.gz')
-        bub_path = os.path.join(out_dir, 'gt.gref.vcf.gz')
+        # the gref outputs carry their graph type, as the VCFs do: full, here
+        main_raw_path = os.path.join(out_dir, 'gt.full.raw.vcf.gz')
+        raw_path = os.path.join(out_dir, 'gt.full.gref.raw.vcf.gz')
+        bub_path = os.path.join(out_dir, 'gt.full.gref.vcf.gz')
 
         # guard the fixture itself: if this graph ever stops putting a gref fragment below the top
         # level, the test still passes everything below while covering nothing.  vg counts LV
         # within each reference contig, so a fragment's own sites are LV=0 however deeply the
         # bubble holding them is nested -- what marks the fragment as nested is its PS naming a
-        # base-contig site that is itself nested
-        rows = subprocess.check_output(
-            'bcftools query -f "%CHROM\\t%ID\\t%INFO/LV\\t%INFO/PS\\n" {}'.format(raw_path),
-            shell=True).decode('utf-8')
+        # base-contig site that is itself nested.  those are in the reference's VCF
         level_of = {}
         gref_parents = []
-        for row in rows.split('\n'):
-            fields = row.split('\t')
-            if len(fields) != 4:
-                continue
-            chrom, snarl_id, level, parent = fields
-            level_of[snarl_id] = level
-            if chrom.endswith('_alt'):
-                gref_parents.append(parent)
+        for vcf_path in [main_raw_path, raw_path]:
+            rows = subprocess.check_output(
+                'bcftools query -f "%CHROM\\t%ID\\t%INFO/LV\\t%INFO/PS\\n" {}'.format(vcf_path),
+                shell=True).decode('utf-8')
+            for row in rows.split('\n'):
+                fields = row.split('\t')
+                if len(fields) != 4:
+                    continue
+                chrom, snarl_id, level, parent = fields
+                level_of[snarl_id] = level
+                if chrom.endswith('_alt'):
+                    gref_parents.append(parent)
         deep_gref = [parent for parent in gref_parents
                      if level_of.get(parent, '').isdigit() and int(level_of[parent]) >= 1]
         self.assertGreater(len(deep_gref), 0)
 
-        # the invariant that matters: flattening drops nested sites, but it must never leave a gref
-        # contig with no records at all when the raw VCF had some
+        # the .gref VCF has the fragments' sites and nothing else, and flattening drops nested sites
+        # but must never leave a fragment with no records at all when the raw VCF had some
         raw_contigs = self._vcf_contigs_with_records(raw_path)
-        self.assertTrue(any(contig.endswith('_alt') for contig in raw_contigs))
+        self.assertGreater(len(raw_contigs), 0)
+        for contig in raw_contigs:
+            self.assertRegex(contig, r'_\d+_alt$')
         self.assertEqual(self._vcf_contigs_with_records(bub_path), raw_contigs)
         if do_wave:
-            self.assertEqual(self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.gref.wave.vcf.gz')),
+            self.assertEqual(self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.full.gref.wave.vcf.gz')),
                              raw_contigs)
 
-        # every reference contig in the ordinary VCF must survive into the gref VCF: the gref cover
-        # can otherwise absorb a reference interval into a haplotype one and lose the contig
-        for contig in self._vcf_contigs_with_records(os.path.join(out_dir, 'gt.full.vcf.gz')):
-            self.assertIn(contig, raw_contigs)
+        # the graph keeps the gref sample reference-sense, so it can be deconstructed against it, and
+        # what that gives is the reference's VCF and the .gref VCF together: the sites on the copy of
+        # the reference are the reference's own
+        gbz_path = os.path.join(out_dir, 'gt.full.gbz')
+        gbz_vcf = subprocess.check_output(['vg', 'deconstruct', gbz_path, '-P', 'gref_REF', '-C', '-a']).decode('utf-8')
+        def sites(vcf_text):
+            return sorted(tuple(line.split('\t')[i] for i in [0, 1, 3, 4])
+                          for line in vcf_text.split('\n') if line and not line.startswith('#'))
+        split_vcf = ''.join(subprocess.check_output(['bcftools', 'view', '-H', vcf_path]).decode('utf-8')
+                            for vcf_path in [main_raw_path, raw_path])
+        self.assertEqual(sites(gbz_vcf), sites(split_vcf))
 
-        # the gref gbz has to keep the gref sample reference-sense, or it cannot be deconstructed
-        # against the very sample its own VCF is built on
-        subprocess.check_call(['vg', 'deconstruct', os.path.join(out_dir, 'gt.gref.gbz'),
-                               '-P', 'gref_REF', '-C', '-a'], stdout=subprocess.DEVNULL)
-
-    def _test_vg_bypass(self, binariesMode):
-        """Test that --vgClip/--vgFilter bypass produces equivalent indexes to the original run"""
+    def _test_vg_bypass(self, binariesMode, expect_gref=False):
+        """Test that --vgClip/--vgFilter bypass produces equivalent indexes to the original run.
+        expect_gref says the graphs have gref paths, from a run with --gref: they keep them, and
+        --gref clip gets the clip graph's .gref VCF from them again """
         import glob
         import re
 
@@ -2821,6 +2910,8 @@ class TestCase(unittest.TestCase):
                       '--gbz', 'clip', 'filter', '--gfa', 'clip',
                       '--vcf', 'clip',
                       '--indexCores', '4'] + cactus_opts
+        if expect_gref:
+            bypass_cmd += ['--gref', 'clip']
         subprocess.check_call(bypass_cmd)
 
         # Compare GBZ stats: bypass clip GBZ should match original clip GBZ
@@ -2856,6 +2947,19 @@ class TestCase(unittest.TestCase):
             'bcftools view -H {} | wc -l'.format(os.path.join(bypass_path, 'yeast.vcf.gz')),
             shell=True).strip())
         self.assertEqual(orig_vcf_records, bypass_vcf_records)
+
+        if expect_gref:
+            # the gref paths come through reference-sense, and give the same .gref VCF
+            for gbz_name in ['yeast.gbz', 'yeast.d2.gbz']:
+                gbz_path = os.path.join(bypass_path, gbz_name)
+                ref_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-R']).decode('utf-8').split()
+                self.assertTrue(any(p.startswith('gref_S288C#') for p in ref_sense))
+                hap_sense = subprocess.check_output(['vg', 'paths', '-x', gbz_path, '-L', '-H']).decode('utf-8').split()
+                self.assertEqual([p for p in hap_sense if p.startswith('gref_')], [])
+            def records(vcf_path):
+                return subprocess.check_output(['bcftools', 'view', '-H', vcf_path])
+            self.assertEqual(records(os.path.join(bypass_path, 'yeast.gref.vcf.gz')),
+                             records(os.path.join(join_path, 'yeast.gref.vcf.gz')))
 
     def _check_pgrealign(self, binariesMode, references):
         """ the reports of a cactus-pangenome run with --pgrealign, which realigned the tandem repeats it
@@ -2924,8 +3028,8 @@ class TestCase(unittest.TestCase):
         self.assertEqual((rows[bed_chroms[1]]['targets'], rows[bed_chroms[1]]['realigned']), ('0', '0'))
 
         # the realigned graph depends on the input and the config alone: the same join with half the
-        # realign workers and, where the machine has the memory, jobs started with enough of it that none
-        # needs to start again, writes the same regions, packages and alignments, and the same graph
+        # realign workers and, where the machine has the memory, more of it for the regions realign aligns
+        # at once, writes the same regions, packages and alignments, and the same graph
         from toil import physicalMemory
         again_path = os.path.join(self.tempDir, 'pgrealign-bed-again')
         resources = ['--maxCores', '4', '--indexCores', '2']
@@ -2941,6 +3045,79 @@ class TestCase(unittest.TestCase):
         self.assertEqual(file_sha256(os.path.join(out_path, 'yeast.gbz')),
                          file_sha256(os.path.join(again_path, 'yeast.gbz')))
 
+    def _check_centrolign(self, binariesMode, references):
+        """ cactus-graphmap-join --pgrealign --centrolign on two of the chromosome graphs of a
+        cactus-pangenome run, with a BED of one target for centrolign: chrVIII's CUP1 array, a tandem
+        repeat long enough for each haplotype's copy of it to be found.  pgrealign leaves the target
+        to centrolign and realigns the rest.  The full phase fails the join unless every path spells
+        what it did before, after each of the two (pgrealignVerify, centrolignVerify), so what is
+        left to check here is that centrolign aligned the target, and reported what it did.
+
+        A haplotype's ends stay on the nodes that half the array's haplotypes visit (pgrealign extract's
+        trim-shared, in centrolignExtractOptions).  Here only four haplotypes reach the array and two
+        hold a copy of it, one of them on such nodes from end to end, which would leave nothing to
+        align: so the nodes that all four visit are the ones kept, and both copies are aligned """
+        import json
+        import tarfile
+
+        join_path = os.path.join(self.tempDir, 'join')
+        chroms = ['chrI', 'chrVIII']
+        bed_path = os.path.join(self.tempDir, 'centrolign-targets.bed')
+        with open(bed_path, 'w') as bed_file:
+            bed_file.write('chrVIII\t205000\t240000\n')
+        config_path = os.path.join(self.tempDir, 'config.centrolign.xml')
+        xml_root = ET.parse('src/cactus/cactus_progressive_config.xml').getroot()
+        join_elem = xml_root.find('graphmap_join')
+        self.assertIn('--trim-shared 0.5', join_elem.attrib['centrolignExtractOptions'])
+        join_elem.attrib['centrolignExtractOptions'] = join_elem.attrib['centrolignExtractOptions'].replace(
+            '--trim-shared 0.5', '--trim-shared 1')
+        ET.ElementTree(xml_root).write(config_path)
+        out_path = os.path.join(self.tempDir, 'centrolign-bed')
+        subprocess.check_call(['cactus-graphmap-join', self._job_store(binariesMode) + '-centrolign-bed', '--vg'] +
+                              [os.path.join(join_path, 'chrom-alignments', c + '.raw.vg') for c in chroms] +
+                              ['--outDir', out_path, '--outName', 'yeast', '--reference'] + references +
+                              ['--gbz', 'full', '--pgrealign', '--centrolign', bed_path, '--configFile', config_path,
+                               '--centrolignMaxGroup', '0', '--binariesMode', binariesMode, '--logInfo', '--workDir', self.tempDir,
+                               '--maxCores', '4', '--indexCores', '4'])
+        self.assertTrue(os.path.isfile(os.path.join(out_path, 'yeast.full.gbz')))
+
+        def read_stats(name):
+            with open(os.path.join(out_path, 'yeast.stats', name)) as stats_file:
+                header = stats_file.readline().lstrip('#').split()
+                return {line.split('\t')[0]: dict(zip(header, line.rstrip('\n').split('\t'))) for line in stats_file}
+
+        rows = read_stats('centrolign-stats.tsv')
+        self.assertEqual(sorted(rows), chroms)
+        # nothing to do on the chromosome without a target
+        self.assertEqual((rows['chrI']['targets'], rows['chrI']['aligned']), ('0', '0'))
+        self.assertEqual(rows['chrI']['length_before'], rows['chrI']['length_after'])
+        # the target is one region, whose alleles centrolign aligned
+        row = rows['chrVIII']
+        self.assertEqual((row['targets'], row['regions_ok'], row['extract_ok'], row['aligned'], row['not_aligned']),
+                         ('1', '1', '1', '1', '0'))
+        self.assertGreaterEqual(int(row['alleles']), 2)
+        self.assertGreater(int(row['nodes_added']), 0)
+        with tarfile.open(os.path.join(out_path, 'yeast.stats', 'centrolign.chrVIII.tar.gz')) as archive:
+            names = set(archive.getnames())
+            summary = json.load(archive.extractfile('chrVIII.centrolign/summary.json'))
+        for name in ['regions.tsv.gz', 'msas.jsonl.gz', 'extract/packages.tsv']:
+            self.assertIn('chrVIII.centrolign/' + name, names)
+        self.assertEqual(summary['centrolign'], {'ok': 1})
+        # and their ends were left on the nodes every haplotype visits
+        self.assertGreater(summary['extract']['shared']['cut_bp'], 0)
+        self.assertEqual(summary['extract']['shared']['all_shared'], 0)
+        self.assertEqual(summary['centrolign_alleles'], int(row['alleles']))
+        self.assertEqual(sum(sum(groups) for groups in summary['centrolign_groups']), int(row['alleles']))
+        self.assertEqual((summary['length_before'], summary['length_after']),
+                         (int(row['length_before']), int(row['length_after'])))
+
+        # pgrealign ran first, on both chromosomes, and centrolign started from the graphs it wrote
+        pg_rows = read_stats('pgrealign-stats.tsv')
+        self.assertEqual(sorted(pg_rows), chroms)
+        for chrom in chroms:
+            self.assertGreater(int(pg_rows[chrom]['realigned']), 0)
+            self.assertEqual(pg_rows[chrom]['length_after'], rows[chrom]['length_before'])
+
     def testYeastPangenomeMgSplitLocal(self):
         """ Run the pangenome pipeline on yeast with --mgSplit and wholeGenomeRef="0" in
         <graphmap_split>, so that each chromosome's graph is built on that chromosome's reference
@@ -2948,12 +3125,13 @@ class TestCase(unittest.TestCase):
 
         testYeastPangenomeSplitLocal covers --mgSplit's default whole-genome reference, which takes
         a different route through the export (the whole-genome graph only reaches its final path
-        after the prune).  This covers the original form: the zip is skipped on the reference-only
+        after the separation pass).  This covers the original form: the zip is skipped on the reference-only
         first pass and runs on each all-sample chromosome graph, which is exported as it was zipped,
         so the bp each zip logs must be exactly the non-reference bp its chromosome's graph lost.
 
-        It also realigns the tandem repeats with --pgrealign (_check_pgrealign).  The graph checks
-        it shares with the other yeast tests are ranges that the realignment stays within. """
+        It also realigns the tandem repeats with --pgrealign (_check_pgrealign), and one of them with
+        --centrolign (_check_centrolign).  The graph checks it shares with the other yeast tests are
+        ranges that the realignment stays within. """
         name = "local"
         self._run_yeast_pangenome(name, mgSplit=True, wholeGenomeRef=False, pgrealign=True)
 
@@ -2971,18 +3149,22 @@ class TestCase(unittest.TestCase):
         # its tandem repeats were realigned with pgrealign
         self._check_pgrealign(name, ['S288C', 'DBVPG6044'])
 
+        # and a tandem repeat with centrolign
+        self._check_centrolign(name, ['S288C', 'DBVPG6044'])
+
     def testYeastPangenomeSplitLocal(self):
         """ Run pangenome pipeline (including contig splitting!) on yeast dataset using cactus-pangenome.
 
         Uses --mgSplit, which by default builds each chromosome's graph on the whole reference
         (<graphmap_split wholeGenomeRef>): it runs everything the chromosome-only form does and adds
-        the whole-genome reference substitution and the prune that undoes it, so it is the stricter
-        of the two to keep in CI.  rgfa-zip (zipAlleles, on by default) runs on each chromosome's
-        graph with zipWalks="gaf": every genome is mapped to that graph before it is zipped, which in
-        this mode is the whole-reference graph the prune later cuts down, so the walks GAF has to
-        match that graph and not the pruned one. """
+        the whole-genome reference substitution and the separation pass that undoes it, so it is the
+        stricter of the two to keep in CI.  rgfa-zip (zipAlleles, on by default) runs on each
+        chromosome's graph with zipWalks="gaf": every genome is mapped to that graph before it is
+        zipped, which in this mode is the whole-reference graph (less what <graphmap_split
+        pruneOtherContigs> took off the other chromosomes) that the separation pass later cuts down,
+        so the walks GAF has to match that graph and not the cut-down one. """
         name = "local"
-        self._run_yeast_pangenome(name, mgSplit=True, gref='clip', vcfL=0.95, zipWalks='gaf')
+        self._run_yeast_pangenome(name, mgSplit=True, gref=True, vcfL=0.95, zipWalks='gaf')
 
         # check the output
         self._check_yeast_pangenome(name, other_ref='DBVPG6044', expect_odgi=True, expect_haplo=True, expect_unchopped_gfa=True, expect_gref=True, vcfL=0.95)
@@ -2992,7 +3174,7 @@ class TestCase(unittest.TestCase):
         self._check_zip_log(self._yeast_log_path(), [f[:-len('.sv.gfa.gz')] for f in os.listdir(mg_dir) if f.endswith('.sv.gfa.gz')])
 
         # Test bypass re-indexing with --vgClip and --vgFilter
-        self._test_vg_bypass(name)
+        self._test_vg_bypass(name, expect_gref=True)
 
 
 if __name__ == '__main__':

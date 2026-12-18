@@ -12,9 +12,16 @@ from cactus.paf.paf import *
 from cactus.paf.last_scoring import apply_long_gap, apply_scores_to_config, abpoa_exact_depth, parse_train_file
 from cactus.paf.last_scoring import write_pair_hmm_train_file, pick_train_partners, minigraph_wfa_penalties
 from cactus.paf.pair_hmm_training import maximise, combined_gap, LONG_GAP_OPEN, LONG_GAP_EXTEND
+from cactus.paf.local_alignment import chain_alignments_splitting_ingroups_and_outgroups
 from cactus.paf.local_alignment import chain_tile_trim_filter_one_contig
-from cactus.shared.common import cactusRootPath
+from cactus.paf.local_alignment import chain_alignments, paf_query_bases
+from cactus.paf.local_alignment import CHAIN_MEM_PER_PAF_BYTE, CHAIN_MEM_PER_QUERY_BASE
+from cactus.shared.common import makeURL, cactusRootPath
+from toil.common import Toil
+from toil.job import Job
 from toil.realtimeLogger import RealtimeLogger
+import collections
+import itertools
 import logging
 import os
 import shutil
@@ -72,8 +79,8 @@ class ChainSecondariesTest(unittest.TestCase):
             self.work_dir = work_dir
         def getLocalTempDir(self):
             return tempfile.mkdtemp(dir=self.work_dir)
-        def readGlobalFile(self, file_id, path):
-            shutil.copyfile(file_id, path)
+        def readGlobalFile(self, file_id, path=None):
+            return shutil.copyfile(file_id, path) if path else file_id
         def writeGlobalFile(self, path):
             return path
         def deleteGlobalFile(self, file_id):
@@ -126,6 +133,109 @@ class ChainSecondariesTest(unittest.TestCase):
                 self.assertEqual(self._chain(output_secondaries=True, tags=[tag]),
                                  {('chr1', 'A', 'P'), ('chr1', 'B', 'S'), ('chr2', 'C', 'S')})
                 self.assertEqual(self._chain(output_secondaries=False, tags=[tag]), {('chr1', 'A', 'P')})
+
+class ChainMemoryTest(unittest.TestCase):
+    """ the memory chain_alignments requests for each chain_tile_trim_filter_one_contig it schedules.  paffy tile
+    keeps a count for every base of every query sequence in its input, however few the alignments, so the request
+    has to grow with those sequences as well as with the paf.  It needs paffy on the PATH """
+    QUERIES = {'id=Q|big': 30000000, 'id=Q|small1': 4000000, 'id=Q|small2': 5000000, 'id=Q|small3': 3000000}
+    TARGETS = {'id=T|chr1': 50000000}
+    ALN_LEN = 1000
+
+    class Job:
+        """ just enough of a toil job to schedule on: it keeps the children it is given """
+        def __init__(self, work_dir):
+            self.fileStore = ChainSecondariesTest.FileStore(work_dir)
+            self.memory = 2**30
+            self.children = []
+        def addChildJobFn(self, fn, *args, **kwargs):
+            self.children.append((fn, args, kwargs))
+            return types.SimpleNamespace(rv=lambda: None)
+        def addFollowOnJobFn(self, fn, *args, **kwargs):
+            return types.SimpleNamespace(rv=lambda: None)
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work_dir)
+        self._set_env(max_memory=2**40, default_memory=1)
+
+    def _set_env(self, max_memory, default_memory):
+        # cactus sets these from its command line
+        env = unittest.mock.patch.dict(os.environ, {'CACTUS_BINARIES_MODE': 'local',
+                                                    'CACTUS_MAX_MEMORY': str(max_memory),
+                                                    'CACTUS_DEFAULT_MEMORY': str(default_memory)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _schedule(self, include_inverted, split):
+        """ run chain_alignments on a few alignments of each query to the target and return, for each
+        chain_tile_trim_filter_one_contig it schedules, (the query sequences of its input, the input's size, the
+        memory requested) """
+        paf_path = os.path.join(self.work_dir, 'in.paf')
+        with open(paf_path, 'w') as paf_file:
+            for query, query_length in self.QUERIES.items():
+                for start in 0, 2 * self.ALN_LEN:
+                    paf_file.write('\t'.join(str(x) for x in [
+                        query, query_length, start, start + self.ALN_LEN, '+',
+                        'id=T|chr1', self.TARGETS['id=T|chr1'], start, start + self.ALN_LEN,
+                        self.ALN_LEN, self.ALN_LEN, 255, 'AS:i:900', 'cg:Z:{}='.format(self.ALN_LEN)]) + '\n')
+        params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        if split:
+            # split whatever the size: a file for each contig of 10 Mb or more, the shorter ones in files of up to 10 Mb
+            params.find('blast').set('chainSplitMinSize', '0')
+            params.find('blast').set('chainContigGroupSize', '10000000')
+        job = self.Job(self.work_dir)
+        chain_alignments(job, [paf_path], ['Anc0-Q_vs_T'], 'Anc0', params,
+                         include_inverted_alignments=include_inverted, delete_inputs=False)
+        scheduled = []
+        for fn, args, kwargs in job.children:
+            self.assertIs(fn, chain_tile_trim_filter_one_contig)
+            with open(args[0]) as paf_file:
+                scheduled.append(({line.split('\t')[0] for line in paf_file}, os.path.getsize(args[0]),
+                                  kwargs['memory']))
+        return scheduled
+
+    def _check_memory(self, scheduled):
+        lengths = dict(self.QUERIES, **self.TARGETS)
+        for queries, paf_size, memory in scheduled:
+            self.assertEqual(memory, CHAIN_MEM_PER_PAF_BYTE * paf_size +
+                             CHAIN_MEM_PER_QUERY_BASE * sum(lengths[query] for query in queries), queries)
+
+    def test_paf_query_bases(self):
+        """ each query sequence is counted once, however many alignments it has """
+        paf_path = os.path.join(self.work_dir, 'q.paf')
+        with open(paf_path, 'w') as paf_file:
+            for query, query_length in [('a', 1000), ('b', 500), ('a', 1000)]:
+                paf_file.write('{}\t{}\t0\t100\t+\tt\t7000\t0\t100\t100\t100\t255\n'.format(query, query_length))
+        self.assertEqual(paf_query_bases(paf_path), 1500)
+        open(paf_path, 'w').close()
+        self.assertEqual(paf_query_bases(paf_path), 0)
+
+    def test_unsplit(self):
+        """ one job for the whole paf: every query in it counts, and with the inverted alignments so does the target """
+        for include_inverted in False, True:
+            with self.subTest(include_inverted=include_inverted):
+                scheduled = self._schedule(include_inverted, split=False)
+                self.assertEqual([queries for queries, paf_size, memory in scheduled],
+                                 [set(self.QUERIES) | (set(self.TARGETS) if include_inverted else set())])
+                self._check_memory(scheduled)
+
+    def test_split(self):
+        """ one job per paffy split_file output: a long contig on its own, or a group of short ones.  Each job's
+        request counts only the contigs of its file, and is far more than a multiple of the few hundred bytes of paf """
+        scheduled = self._schedule(include_inverted=True, split=True)
+        self.assertEqual(sorted(sorted(queries) for queries, paf_size, memory in scheduled),
+                         [['id=Q|big'], ['id=Q|small1', 'id=Q|small2'], ['id=Q|small3'], ['id=T|chr1']])
+        self._check_memory(scheduled)
+        for queries, paf_size, memory in scheduled:
+            self.assertGreater(memory, 1000 * paf_size)
+
+    def test_clamped(self):
+        """ the request still honours --defaultMemory and --maxMemory """
+        self._set_env(max_memory=2**40, default_memory=2**32)
+        self.assertEqual([memory for queries, paf_size, memory in self._schedule(False, split=False)], [2**32])
+        self._set_env(max_memory=2**20, default_memory=1)
+        self.assertEqual([memory for queries, paf_size, memory in self._schedule(False, split=False)], [2**20])
 
 class LastScoringTest(unittest.TestCase):
     """ how a last-train model is scaled for abPOA (cactus.paf.last_scoring) """
@@ -341,6 +451,114 @@ class PairHmmTrainFileTest(unittest.TestCase):
         self.assertEqual(pick_train_partners('ref', order, seq_id_map, 1), ['d'])
         self.assertEqual(pick_train_partners('ref', order, seq_id_map, 10), ['a', 'b', 'c', 'd', 'e', 'f'])
         self.assertEqual(pick_train_partners('ref', ['ref', 'tiny'], seq_id_map, 4), [])
+
+class IngroupChainingTest(unittest.TestCase):
+    """ chain_alignments_splitting_ingroups_and_outgroups on a star of four ingroups that make two mutually closest
+    pairs, (A,B) and (C,D), plus an outgroup O.  Chained all together, the six ingroup pairs let each base keep only
+    its best partner, so the primaries never align the pairs to each other.  The pair secondaries made for
+    multifurcations do.  This runs small Toil workflows, and needs paffy on the PATH. """
+    GENOMES = ['A', 'B', 'C', 'D']
+    CHERRIES = [{'A', 'B'}, {'C', 'D'}]
+    LENGTH = 100000
+    STARTS = (0, 50000)
+    ALN_LEN = 45000
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work_dir)
+        # cactus sets these from its command line
+        env = unittest.mock.patch.dict(os.environ, {'CACTUS_BINARIES_MODE': 'local',
+                                                    'CACTUS_MAX_MEMORY': str(2**32),
+                                                    'CACTUS_DEFAULT_MEMORY': str(2**28)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _write_paf(self, name, query, target, identity, score_per_kb):
+        """ two colinear alignments of query to target, as lastz would give for a pair of genomes, with their
+        mismatches in the middle so that paffy trim leaves them whole """
+        path = os.path.join(self.work_dir, name + '.paf')
+        with open(path, 'w') as paf_file:
+            for start in self.STARTS:
+                matches = int(self.ALN_LEN * identity)
+                paf_file.write('\t'.join(str(x) for x in [
+                    'id={}|chr1'.format(query), self.LENGTH, start, start + self.ALN_LEN, '+',
+                    'id={}|chr1'.format(target), self.LENGTH, start, start + self.ALN_LEN,
+                    matches, self.ALN_LEN, 255, 'AS:i:{}'.format(score_per_kb * self.ALN_LEN // 1000),
+                    'cg:Z:{}={}X{}='.format(matches // 2, self.ALN_LEN - matches, matches - matches // 2)]) + '\n')
+        return path
+
+    def _chain_lines(self, pair_secondaries, output_secondaries=False):
+        """ chain the star's alignments and return [(query genome, target genome, tp tag, aligned query bases)], in the
+        order of the output """
+        params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        params.find('blast').set('outputSecondaryAlignments', '1' if output_secondaries else '0')
+        # one file per ingroup pair, the first of the pair the target, as make_paf_alignments makes them
+        ingroup_paths, ingroup_names, ingroup_distances = [], [], []
+        for a, b in itertools.combinations(self.GENOMES, 2):
+            cherry = {a, b} in self.CHERRIES
+            ingroup_paths.append(self._write_paf('{}_vs_{}'.format(a, b), b, a, 0.95 if cherry else 0.80,
+                                                 900 if cherry else 500))
+            ingroup_names.append('Anc0-{}_vs_{}'.format(a, b))
+            ingroup_distances.append(0.1 if cherry else 0.3)
+        # the outgroup is the query, the ingroup the target
+        outgroup_path = self._write_paf('O_vs_A', 'O', 'A', 0.85, 700)
+        run = '{}.{}'.format(int(pair_secondaries), int(output_secondaries))
+        out_path = os.path.join(self.work_dir, 'out.{}.paf'.format(run))
+        options = Job.Runner.getDefaultOptions(os.path.join(self.work_dir, 'js.{}'.format(run)))
+        options.disableCaching = True
+        options.maxCores = 2
+        # with outputSecondaryAlignments the pairs must not be chained again, so they get no distances to be ordered by,
+        # which makes chaining them fail
+        with Toil(options) as toil:
+            ingroup_ids = [toil.importFile(makeURL(path)) for path in ingroup_paths]
+            outgroup_ids = [toil.importFile(makeURL(outgroup_path))]
+            out_id = toil.start(Job.wrapJobFn(chain_alignments_splitting_ingroups_and_outgroups,
+                                              ingroup_ids, ingroup_names, outgroup_ids, ['Anc0-og_0'], 'Anc0', params,
+                                              ingroup_alignment_distances=None if output_secondaries else ingroup_distances,
+                                              pair_secondaries=pair_secondaries))
+            toil.exportFile(out_id, makeURL(out_path))
+        lines = []
+        with open(out_path) as paf_file:
+            for line in paf_file:
+                toks = line.rstrip('\n').split('\t')
+                tp = [tok[5:] for tok in toks[12:] if tok.startswith('tp:A:')][0]
+                lines.append((toks[0].split('|')[0][3:], toks[5].split('|')[0][3:], tp, int(toks[3]) - int(toks[2])))
+        return lines
+
+    def _chain(self, pair_secondaries, output_secondaries=False):
+        """ {(query genome, target genome, tp tag): aligned query bases} of _chain_lines """
+        pairs = collections.Counter()
+        for query, target, tp, aligned in self._chain_lines(pair_secondaries, output_secondaries):
+            pairs[(query, target, tp)] += aligned
+        return pairs
+
+    PRIMARIES = {('A', 'B', 'P'), ('B', 'A', 'P'), ('C', 'D', 'P'), ('D', 'C', 'P'), ('O', 'A', 'P')}
+
+    def test_pair_secondaries_align_every_ingroup_pair(self):
+        pairs = self._chain(pair_secondaries=True)
+        aligned = len(self.STARTS) * self.ALN_LEN
+        # the primaries are unchanged, and the secondaries add every pair they leave out, once
+        self.assertEqual({k for k in pairs if k[2] == 'P'}, self.PRIMARIES)
+        self.assertEqual({k for k in pairs if k[2] == 'S'},
+                         {(a, b, 'S') for a, b in itertools.permutations(self.GENOMES, 2) if {a, b} not in self.CHERRIES})
+        for a, b in itertools.permutations(self.GENOMES, 2):
+            self.assertEqual(pairs[(a, b, 'P')] + pairs[(a, b, 'S')], aligned, '{} to {}'.format(a, b))
+        self.assertEqual(pairs[('O', 'A', 'P')], aligned)
+
+    def test_pair_secondaries_with_tile_secondaries(self):
+        """ with outputSecondaryAlignments="1" the chaining's own secondaries already hold every pair's alignments, so
+        the pairs are not chained again """
+        lines = self._chain_lines(pair_secondaries=True, output_secondaries=True)
+        self.assertEqual(lines, self._chain_lines(pair_secondaries=False, output_secondaries=True))
+        self.assertEqual({(query, target, tp) for query, target, tp, aligned in lines},
+                         self.PRIMARIES | {(a, b, 'S') for a, b in itertools.permutations(self.GENOMES, 2)
+                                           if {a, b} not in self.CHERRIES})
+
+    def test_pooled_chaining_splits_cherries(self):
+        """ why multifurcations get pair secondaries: if this starts aligning across the pairs, paffy tile has changed
+        and multifurcationPairSecondaries may no longer be needed """
+        pairs = self._chain(pair_secondaries=False)
+        self.assertEqual(set(pairs), self.PRIMARIES)
 
 if __name__ == '__main__':
     unittest.main()

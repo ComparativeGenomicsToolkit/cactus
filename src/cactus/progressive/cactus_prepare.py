@@ -39,6 +39,7 @@ from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
 # is_hal_format3 is imported from here too
 from cactus.shared.common import HAL3_PACK_MAGIC, is_hal_format3
+from cactus.shared.common import read_global_file_mutable
 
 from toil.job import Job
 from toil.common import Toil
@@ -189,12 +190,7 @@ def main(toil_mode=False):
     parser.add_argument("--hdf5Codec", choices=["deflate", "lz4", "zstd", "none"], default=None,
                         help="HDF5 compression codec for HAL output (overrides config XML, default=deflate)")
     parser.add_argument("--noValidate", action="store_true",
-                        help="Do not pass --validate to the cactus-align commands. They check "
-                        "each HAL against the sequence that was aligned before writing it out, "
-                        "which is on by default here because the step-by-step recipes are what "
-                        "long cluster runs use, and a truncated input is exactly what goes "
-                        "unnoticed in one. Note this cannot go through --cactusOptions, which "
-                        "every command sees, not just cactus-align.")
+                        help="Do not add --validate to the cactus-align commands, which get it by default")
 
     if not toil_mode:
         parser.add_argument("--defaultCores", type=int, help="Number of cores for each job unless otherwise specified")
@@ -1286,6 +1282,11 @@ def toil_call_align(job, options, seq_file, mc_tree, og_map, event, cigar_name, 
 
     return out_fa_id, out_hal_id    
     
+def hal_append_codec_options(options):
+    """ the --hdf5Codec to give halAppendSubtree.  it writes the final hal, so it needs the codec
+    as much as cactus does.  but it isn't in --halOptions, which also go to tools that only read """
+    return ['--hdf5Codec', options.hdf5Codec] if getattr(options, 'hdf5Codec', None) else []
+
 def wdl_task_hal_append(options):
     s = 'task hal_append_subtree {\n'
     s += '    input {\n'
@@ -1314,7 +1315,7 @@ def wdl_task_hal_append(options):
         s += '        HA_NAMES=(~{sep=" " in_names})\n'    
         s += '        for i in "${!HA_NAMES[@]}"; do\n'
         s += '             halAppendSubtree ./~{{parent_name}} ${{HA_CHILDS[$i]}} ${{HA_NAMES[$i]}} ${{HA_NAMES[$i]}} --merge --hdf5InMemory {}\n'.format(
-            options.halOptions)
+            ' '.join([options.halOptions] + hal_append_codec_options(options)))
         s += '        done\n'
     s += '    >>>\n'
     s += '    runtime {\n'
@@ -1358,7 +1359,7 @@ def toil_call_hal_append_subtrees(job, options, mc_tree, og_map, root_name, root
 
     # donload the root hal file
     root_file = os.path.join(work_dir, '{}.hal'.format(root_name))
-    job.fileStore.readGlobalFile(root_hal_id, root_file, mutable=True)
+    read_global_file_mutable(job, root_hal_id, root_file)
     format3 = is_hal_format3(root_file)
 
     # download the hal files from the file store
@@ -1370,7 +1371,7 @@ def toil_call_hal_append_subtrees(job, options, mc_tree, og_map, root_name, root
         # append to the root (HAL format 3: merge them all at the end)
         if not format3:
             cactus_call(parameters=['halAppendSubtree', root_file, hal_files[-1], event_name, event_name, '--merge', '--hdf5InMemory'] +
-                        options.halOptions.strip().split(' '))
+                        options.halOptions.strip().split(' ') + hal_append_codec_options(options))
     if format3:
         merged_file = os.path.join(work_dir, 'merged.hal')
         hal_merge(merged_file, [root_file] + hal_files, options.configFile)
@@ -1485,6 +1486,8 @@ def main_hal_append_subtrees():
                         "rather than pulling one from quay.io")
     parser.add_argument("--binariesMode", choices=["docker", "local", "singularity"],
                         help="The way to run the Cactus binaries", default=None)
+    parser.add_argument("--hdf5Codec", choices=["deflate", "lz4", "zstd", "none"], default=None,
+                        help="HDF5 compression codec for HAL output (default=deflate)")
     
     options = parser.parse_args()
 
@@ -1540,7 +1543,7 @@ def hal_append_subtrees(job, hal_id, sub_hal_ids, options):
 
     work_dir = job.fileStore.getLocalTempDir()
     hal_path = os.path.join(work_dir, os.path.basename(options.tgtFile))
-    job.fileStore.readGlobalFile(hal_id, hal_path, mutable=True)
+    read_global_file_mutable(job, hal_id, hal_path)
 
     if is_hal_format3(hal_path):
         # HAL format 3: one hal merge of the target and every subtree, in their order
@@ -1558,7 +1561,8 @@ def hal_append_subtrees(job, hal_id, sub_hal_ids, options):
         job.fileStore.readGlobalFile(sub_id, sub_path)
         anc_name = cactus_call(parameters=['halStats', '--root', sub_path], check_output=True).strip()
         # note: halAppendSubtree is unusably slow without --inMemory, so we just hardcode
-        cactus_call(parameters=['halAppendSubtree', hal_path, sub_path, anc_name, anc_name, '--merge', '--hdf5InMemory'])
+        cactus_call(parameters=['halAppendSubtree', hal_path, sub_path, anc_name, anc_name, '--merge', '--hdf5InMemory'] +
+                    hal_append_codec_options(options))
         os.remove(sub_path)
 
     return job.fileStore.writeGlobalFile(hal_path)

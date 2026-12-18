@@ -129,7 +129,21 @@ pushd minigraph
 # per haplotype (200 s for the five largest on chr1 and chr9 at 8,11,1, against 9 ms with it).
 # fix-reversed-cigar: a stock bug (since r508, lh3/minigraph#87) printed the cg of every record
 # after a query's first reverse-strand stable-coordinate record with its ops reversed.
-git checkout c59d03d23c3045515fba4790acdc3e8aa0e038db
+# par-align-default: --par-align (parallel base alignment of one query's anchor gaps, byte-identical
+# output) is on by default; --no-par-align turns it off.
+# ggs-cnv: opt-in --ggs-cnv, graph generation that places copy-number variants by their own
+# sequence (off by default in minigraph, output unchanged without it; cactus's config turns it on).
+# canonical-ins-order: the segments added for one input file are numbered by where they attach and
+# what they insert, not by the order of the file's contigs, which used to change the graph later on.
+# ggs-ends: opt-in --ggs-ends, graph generation that adds a query's overhang past a chromosome end of
+# the graph as a tip attached at one side (off by default in minigraph; cactus's config turns it on,
+# with the telomere anchors of <graphmap telomereAnchors>).
+# ggs-ends-one-tip: a contig end is added as a tip once at most.  It could be added twice, near two chromosome
+# ends, which is not a valid rGFA: vg snarls failed on it in zip_alleles ("path of name X already exists").
+# gc-rescue: opt-in --gc-rescue, mapping that keeps the linear chains graph chaining loses although
+# they overlap no other alignment of the query, such as a short flank between a contig end and a
+# rearrangement (off by default in minigraph; cactus's config turns it on for mapping).
+git checkout c4e9cd598df588f80defaed522cec228898da052
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
@@ -254,7 +268,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools.git
 cd cactus-gfa-tools
-git checkout a2e932793f06573eb4e63f67485702f8565cf314
+git checkout 5c5f69705c7a8984cc4b6f35b723891872be067c
 make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd paf2lastz | grep so | wc -l) -eq 0 ]]
 then
@@ -280,6 +294,13 @@ then
 else
 	 exit 1
 fi
+# paf-unalign (<graphmap PAFOneToOneFilter> and <graphmap PAFDivergentStretchFilter>)
+if [[ $STATIC_CHECK -ne 1 || $(ldd paf-unalign | grep so | wc -l) -eq 0 ]]
+then
+	 mv paf-unalign ${binDir}
+else
+	 exit 1
+fi
 # rgfa-zip (<graphmap zipAlleles>) runs minimap2 itself, always the one cactus puts in ${binDir} above
 if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-zip | grep so | wc -l) -eq 0 ]]
 then
@@ -290,6 +311,13 @@ fi
 if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-split | grep so | wc -l) -eq 0 ]]
 then
 	 mv rgfa-split ${binDir}
+else
+	 exit 1
+fi
+# rgfa-bin (<graphmap_split kmerBinning>): bins contigs by k-mers for --mgSplit
+if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-bin | grep so | wc -l) -eq 0 ]]
+then
+	 mv rgfa-bin ${binDir}
 else
 	 exit 1
 fi
@@ -324,7 +352,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/hal2vg.git
 cd hal2vg
-git checkout 3fbcc010f29757dfb07741350ef2dc97b045420c
+git checkout 5e8fdab7d3427d4f866bdc34cb0f77151219b07f
 git submodule update --init --recursive
 # makeBinRelease and the Dockerfile set ENABLE_PHYLOP, ENABLE_UDC and KENTSRC for cactus's own
 # hal, whose phast and kent sit beside it.  hal2vg builds a second hal with neither, so those
@@ -352,8 +380,10 @@ if [[ $isMac -eq 1 ]]
 then
 	 # There is no Mac release binary, so build it.  Its Makefile finds Homebrew's dependencies
 	 # itself and chooses its own flags.
-	 git clone --recursive --branch v1.78.0 https://github.com/vgteam/vg.git
+	 git clone --recursive https://github.com/vgteam/vg.git
 	 cd vg
+	 git checkout e4c20055133214bbfddb3c8d0d62ebe80e574dbd
+	 git submodule update --init --recursive
 	 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS make -j ${numcpu}
 	 # vg links some of the libraries it builds (libvgio, libhts, ...) from its own lib/ by absolute
 	 # path.  Copy them to ${libDir}, have vg and each other find them through vg's rpath, and
@@ -378,7 +408,7 @@ then
 	 done
 	 mv bin/vg ${binDir}
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/vgteam/vg/releases/download/v1.78.0/vg
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.e4c20055133214bbfddb3c8d0d62ebe80e574dbd -O vg
 	 chmod +x vg
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vg | grep so | wc -l) -eq 0 ]]
 	 then
@@ -392,7 +422,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout f413472dfb52d04043ca6792af01589a3d5dfd59
+git checkout 30b42433b602f6cbeabf2a160c8fca1dd6de8f54
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then
@@ -555,15 +585,12 @@ else
     exit 1
 fi
 
-# vcfwave
+# vcfwave and the other vcflib tools: on Linux downloadVCFWave always builds them fully static,
+# and fails if they are not, so they go in the binary release too
 cd ${CWD}
-# todo: it's be nice to figure out a static build. for now we skip entirely if static enabled.
-if [[ $STATIC_CHECK -ne 1 ]]
-then
-    build-tools/downloadVCFWave
-    cd ${CWD}
-    mkdir -p ${pangenomeBuildDir}
-fi
+build-tools/downloadVCFWave
+cd ${CWD}
+mkdir -p ${pangenomeBuildDir}
 
 cd ${CWD}
 rm -rf ${pangenomeBuildDir}

@@ -10,21 +10,24 @@ Released under the MIT license, see LICENSE.txt
 
 from toil.job import Job
 from toil.statsAndLogging import logger
-from toil.lib.bioio import getLogLevelString
 from toil.realtimeLogger import RealtimeLogger
 from sonLib.bioio import newickTreeParser
 import glob
 import os
+import re
 import shutil
 import math
 import copy
+import tarfile
 from Bio import SeqIO
-from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances
-from cactus.shared.common import cactus_call, getOptionalAttrib, zip_gz, cactus_walltime
+from cactus.paf.paf import get_event_pairs, get_leaves, get_node, get_distances, multifurcation_pair_secondaries
+from cactus.shared.common import cactus_call, cactus_call_kegalign, getOptionalAttrib, zip_gz, cactus_walltime
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.preprocessor.unmasking import unmask_contigs_all
 from cactus.preprocessor.cactus_preprocessor import clean_if_different
 from cactus.shared.common import cactus_clamp_memory
+from cactus.shared.common import fasta_raw_size
+from cactus.shared.common import getLogLevelString
 
 def get_divergence_class(distance, params):
     """ The <constants><divergences> bucket a pair at the given distance falls in ("one" through
@@ -37,6 +40,25 @@ def get_divergence_class(distance, params):
         if distance <= float(divergences.attrib[i]):
             return i
     return "default"
+
+
+def get_gpu_aligner(params):
+    """ The aligner that <blast gpu> runs in place of lastz (<blast gpuAligner>): "hspz" for hspZ, whose HSPs
+    cactus-hspz has lastz extend, or "kegalign".  A configuration without the attribute is one from before hspZ,
+    which has no hspzArguments either, and gets KegAlign as it did """
+    aligner = getOptionalAttrib(params.find("blast"), 'gpuAligner', typeFn=str, default='kegalign').lower()
+    if aligner not in ('kegalign', 'hspz'):
+        raise RuntimeError('<blast gpuAligner> must be kegalign or hspz, not {}'.format(aligner))
+    return aligner
+
+
+def get_hspz_cores(params):
+    """ The cores of the job that runs hspZ: those of a lastz job (<blast cpu>, which is --lastzCores), up to
+    the <blast hspzCpu> that hspZ has a use for beside a GPU.  None, for Toil's default, without the first """
+    blast_node = params.find("blast")
+    lastz_cores = getOptionalAttrib(blast_node, 'cpu', typeFn=int, default=None)
+    hspz_cores = getOptionalAttrib(blast_node, 'hspzCpu', typeFn=int, default=None)
+    return min(lastz_cores, hspz_cores) if lastz_cores and hspz_cores else lastz_cores
 
 
 def get_lastz_walltime(distance, params, chunk_a, chunk_b):
@@ -67,7 +89,94 @@ def get_lastz_walltime(distance, params, chunk_a, chunk_b):
     return base
 
 
-def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
+def get_lastz_params(genome_A, genome_B, distance, params):
+    """ The options of the pair's divergence class, for the aligner that <blast gpu> and gpuAligner make it """
+    lastz_params_node = params.find("blast")
+    gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
+    hspz = gpu > 0 and get_gpu_aligner(params) == 'hspz'
+    kegalign = gpu > 0 and not hspz
+    lastz_divergence_node = lastz_params_node.find("hspzArguments" if hspz else "kegalignArguments" if kegalign else "lastzArguments")
+    divergences = params.find("constants").find("divergences")
+    lastz_params = lastz_divergence_node.attrib[get_divergence_class(distance, params)]
+    if not getOptionalAttrib(divergences, 'useDefault', typeFn=bool, default=False):
+        logger.info("For distance {} for genomes {}, {} using {} lastz parameters".format(distance, genome_A,
+                                                                                          genome_B, lastz_params))
+    return lastz_params
+
+
+# Memory for each lastz of a job that runs one a core (cactus-hspz --segmentsIn), for where that comes to more than
+# the job has by the size of its pair of genomes (15 bytes a base, as hspZ's job).  A lastz holds the sequences its
+# segments are in, so a job's worth of them on a small pair needs more than the pair's size says.  Measured in a
+# busco5 run (human, mouse, opossum, chicken, gar) with 32 cores: 1.2 GiB a lastz at most over 16 whole-genome
+# pairs, with chromosomes of up to 760 Mbp; and 18 to 20 GiB a job on pairs of 1.3 to 2.3 Gbp, which 15 bytes a
+# base gives 19 to 32
+LASTZ_MEMORY_PER_CORE = 3 * 2**29
+
+
+def get_hspz_lastz_memory(memory, cores, genome_A, genome_B):
+    """ The memory of the job that runs lastz on hspZ's segments: that of hspZ's job (memory), which goes by the
+    size of the pair, or what its lastz processes, one for each of its cores, need between them if that is more """
+    # a lastz cannot hold more than both genomes, the query's a second time for its other strand, and what it
+    # allocates whatever the sequences (80 MB for its traceback): the bound that matters for small genomes
+    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * (genome_A.size + genome_B.size))
+    return cactus_clamp_memory(max(memory, (cores if cores else 1) * per_core))
+
+
+# Memory for kegalign itself, for each byte of the pair of genomes it is given.  KegAlign's job runs kegalign and,
+# beside it, a lastz on each of the job's cores, and the 15 bytes a base of the pair that a lastz job has is not
+# enough for that on a small pair.  Spotted gar and chicken (2.27 Gbp) on 32 cores had 31.8 GiB by it and needed
+# 45.5: kegalign 8.3 GiB at most, which is 3.9 bytes a base, and 31 lastz 37.7 GiB between them, the largest 1.4.
+# The kernel killed kegalign, or a lastz, ten minutes into the job
+KEGALIGN_MEMORY_PER_BASE = 6
+
+
+def get_kegalign_memory(memory, cores, genome_A, genome_B):
+    """ The memory of KegAlign's job, which runs kegalign and, beside it, a lastz for each of the job's cores: by
+    the size of the pair (memory), or what those need between them if that is more, as it is for a small pair on
+    many cores """
+    size = genome_A.size + genome_B.size
+    per_core = min(LASTZ_MEMORY_PER_CORE, 2**27 + 2 * size)
+    return cactus_clamp_memory(max(memory, KEGALIGN_MEMORY_PER_BASE * size + (cores if cores else 1) * per_core))
+
+
+def run_hspz(job, name_A, genome_A, name_B, genome_B, distance, params):
+    """ The GPU half of an alignment with hspZ (<blast gpuAligner="hspz">): its seeding and gap-free extension,
+    which leave the HSPs they find as lastz segment files.  lastz's gapped extension of them is most of the
+    work, and uses no GPU, so it is not done here, where it would keep the GPUs from the next pair: run_lastz
+    follows this job with the cores of a lastz job and no GPU, and its alignments are this job's """
+    work_dir = job.fileStore.getLocalTempDir()
+    genome_a_file = os.path.join(work_dir, '{}.fa'.format(name_A))
+    genome_b_file = os.path.join(work_dir, '{}.fa'.format(name_B))
+    job.fileStore.readGlobalFile(genome_A, genome_a_file)
+    job.fileStore.readGlobalFile(genome_B, genome_b_file)
+
+    lastz_params_node = params.find("blast")
+    gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
+    cpu = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)
+    # cactus-hspz takes the options of both halves, and gives hspZ its own
+    hspz_cmd = ['cactus-hspz', os.path.basename(genome_a_file), os.path.basename(genome_b_file)] + \
+        get_lastz_params(genome_A, genome_B, distance, params).split(' ') + \
+        ['--gpus={}'.format(gpu), '--threads={}'.format(int(job.cores)), '--segmentsOut=segments']
+    cactus_call(parameters=hspz_cmd, work_dir=work_dir, gpus=gpu, cpus=int(job.cores), job_memory=job.memory)
+
+    # a file for each query interval, reference bin and strand: one file for the job store
+    segments_tar = os.path.join(work_dir, 'segments.tar')
+    with tarfile.open(segments_tar, 'w') as tar:
+        tar.add(os.path.join(work_dir, 'segments'), arcname='segments')
+    segments_id = job.fileStore.writeGlobalFile(segments_tar, cleanup=True)
+
+    # lastz's job has what this one has on disk and the segments again, unpacked.  That it asks for more than this
+    # job, in anything, is also what has Toil start it as a job at all: Toil runs a job's only successor in the
+    # job's own allocation whenever its cores, memory and disk are no more than the job's (it does not look at
+    # accelerators, up to Toil 9.6 at least: https://github.com/DataBiosphere/toil/pull/5740 has it do so), and
+    # that would be lastz in the allocation with the GPUs
+    return job.addFollowOnJobFn(run_lastz, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=segments_id,
+                                cores=cpu, disk=job.disk + 2 * os.path.getsize(segments_tar),
+                                memory=get_hspz_lastz_memory(job.memory, cpu, genome_A, genome_B),
+                                walltime=cactus_walltime(get_lastz_walltime(distance, params, genome_A, genome_B))).rv()
+
+
+def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params, hspz_segments=None):
     # Create a local temporary file to put the alignments in.
     work_dir = job.fileStore.getLocalTempDir()
     alignment_file = os.path.join(work_dir, '{}_{}.paf'.format(name_A, name_B))
@@ -82,13 +191,20 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
     lastz_params_node = params.find("blast")
     gpu = getOptionalAttrib(lastz_params_node, 'gpu', typeFn=int, default=0)
     cpu = getOptionalAttrib(lastz_params_node, 'cpu', typeFn=int, default=None)        
-    lastz_divergence_node = lastz_params_node.find("kegalignArguments" if gpu else "lastzArguments")
-    divergences = params.find("constants").find("divergences")
-    lastz_params = lastz_divergence_node.attrib[get_divergence_class(distance, params)]
-    if not getOptionalAttrib(divergences, 'useDefault', typeFn=bool, default=False):
-        logger.info("For distance {} for genomes {}, {} using {} lastz parameters".format(distance, genome_A,
-                                                                                          genome_B, lastz_params))
-    if gpu:
+    hspz = gpu > 0 and get_gpu_aligner(params) == 'hspz'
+    kegalign = gpu > 0 and not hspz
+    lastz_params = get_lastz_params(genome_A, genome_B, distance, params)
+    if hspz:
+        # hspZ has found the HSPs, in the job that had the GPUs (run_hspz): this one has lastz extend them
+        if hspz_segments is None:
+            raise RuntimeError('With <blast gpuAligner="hspz"> the lastz job follows run_hspz, which gives it hspZ\'s segments')
+        with tarfile.open(job.fileStore.readGlobalFile(hspz_segments)) as tar:
+            tar.extractall(work_dir, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+        lastz_bin = 'cactus-hspz'
+        suffix_a, suffix_b = '', ''
+        lastz_params += ' --segmentsIn=segments --threads={}'.format(int(job.cores))
+        gpu = 0
+    elif kegalign:
         lastz_bin = 'run_kegalign'
         suffix_a, suffix_b = '', ''
         assert gpu > 0
@@ -106,29 +222,11 @@ def run_lastz(job, name_A, genome_A, name_B, genome_B, distance, params):
         
     # note: it's very important to set the work_dir here, because cactus_call is not able to
     # sort out the mount directory by itself, presumably due to square brackets...
-    kegalign_messages = cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, returnStdErr=gpu>0, gpus=gpu,
-                                    cpus=cpu, job_memory=job.memory)
-
-    if gpu:
-        # run_kegalign can crash and still exit 0, so it's worth taking a moment to check the log for errors
-        kegalign_messages = kegalign_messages.lower()
-        for line in kegalign_messages.split("\n"):
-            if not line.startswith("signals delivered"):
-                for keyword in ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']:
-                    if keyword in line and 'signals' not in line:
-                        job.fileStore.logToMaster("KegAlign offending line: " + line)  # Log the messages
-                        raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(lastz_cmd, keyword))
-
-        # kegalign will write an invalid file if the output is empty.  correct it here!
-        empty_output = False
-        with open(alignment_file, 'r') as alignment_fh:
-            first_line = alignment_fh.readline()
-            if first_line.lower().startswith('no alignment'):
-                empty_output = True
-                assert os.path.getsize(alignment_file) < 32
-        if empty_output:
-            with open(alignment_file, 'w') as alignment_fh:
-                pass
+    if kegalign:
+        # run_kegalign can crash and still exit 0: this looks at more than how it exited
+        cactus_call_kegalign(lastz_cmd, alignment_file, work_dir, job.fileStore, gpus=gpu, cpus=cpu, job_memory=job.memory)
+    else:
+        cactus_call(parameters=lastz_cmd, outfile=alignment_file, work_dir=work_dir, gpus=gpu, cpus=cpu, job_memory=job.memory)
 
     alignment_file = left_align_paf(alignment_file, [genome_a_file, genome_b_file], lastz_params_node, job)
 
@@ -474,7 +572,7 @@ def chunked_alignment_memory(genome_a, genome_b, params):
     fastga = getOptionalAttrib(blast_node, 'mapper', typeFn=str) == 'fastga'
     chunk_attr = 'bigChunkSize' if gpu or fastga else 'chunkSize'
     return cactus_clamp_memory(max(1.2 * float(blast_node.attrib[chunk_attr]),
-                                   genome_a.size, genome_b.size))
+                                   fasta_raw_size(genome_a), fasta_raw_size(genome_b)))
 
 
 # Seconds of faffy chunk per GB of input fasta.  The 577-way blast logs have 8040 chunk calls
@@ -487,8 +585,9 @@ def chunked_alignment_walltime(genome_a, genome_b):
     """ Walltime for a make_chunked_alignments job: one faffy chunk pass over each genome, then a
     writeGlobalFile per chunk.  Both terms scale with the two genomes, which are real FileIDs at
     every call site -- where unmasking has replaced them with promises, pass the pre-unmask sizes,
-    which are the same bytes since unmasking only changes case. """
-    seq_size = genome_a.size + genome_b.size
+    which are the same bytes since unmasking only changes case.  Uncompressed: the whole genomes
+    are kept bgzipped. """
+    seq_size = fasta_raw_size(genome_a) + fasta_raw_size(genome_b)
     return cactus_walltime(CHUNK_SECS_PER_GB * seq_size / 1e9, io_bytes=2 * seq_size)
 
 
@@ -525,11 +624,21 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
         for j, chunk_b in enumerate(chunks_b):
             mappers = { "lastz":run_lastz, "minimap2":run_minimap2, "fastga":run_fastga}
             mappingFn = mappers[params.find("blast").attrib["mapper"]]
+            cores = lastz_cores
+            if mappingFn is run_lastz and gpu and get_gpu_aligner(params) == 'hspz':
+                # hspZ has the GPUs in a job of its own, with the few cores it has a use for: it has run_lastz
+                # follow it, with lastz_cores and no GPU
+                mappingFn = run_hspz
+                cores = get_hspz_cores(params)
             memory = lastz_memory if lastz_memory else max(200000000, 15*(chunk_a.size+chunk_b.size))
+            disk = max(4*(chunk_a.size+chunk_b.size), memory)
+            if mappingFn is run_lastz and gpu and not lastz_memory:
+                # KegAlign, which has a lastz on each of the job's cores at once
+                memory = get_kegalign_memory(memory, cores, chunk_a, chunk_b)
             chunked_alignment_files.append(job.addChildJobFn(mappingFn, '{}_{}'.format(event_a, i), chunk_a,
                                                              '{}_{}'.format(event_b, j), chunk_b, distance, params,
-                                                             cores=lastz_cores,
-                                                             disk=max(4*(chunk_a.size+chunk_b.size), memory),
+                                                             cores=cores,
+                                                             disk=disk,
                                                              memory=cactus_clamp_memory(memory),
                                                              accelerators=accelerators,
                                                              walltime=cactus_walltime(get_lastz_walltime(distance, params, chunk_a, chunk_b))).rv())
@@ -541,7 +650,7 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
     dechunks = min(len(chunked_alignment_files), 2 * dechunk_batch_size)
     return job.addFollowOnJobFn(combine_chunks, chunked_alignment_files, dechunk_batch_size,
                                 walltime=cactus_walltime(DECHUNK_SECS_PER_CHUNK * dechunks,
-                                                         io_bytes=8 * (genome_a.size + genome_b.size))).rv()  # Combine the chunked alignment files
+                                                         io_bytes=8 * (fasta_raw_size(genome_a) + fasta_raw_size(genome_b)))).rv()  # Combine the chunked alignment files
 
 
 def invert_alignments(job, alignment_file):
@@ -564,8 +673,8 @@ def make_ingroup_to_outgroup_alignments_0(job, ingroup_event, outgroup_events, e
     # is a promise here, so estimate it from the sequence that went into it: on a repeat-rich
     # genome the ingroup-to-outgroups paf runs to several times the sequence, and this job
     # otherwise falls back on the 2 Gi default and overruns it by orders of magnitude.
-    alignment_seq_size = (event_names_to_sequences[ingroup_event.iD].size +
-                          sum(event_names_to_sequences[outgroup.iD].size for outgroup in outgroup_events))
+    alignment_seq_size = (fasta_raw_size(event_names_to_sequences[ingroup_event.iD]) +
+                          sum(fasta_raw_size(event_names_to_sequences[outgroup.iD]) for outgroup in outgroup_events))
     alignment_disk = 10 * alignment_seq_size
     # The walltime uses the same proxy for the same reason: paffy invert ran at 65 s/GB of paf at
     # p90 across the 1726 inverts in the 577-way blast logs, and the paf is about 2x its sequence
@@ -588,14 +697,15 @@ def make_ingroup_to_outgroup_alignments_1(job, ingroup_event, outgroup_events, e
                                        ingroup_event.iD, event_names_to_sequences[ingroup_event.iD], distances[ingroup_event, outgroup], params,
                                        memory=chunked_alignment_memory(event_names_to_sequences[outgroup.iD],
                                                                        event_names_to_sequences[ingroup_event.iD], params),
-                                       disk=4*(event_names_to_sequences[ingroup_event.iD].size+event_names_to_sequences[outgroup.iD].size),
+                                       disk=4*(fasta_raw_size(event_names_to_sequences[ingroup_event.iD]) +
+                                               fasta_raw_size(event_names_to_sequences[outgroup.iD])),
                                        walltime=chunked_alignment_walltime(event_names_to_sequences[outgroup.iD],
                                                                            event_names_to_sequences[ingroup_event.iD])).rv()
 
     #  post process the alignments and recursively generate alignments to remaining outgroups
     # Memory: paffy to_bed creates SequenceCountArray (2 bytes per base) for query (ingroup) sequences
-    ingroup_size = event_names_to_sequences[ingroup_event.iD].size
-    outgroup_size = event_names_to_sequences[outgroup.iD].size
+    ingroup_size = fasta_raw_size(event_names_to_sequences[ingroup_event.iD])
+    outgroup_size = fasta_raw_size(event_names_to_sequences[outgroup.iD])
     return root_job.addFollowOnJobFn(make_ingroup_to_outgroup_alignments_2, alignment, ingroup_event, outgroup_events[1:],
                                      event_names_to_sequences, distances, params,
                                      disk=4*(ingroup_size + outgroup_size),
@@ -716,9 +826,16 @@ def merge_alignments(job, alignment_file1, alignment_file2, has_resources=False)
 
 def chain_alignments_splitting_ingroups_and_outgroups(job, ingroup_alignment_files, ingroup_alignment_names,
                                                       outgroup_alignment_files, outgroup_alignment_names,
-                                                      reference_event_name, params, total_sequence_size=0):
+                                                      reference_event_name, params, total_sequence_size=0,
+                                                      ingroup_alignment_distances=None, pair_secondaries=False,
+                                                      pair_secondary_files=None):
     """ Chains/tiles/etc. the ingroup alignments to each other so that every ingroup sequence has a primary alignment to
-    another ingroup sequence, and separately each outgroup sequence has a primary alignment to an ingroup."""
+    another ingroup sequence, and separately each outgroup sequence has a primary alignment to an ingroup.
+
+    If pair_secondaries is set, each ingroup alignment file (pair of ingroups) is first chained on its own as well,
+    and the results are added to the output as secondaries, closest pair (by ingroup_alignment_distances) first
+    (see multifurcation_pair_secondaries).  They come back here as pair_secondary_files.  With outputSecondaryAlignments
+    they are not needed: the chaining's own secondaries hold every pair alignment that is not a primary."""
 
     # Check we have the expected number of alignment files
     assert len(ingroup_alignment_files) == len(ingroup_alignment_names)
@@ -728,6 +845,34 @@ def chain_alignments_splitting_ingroups_and_outgroups(job, ingroup_alignment_fil
     chain_split_min_size = int(params.find("blast").attrib.get("chainSplitMinSize", "1000000000"))
     ingroup_size = sum(f.size for f in ingroup_alignment_files)
     outgroup_size = sum(f.size for f in outgroup_alignment_files)
+
+    # with outputSecondaryAlignments the chaining's own secondaries already hold the pairs' alignments, in chain score
+    # order, which aligned the evolver mammals as a star about as well as closest pair first
+    if pair_secondaries and int(params.find("blast").attrib["outputSecondaryAlignments"]):
+        pair_secondaries = False
+
+    if pair_secondaries:
+        # Chain each pair of ingroups on its own, keeping the input files for the chaining of them all together, which
+        # deletes them, so it runs after
+        pair_order = sorted(range(len(ingroup_alignment_files)),
+                            key=lambda i: (ingroup_alignment_distances[i], ingroup_alignment_names[i]))
+        pair_secondary_files = []
+        for i in pair_order:
+            pair_size = ingroup_alignment_files[i].size
+            pair_secondary_files.append(job.addChildJobFn(chain_alignments, [ingroup_alignment_files[i]],
+                                                          [ingroup_alignment_names[i]], reference_event_name, params,
+                                                          total_sequence_size=total_sequence_size,
+                                                          delete_inputs=False,
+                                                          disk=6 * pair_size,
+                                                          memory=cactus_clamp_memory(2 * min(pair_size,
+                                                                                             chain_split_min_size)),
+                                                          walltime=cactus_walltime(200 * pair_size / 1e9,
+                                                                                   io_bytes=4 * pair_size)).rv())
+        return job.addFollowOnJobFn(chain_alignments_splitting_ingroups_and_outgroups,
+                                    ingroup_alignment_files, ingroup_alignment_names,
+                                    outgroup_alignment_files, outgroup_alignment_names,
+                                    reference_event_name, params, total_sequence_size=total_sequence_size,
+                                    pair_secondary_files=pair_secondary_files, walltime=cactus_walltime()).rv()
 
     # Chain and pick the primary alignments of the ingroups to each other
     # bound the memory requested by the threshold at which split up the paf file by contig
@@ -766,17 +911,56 @@ def chain_alignments_splitting_ingroups_and_outgroups(job, ingroup_alignment_fil
     # Merge the resulting two alignment files into a single set of alignments
     # (both inputs are promises, so this is merge_alignments' coordination instance -- it schedules
     # the sized one, which is where the merging happens)
-    return job.addFollowOnJobFn(merge_alignments, chained_ingroup_alignments, chained_outgroup_alignments,
-                                walltime=cactus_walltime()).rv()
+    merge_job = job.addFollowOnJobFn(merge_alignments, chained_ingroup_alignments, chained_outgroup_alignments,
+                                     walltime=cactus_walltime())
+    if pair_secondary_files:
+        return merge_job.addFollowOnJobFn(add_secondary_alignments, merge_job.rv(), pair_secondary_files,
+                                          walltime=cactus_walltime()).rv()
+    return merge_job.rv()
 
-def concat_global_files(job, file_ids, output_path):
-    """Download and concatenate file_ids into output_path, deleting each from the job store after use."""
+
+def add_secondary_alignments(job, alignment_file, secondary_files, has_resources=False):
+    """ Append the alignments of secondary_files, in order, to those of alignment_file as secondaries, leaving out
+    the ones that are already there (whatever their chaining tags) """
+    if not has_resources:
+        # unpack promises for disk requirement
+        paf_size = alignment_file.size + sum(f.size for f in secondary_files)
+        # the alignments are only streamed through, but the keys of the first file's are kept in memory
+        return job.addChildJobFn(add_secondary_alignments, alignment_file, secondary_files, has_resources=True,
+                                 disk=2 * paf_size, memory=cactus_clamp_memory(alignment_file.size),
+                                 walltime=cactus_walltime(100 * paf_size / 1e9, io_bytes=2 * paf_size)).rv()
+
+    def paf_key(line):
+        toks = line.rstrip('\n').split('\t')
+        return hash('\t'.join(toks[:9] + [tok for tok in toks[12:] if tok.startswith('cg:')]))
+
+    work_dir = job.fileStore.getLocalTempDir()
+    output_path = os.path.join(work_dir, 'output_alignments.paf')
+    keys = set()
+    with open(output_path, 'w') as output_file:
+        with open(job.fileStore.readGlobalFile(alignment_file)) as input_file:
+            for line in input_file:
+                output_file.write(line)
+                keys.add(paf_key(line))
+        for secondary_file in secondary_files:
+            with open(job.fileStore.readGlobalFile(secondary_file)) as input_file:
+                for line in input_file:
+                    if paf_key(line) not in keys:
+                        line, tagged = re.subn('\ttp:A:.', '\ttp:A:S', line, count=1)
+                        output_file.write(line if tagged else line.rstrip('\n') + '\ttp:A:S\n')
+    for file_id in [alignment_file] + secondary_files:
+        job.fileStore.deleteGlobalFile(file_id)
+    return job.fileStore.writeGlobalFile(output_path)
+
+def concat_global_files(job, file_ids, output_path, delete=True):
+    """Download and concatenate file_ids into output_path, deleting each from the job store after use if delete."""
     with open(output_path, 'wb') as outf:
         for file_id in file_ids:
             local_path = job.fileStore.readGlobalFile(file_id)
             with open(local_path, 'rb') as inf:
                 shutil.copyfileobj(inf, outf)
-            job.fileStore.deleteGlobalFile(file_id)
+            if delete:
+                job.fileStore.deleteGlobalFile(file_id)
 
 
 # Seconds per GB of input paf for the whole chain -> tile -> trim -> filter -> rechain -> filter
@@ -785,9 +969,45 @@ def concat_global_files(job, file_ids, output_path):
 # worst case is a 1.7 GB input, i.e. it is the fixed cost showing through rather than a slow rate.
 CHAIN_SECS_PER_GB = 400
 
+# Memory for the same pipeline: bytes per byte of input paf, plus bytes per base of the paf's query sequences.
+#
+# The paf: paffy chain and paffy tile each hold every record, one feeding the other.  Sampling the resident
+# memory of the whole pipeline (which is what a batch system limits; the peak cactus logs is that of its
+# largest process) gave 2.8 - 3.8 bytes per byte of paf on alignments of vertebrate genomes as the aligner
+# writes them, at 240 - 340 bytes a record, and 5.0 on synthetic records of 145 bytes.
+#
+# The query sequences: paffy tile keeps a 16-bit count for every base of every query sequence in its input
+# (get_alignment_count_array), however few the alignments.  That is 0.5 Gi for a human chr1 and 8.8 Gi for a
+# paf with 4.7 Gb of queries, and sizing the job from the paf alone left it out: in each of four runs of a
+# five-vertebrate alignment the same 2 of ~120 jobs, on unsplit 0.7 - 0.9 GB pafs with 2.2 and 4.7 Gb of
+# queries, were killed at 2.7 - 3.7 Gi and peaked at 4.1 - 6.6 Gi when retried with twice that.  The counts are
+# resident only where alignments touch them, which was from 30% of them to all of them on such alignments, so
+# this term is a ceiling that is often reached.
+CHAIN_MEM_PER_PAF_BYTE = 4
+CHAIN_MEM_PER_QUERY_BASE = 2
+
+
+def paf_query_bases(paf_path):
+    """ The total length of the query sequences in the paf at paf_path, each sequence counted once.
+
+    A pass over the file, at 1 - 3 s per GB. """
+    query_lengths = {}
+    with open(paf_path, 'rb') as paf_file:
+        for line in paf_file:
+            toks = line.split(b'\t', 2)
+            if len(toks) > 2:
+                query_lengths[toks[0]] = int(toks[1])
+    return sum(query_lengths.values())
+
+
+def chain_memory(paf_path):
+    """ Memory for a chain_tile_trim_filter_one_contig job on the paf at paf_path """
+    return cactus_clamp_memory(CHAIN_MEM_PER_PAF_BYTE * os.path.getsize(paf_path) +
+                               CHAIN_MEM_PER_QUERY_BASE * paf_query_bases(paf_path))
+
 
 def chain_alignments(job, alignment_files, alignment_names, reference_event_name, params,
-                     include_inverted_alignments=True, total_sequence_size=0):
+                     include_inverted_alignments=True, total_sequence_size=0, delete_inputs=True):
     """Merge all input PAFs, split by query contig, run the full chain/tile/trim/filter
     pipeline per contig in parallel, then merge the results.
 
@@ -796,7 +1016,7 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
     work_dir = job.fileStore.getLocalTempDir()
     merged_path = os.path.join(work_dir, 'merged.paf')
 
-    concat_global_files(job, alignment_files, merged_path)
+    concat_global_files(job, alignment_files, merged_path, delete=delete_inputs)
 
     if include_inverted_alignments:
         inv_path = os.path.join(work_dir, 'merged_copy.paf')
@@ -810,11 +1030,12 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
 
     if merged_size <= chain_split_min_size:
         # Small input: run the full pipeline in a single job, no split overhead
+        merged_memory = chain_memory(merged_path)
         merged_file_id = job.fileStore.writeGlobalFile(merged_path)
         return job.addChildJobFn(
             chain_tile_trim_filter_one_contig, merged_file_id, reference_event_name, params,
             disk=4 * merged_size,
-            memory=cactus_clamp_memory(4 * merged_size),
+            memory=merged_memory,
             walltime=cactus_walltime(CHAIN_SECS_PER_GB * merged_size / 1e9, io_bytes=2 * merged_size)
         ).rv()
 
@@ -826,15 +1047,19 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
                             '--logLevel', getLogLevelString()],
                 job_memory=job.memory)
 
-    split_paths = glob.glob(split_prefix + '*.paf')
+    # glob's order is the directory's, which differs between filesystems and so between runs: sort, so the merged
+    # output (and everything cactus_consolidated does with it) comes out the same.  The names are the contigs', or
+    # small_<i> for the files grouping small contigs, and which contig goes in which file depends only on the input
+    split_paths = sorted(glob.glob(split_prefix + '*.paf'))
     processed_rvs = []
     for split_path in split_paths:
         split_size = os.path.getsize(split_path)
+        split_memory = chain_memory(split_path)
         split_file_id = job.fileStore.writeGlobalFile(split_path)
         processed_rvs.append(
             job.addChildJobFn(chain_tile_trim_filter_one_contig, split_file_id, reference_event_name, params,
                               disk=4 * split_size,
-                              memory=cactus_clamp_memory(4 * split_size),
+                              memory=split_memory,
                               walltime=cactus_walltime(CHAIN_SECS_PER_GB * split_size / 1e9,
                                                        io_bytes=2 * split_size)).rv()
         )
@@ -961,6 +1186,14 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
 
     ancestor_event = get_node(event_tree, ancestor_event_string)
     ingroup_events = get_leaves(ancestor_event) # Get the set of ingroup events
+    # decided by the number of children, before the root may be added to the ingroups below
+    num_children = len(ingroup_events)
+    pair_secondaries = multifurcation_pair_secondaries(num_children, params)
+    if num_children > 3 and not pair_secondaries:
+        RealtimeLogger.warning("Multifurcation {} has {} children, which may not all get aligned to each other without "
+                               "<blast multifurcationPairSecondaries> (which needs "
+                               "pickIngroupPrimaryAlignmentsSeparatelyToOutgroups)".format(ancestor_event_string,
+                                                                                           num_children))
     # to be consistent with pre-refactor (and work with updating tests), we include the root when its id is input
     # and just treat it as an ingroup
     root_provided = ancestor_event.iD in event_names_to_sequences and event_names_to_sequences[ancestor_event.iD]
@@ -980,8 +1213,8 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
     logger.info("Got ingroup events: {} for ancestor event: {}".format(" ".join([i.iD for i in ingroup_events]),
                                                                        ancestor_event_string))
 
-    # Calculate the total sequence size
-    total_sequence_size = sum(event_names_to_sequences[event.iD].size for event in get_leaves(event_tree))
+    # Calculate the total sequence size, uncompressed: the whole genomes are kept bgzipped
+    total_sequence_size = sum(fasta_raw_size(event_names_to_sequences[event.iD]) for event in get_leaves(event_tree))
 
     lastz_params_node = params.find("blast")
 
@@ -1002,6 +1235,7 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
     ingroup_alignments = []
     # for better logs
     ingroup_alignment_names = []
+    ingroup_alignment_distances = []
     for ingroup, ingroup2, distance_a_b in get_event_pairs(ancestor_event, ingroup_events):
         logger.info("Building alignment between event: {} (ingroup) and event: {} (ingroup)".format(ingroup.iD, ingroup2.iD))
         ingroup_alignments.append(root_job.addChildJobFn(make_chunked_alignments,
@@ -1017,6 +1251,7 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
                                                          walltime=chunked_alignment_walltime(input_sequence_map[ingroup.iD],
                                                                                              input_sequence_map[ingroup2.iD])).rv())
         ingroup_alignment_names.append('{}-{}_vs_{}'.format(ancestor_event_string, ingroup.iD, ingroup2.iD))
+        ingroup_alignment_distances.append(distance_a_b)
 
     distances = get_distances(event_tree)  # Distances between all pairs of nodes
 
@@ -1053,7 +1288,9 @@ def make_paf_alignments(job, event_tree_string, event_names_to_sequences, ancest
                                          ingroup_alignments, ingroup_alignment_names,
                                          outgroup_alignments, outgroup_alignment_names,
                                          ancestor_event_string, params,
-                                         total_sequence_size=total_sequence_size, walltime=cactus_walltime()).rv()
+                                         total_sequence_size=total_sequence_size,
+                                         ingroup_alignment_distances=ingroup_alignment_distances,
+                                         pair_secondaries=pair_secondaries, walltime=cactus_walltime()).rv()
 
     # Delete the unmasked fastas (todo: should we do the unmasking somewhere further upstream?)
     for ingroup in ingroup_events:
@@ -1077,7 +1314,7 @@ def trim_unaligned_sequences(job, sequences, alignments, params, has_resources=F
     # query and target sequences. faffy extract and paffy upconvert are streaming.
 
     if not has_resources:
-        seq_size = sum([seq.size for seq in sequences])
+        seq_size = sum([fasta_raw_size(seq) for seq in sequences])
         # paffy to_bed --includeInverted over the paf, which is the heavier both-ends variant of the
         # 99 s/GB-of-paf p99 measured in the 577-way blast logs, then one faffy extract per sequence
         # and a paffy upconvert, both of which stream at a few s/GB
@@ -1122,3 +1359,31 @@ def trim_unaligned_sequences(job, sequences, alignments, params, has_resources=F
     return [job.fileStore.writeGlobalFile(i) for i in trimmed_sequence_files], \
         job.fileStore.writeGlobalFile(trimmed_alignments)  # Return the trimmed sequence files and trimmed alignments
 
+
+def prepare_cons_inputs(job, seq_id_map, alignments, genome_order, outgroups, params):
+    """
+    The step between an ancestor's alignments and cactus_consolidated, shared by cactus and cactus-align so that
+    both make the ancestor the same way.  Puts seq_id_map in genome_order (get_cons_genome_order(); None keeps its
+    order) and, with <blast trimOutgroups>, cuts the outgroups down to what the alignments cover.  Returns
+    (seq_id_map, alignments).
+    """
+    if genome_order is not None:
+        ordered = {genome : seq_id_map[genome] for genome in genome_order if genome in seq_id_map}
+        ordered.update({genome : seq_id for genome, seq_id in seq_id_map.items() if genome not in ordered})
+        seq_id_map = ordered
+    if not outgroups or not getOptionalAttrib(params.find("blast"), "trimOutgroups", typeFn=bool, default=False):
+        return seq_id_map, alignments
+    trim_job = job.addChildJobFn(trim_unaligned_sequences, [seq_id_map[outgroup] for outgroup in outgroups],
+                                 alignments, params, walltime=cactus_walltime())
+    return trim_job.addFollowOnJobFn(set_trimmed_outgroups, seq_id_map, outgroups, trim_job.rv(),
+                                     walltime=cactus_walltime()).rv()
+
+
+def set_trimmed_outgroups(job, seq_id_map, outgroups, trimmed):
+    """ (seq_id_map with the outgroups' sequences replaced by trim_unaligned_sequences' pieces, its alignments) """
+    trimmed_sequences, trimmed_alignments = trimmed
+    assert len(trimmed_sequences) == len(outgroups)
+    seq_id_map = dict(seq_id_map)
+    for outgroup, sequence in zip(outgroups, trimmed_sequences):
+        seq_id_map[outgroup] = sequence
+    return seq_id_map, trimmed_alignments

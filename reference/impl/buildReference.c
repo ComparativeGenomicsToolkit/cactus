@@ -6,6 +6,7 @@
 #include "stMatchingAlgorithms.h"
 #include "stReferenceProblem2.h"
 #include "blockMLString.h"
+#include "medianReference.h"
 #include <math.h>
 
 // OpenMP
@@ -387,6 +388,89 @@ bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, v
     flower_destructEndIterator(endIt);
 
     return aL;
+}
+
+/*
+ * How the nodes of a flower are ordered.
+ */
+typedef enum {
+    ORDERING_PAIRS, // by the pairs of nodes, however far apart, that the order has the same way round as the
+    // sequences do (see stReferenceProblem2.h)
+    ORDERING_MEDIAN // by the adjacencies the order shares with each genome (see medianReference.h)
+} OrderingAlgorithm;
+
+static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, stHash *eventWeighting,
+        refOrdering *ref) {
+    /*
+     * Puts the nodes of the flower into the intervals of the reference, in the order that is the
+     * weighted breakpoint median of the flower's sequences (see medianReference.h).
+     */
+    MedianProblem *problem = medianProblem_construct(nodeNumber);
+    stHash *eventsToGenomes = stHash_construct2(NULL, (void (*)(void *)) stIntTuple_destruct);
+    Flower_EndIterator *endIt = flower_getEndIterator(flower);
+    End *end;
+    while ((end = flower_getNextEnd(endIt)) != NULL) {
+        if (end_isStubEnd(end)) {
+            End_InstanceIterator *capIt = end_getInstanceIterator(end);
+            Cap *cap;
+            while ((cap = end_getNext(capIt)) != NULL) {
+                cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+                if (!cap_getSide(cap) && cap_getSequence(cap) != NULL) {
+                    stList *caps = calculateZP(cap, endsToNodes); // The node ends the sequence passes, as in calculateZ
+                    int64_t length = stList_length(caps);
+                    if (length > 0) {
+                        Event *event = cap_getEvent(cap);
+                        stIntTuple *genome = stHash_search(eventsToGenomes, event);
+                        if (genome == NULL) {
+                            assert(stHash_search(eventWeighting, event) != NULL);
+                            genome = stIntTuple_construct1(
+                                    medianProblem_addGenome(problem, stDoubleTuple_getPosition(stHash_search(eventWeighting, event), 0)));
+                            stHash_insert(eventsToGenomes, event, genome);
+                        }
+                        int64_t *ends = st_malloc(sizeof(int64_t) * length);
+                        bool *leaving = st_malloc(sizeof(bool) * length);
+                        for (int64_t i = 0; i < length; i++) {
+                            Cap *cap2 = stList_get(caps, i);
+                            ends[i] = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(cap2))), 0);
+                            leaving[i] = !cap_getSide(cap2);
+                        }
+                        medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends, leaving, length);
+                        free(ends);
+                        free(leaving);
+                    }
+                    stList_destruct(caps);
+                }
+            }
+            end_destructInstanceIterator(capIt);
+        }
+    }
+    flower_destructEndIterator(endIt);
+    stHash_destruct(eventsToGenomes);
+
+    for (int64_t i = 0; i < reference_getIntervalNumber(ref); i++) {
+        int64_t first = reference_getFirstOfInterval(ref, i);
+        assert(reference_getNext(ref, first) == reference_getLast(ref, first)); // Nothing is in the intervals yet
+        medianProblem_addInterval(problem, first, reference_getLast(ref, first));
+    }
+
+    medianProblem_solve(problem);
+    st_logDebug("The median order of flower %" PRIi64 " scores %f\n", flower_getName(flower), medianProblem_getScore(problem));
+
+    // The order is the intervals one after another, each from its first node to its last
+    const int64_t *order = medianProblem_getOrder(problem);
+    int64_t position = 0;
+    for (int64_t i = 0; i < reference_getIntervalNumber(ref); i++) {
+        int64_t previous = reference_getFirstOfInterval(ref, i), last = reference_getLast(ref, previous);
+        assert(order[position] == previous);
+        while (order[++position] != last) {
+            assert(position < nodeNumber);
+            reference_insertNode(ref, previous, order[position]);
+            previous = order[position];
+        }
+        position++;
+    }
+    assert(position == nodeNumber);
+    medianProblem_destruct(problem);
 }
 
 ////////////////////////////////////
@@ -868,15 +952,24 @@ static void assignGroups(stList *newEnds, Flower *flower, Event *referenceEvent)
             if (group == NULL) {
                 /*
                  * Two new ends link to one another, hence we need to find an existing tangle group.
+                 *
+                 * If one of them is a free stub, made by breaking an adjacency, it must be a leaf group:
+                 * a free stub is not copied into a nested flower (see getExtraAttachedStubsFromParent), which
+                 * would be left with an attached stub whose reference adjacency it does not have.
+                 * referenceSplitFn only breaks an adjacency that has an end in a leaf group, so there is one.
                  */
+                bool needLeaf = end_isFree(end) || end_isFree(adjacentEnd);
                 Flower_GroupIterator *groupIt = flower_getGroupIterator(flower);
                 while ((group = flower_getNextGroup(groupIt)) != NULL) {
-                    if (group_isTangle(group)) {
+                    if (group_isTangle(group) && (!needLeaf || group_isLeaf(group))) {
                         break;
                     }
                 }
-                assert(group_isTangle(group));
                 flower_destructGroupIterator(groupIt);
+                if (group == NULL) {
+                    st_errAbort("Couldn't find a%s tangle group for a pair of new ends in flower %" PRIi64 "\n",
+                                needLeaf ? " leaf" : "", flower_getName(flower));
+                }
                 end_setGroup(adjacentEnd, group);
             }
             end_setGroup(end, group);
@@ -927,21 +1020,26 @@ bool referenceSplitFn(int64_t pNode, refOrdering *ref, void *extraArgs) {
         return false;
     }
 
-    // An adjacency is only broken if it is between ends in a leaf group.
+    // An adjacency is only broken if it is between ends in leaf groups. Breaking it makes two free
+    // stub ends, each put in the group of the end it is left adjacent to (see assignGroups). A free stub
+    // is not copied into a nested flower, so in a group that has one it would leave the nested flower
+    // with an attached stub whose reference adjacency it does not have, and so an odd number of them.
+    // Hence both ends are checked. An end new from the parent has no group yet: then the other end decides.
     stIntTuple *i = stIntTuple_construct1(-pNode);
     End *end = stHash_search(nodesToEnds, i);
     stIntTuple_destruct(i);
     assert(end != NULL);
+    i = stIntTuple_construct1(reference_getNext(ref, pNode));
+    End *adjacentEnd = stHash_search(nodesToEnds, i);
+    stIntTuple_destruct(i);
+    assert(adjacentEnd != NULL);
     Group *group = end_getGroup(end);
-    if (group == NULL) {
-        i = stIntTuple_construct1(reference_getNext(ref, pNode));
-        End *adjacentEnd = stHash_search(nodesToEnds, i);
-        stIntTuple_destruct(i);
-        assert(adjacentEnd != NULL);
-        group = end_getGroup(adjacentEnd);
+    Group *adjacentGroup = end_getGroup(adjacentEnd);
+    if (group == NULL && adjacentGroup == NULL) {
+        // Both ends are new, from scaffolding. Don't split.
+        return false;
     }
-    if (group == NULL || !group_isLeaf(group)) {
-        // This can happen for new ends from scaffolding, or if it's not a tangle. Don't split.
+    if ((group != NULL && !group_isLeaf(group)) || (adjacentGroup != NULL && !group_isLeaf(adjacentGroup))) {
         return false;
     }
     return true;
@@ -1008,7 +1106,8 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), double (*temperature)(double),
         double theta, double phi, int64_t maxWalkForCalculatingZ,
         bool ignoreUnalignedGaps, double wiggle, int64_t numberOfNsForScaffoldGap, int64_t minNumberOfSequencesToSupportAdjacency, bool makeScaffolds,
-        int64_t minimumNestedBasesToBreakAdjacency, int64_t maximumChainBasesToBreakAdjacency) {
+        int64_t minimumNestedBasesToBreakAdjacency, int64_t maximumChainBasesToBreakAdjacency,
+        OrderingAlgorithm ordering) {
     /**
      * @brief Constructs the reference sequence paths for a given flower.
      *
@@ -1135,50 +1234,57 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     stSet *chosenEvents = getEventsWithSequences(flower);
     stHash *eventWeighting = getEventWeighting(referenceEvent, phi, chosenEvents);
     stSet_destruct(chosenEvents);
-    void *zArgs[2] = { &theta, eventWeighting };
-    refAdjList *aL = calculateZ(flower, endsToNodes, nodeNumber, maxWalkForCalculatingZ, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs);
-    int64_t directTheta = 0.0;
-    zArgs[0] = &directTheta;
-    refAdjList *dAL = calculateZ(flower, endsToNodes, nodeNumber, 1, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs); //Gets set of direct of direct adjacencies
-    stHash_destruct(eventWeighting);
 
     /*
-     * Check the edges and nodes before starting to calculate the matching.
+     * Order the nodes within the reference intervals.
      */
     st_logDebug("Starting to build the reference for flower %lli, with %" PRIi64 " reference intervals and %" PRIi64 " chains and %" PRIi64 " nodes in the flowers tangle\n",
                 flower_getName(flower), reference_getIntervalNumber(ref), chainNumber, nodeNumber);
-
-    double maxPossibleScore = refAdjList_getMaxPossibleScore(aL);
-    makeReferenceGreedily2(aL, dAL, ref, wiggle);
-    int64_t badAdjacenciesAfterGreedy = getBadAdjacencyCount(dAL, ref);
-    double totalScoreAfterGreedy = getReferenceScore(aL, ref);
-    st_logDebug("The score of the initial solution is %f/%" PRIi64 " out of a max possible %f\n", totalScoreAfterGreedy, badAdjacenciesAfterGreedy,
-                maxPossibleScore);
-
-    updateReferenceGreedily(aL, dAL, ref, permutations);
-    int64_t badAdjacenciesAfterGreedySampling = getBadAdjacencyCount(dAL, ref);
-    double totalScoreAfterGreedySampling = getReferenceScore(aL, ref);
-    st_logDebug("The score of the solution after permutation sampling is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n",
-                totalScoreAfterGreedySampling, badAdjacenciesAfterGreedySampling, permutations, maxPossibleScore);
-
-    //reorderReferenceToAvoidBreakpoints(dAL2, ref);
-    //int64_t badAdjacenciesAfterTopologicalReordering = getBadAdjacencyCount(dAL, ref);
-    //double totalScoreAfterTopologicalReordering = getReferenceScore(aL, ref);
-    //log_fn("The score of the solution after topological reordering is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n",
-    //        totalScoreAfterTopologicalReordering, badAdjacenciesAfterTopologicalReordering, permutations, maxPossibleScore);
-
-    int64_t maxNudge = 100;
+    // What ordering by pairs has to report
+    double maxPossibleScore = 0.0, totalScoreAfterGreedy = 0.0, totalScoreAfterGreedySampling = 0.0, totalScoreAfterNudging = 0.0;
+    int64_t badAdjacenciesAfterGreedy = 0, badAdjacenciesAfterGreedySampling = 0, badAdjacenciesAfterNudging = 0;
     int64_t nudgePermutations = 100;
-    nudgeGreedily(dAL, aL, ref, nudgePermutations, maxNudge);
-    int64_t badAdjacenciesAfterNudging = getBadAdjacencyCount(dAL, ref);
-    double totalScoreAfterNudging = getReferenceScore(aL, ref);
+    if (ordering == ORDERING_MEDIAN) {
+        makeReferenceByMedian(flower, endsToNodes, nodeNumber, eventWeighting, ref);
+    } else {
+        void *zArgs[2] = { &theta, eventWeighting };
+        refAdjList *aL = calculateZ(flower, endsToNodes, nodeNumber, maxWalkForCalculatingZ, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs);
+        int64_t directTheta = 0.0;
+        zArgs[0] = &directTheta;
+        refAdjList *dAL = calculateZ(flower, endsToNodes, nodeNumber, 1, ignoreUnalignedGaps, calculateZScoreWeightedAdapterFn, zArgs); //Gets set of direct of direct adjacencies
 
-    st_logDebug("The score of the final reference solution is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy nudging out of a max possible %f\n",
-                totalScoreAfterNudging, badAdjacenciesAfterNudging, nudgePermutations, maxPossibleScore);
+        maxPossibleScore = refAdjList_getMaxPossibleScore(aL);
+        makeReferenceGreedily2(aL, dAL, ref, wiggle);
+        badAdjacenciesAfterGreedy = getBadAdjacencyCount(dAL, ref);
+        totalScoreAfterGreedy = getReferenceScore(aL, ref);
+        st_logDebug("The score of the initial solution is %f/%" PRIi64 " out of a max possible %f\n", totalScoreAfterGreedy, badAdjacenciesAfterGreedy,
+                    maxPossibleScore);
 
-    //The aL and dAL arrays are no longer valid as we've added additional nodes to the reference, let's clean up the arrays explicitly.
-    refAdjList_destruct(aL);
-    refAdjList_destruct(dAL);
+        updateReferenceGreedily(aL, dAL, ref, permutations);
+        badAdjacenciesAfterGreedySampling = getBadAdjacencyCount(dAL, ref);
+        totalScoreAfterGreedySampling = getReferenceScore(aL, ref);
+        st_logDebug("The score of the solution after permutation sampling is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n",
+                    totalScoreAfterGreedySampling, badAdjacenciesAfterGreedySampling, permutations, maxPossibleScore);
+
+        //reorderReferenceToAvoidBreakpoints(dAL2, ref);
+        //int64_t badAdjacenciesAfterTopologicalReordering = getBadAdjacencyCount(dAL, ref);
+        //double totalScoreAfterTopologicalReordering = getReferenceScore(aL, ref);
+        //log_fn("The score of the solution after topological reordering is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n",
+        //        totalScoreAfterTopologicalReordering, badAdjacenciesAfterTopologicalReordering, permutations, maxPossibleScore);
+
+        int64_t maxNudge = 100;
+        nudgeGreedily(dAL, aL, ref, nudgePermutations, maxNudge);
+        badAdjacenciesAfterNudging = getBadAdjacencyCount(dAL, ref);
+        totalScoreAfterNudging = getReferenceScore(aL, ref);
+
+        st_logDebug("The score of the final reference solution is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy nudging out of a max possible %f\n",
+                    totalScoreAfterNudging, badAdjacenciesAfterNudging, nudgePermutations, maxPossibleScore);
+
+        //The aL and dAL arrays are no longer valid as we've added additional nodes to the reference, let's clean up the arrays explicitly.
+        refAdjList_destruct(aL);
+        refAdjList_destruct(dAL);
+    }
+    stHash_destruct(eventWeighting);
 
     /*
      * Split reference intervals where the ordering of adjacent nodes
@@ -1212,16 +1318,18 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
         // Add a bunch of logging information whenever we break adjacencies in the ancestor
         st_logDebug("For flower: %" PRIi64 " we have %" PRIi64 " nodes in reference problem (including ends) for: %" PRIi64 " chains (including trivial chains) and %" PRIi64 " reference intervals\n"
                    "\t\twe have %" PRIi64 " ends, %" PRIi64 " chains, %" PRIi64 " stubs and %" PRIi64 " blocks\n"
-                   "\t\tThe score of the initial solution is %f/%" PRIi64 " out of a max possible %f\n"
-                   "\t\tThe score of the solution after permutation sampling is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n"
-                   "\t\tThe score of the final reference solution is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy nudging out of a max possible %f\n"
                    "\t\tBreaking %" PRIi64 " adjacencies within %" PRIi64 " reference intervals, after rescuing from %" PRIi64 " proposed adjacency breaks\n",
            flower_getName(flower), nodeNumber, chainNumber, stList_length(stubTangleEnds)/2,
            flower_getEndNumber(flower), flower_getChainNumber(flower), stList_length(stubTangleEnds), flower_getBlockNumber(flower),
-           totalScoreAfterGreedy, badAdjacenciesAfterGreedy, maxPossibleScore,
-           totalScoreAfterGreedySampling, badAdjacenciesAfterGreedySampling, permutations, maxPossibleScore,
-           totalScoreAfterNudging, badAdjacenciesAfterNudging, nudgePermutations, maxPossibleScore,
            stList_length(prunedExtraStubNodes)/2, stList_length(stubTangleEnds)/2, stList_length(extraStubNodes)/2);
+        if (ordering == ORDERING_PAIRS) {
+            st_logDebug("\t\tThe score of the initial solution is %f/%" PRIi64 " out of a max possible %f\n"
+                       "\t\tThe score of the solution after permutation sampling is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy permutation out of a max possible %f\n"
+                       "\t\tThe score of the final reference solution is %f/%" PRIi64 " after %" PRIi64 " rounds of greedy nudging out of a max possible %f\n",
+               totalScoreAfterGreedy, badAdjacenciesAfterGreedy, maxPossibleScore,
+               totalScoreAfterGreedySampling, badAdjacenciesAfterGreedySampling, permutations, maxPossibleScore,
+               totalScoreAfterNudging, badAdjacenciesAfterNudging, nudgePermutations, maxPossibleScore);
+        }
     }
 
     /*
@@ -1310,6 +1418,17 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
     }
     free(matchAlgorithmString);
 
+    OrderingAlgorithm ordering = ORDERING_PAIRS; // What a config from before there was a choice gets
+    if (cactusParams_has(params, 2, "reference", "ordering")) {
+        char *orderingString = cactusParams_get_string(params, 2, "reference", "ordering");
+        if (strcmp("median", orderingString) == 0) {
+            ordering = ORDERING_MEDIAN;
+        } else if (strcmp("pairs", orderingString) != 0) {
+            stThrowNew(REFERENCE_BUILDING_EXCEPTION, "Input error: unrecognized ordering: %s", orderingString);
+        }
+        free(orderingString);
+    }
+
     /*st_logDebug("The reference event string: %s\n", referenceEventString);
     st_logDebug("The theta parameter has been set to %lf\n", theta);
     st_logDebug("The ignore unaligned gaps parameter is %i\n", ignoreUnalignedGaps);
@@ -1359,7 +1478,8 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
         buildReferenceTopDown(flower, referenceEventString, permutations, matchingAlgorithm, temperatureFn, theta,
                               phi, maxWalkForCalculatingZ, ignoreUnalignedGaps, wiggle, numberOfNsForScaffoldGap,
                               minNumberOfSequencesToSupportAdjacency, makeScaffolds,
-                              minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency);
+                              minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
+                              ordering);
         cactusDisk_popNameInterval(cactusDisk);
     }
     free(nameOffsets);

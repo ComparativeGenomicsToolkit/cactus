@@ -7,6 +7,7 @@
 
 import os
 import sys
+import gzip
 import shutil
 import subprocess
 import logging
@@ -35,10 +36,9 @@ from urllib.parse import urlparse, quote
 from datetime import datetime
 
 from toil.statsAndLogging import logger
-from toil.lib.bioio import system
-from toil.lib.bioio import getLogLevelString
 from toil.common import Toil
 from toil.job import Job
+from toil.fileStores import FileID
 from toil.realtimeLogger import RealtimeLogger
 from toil.lib.humanize import bytes2human, human2bytes
 from toil.lib.threading import cpu_count
@@ -78,6 +78,21 @@ def hal_fasta_command(hal_path):
     """ hal2fasta, or for a HAL format 3 alignment `hal fasta`, which takes hal2fasta's
     arguments and options (<alignment> <genome>, --lineWidth, ...) and writes the same FASTA """
     return ['hal', 'fasta'] if is_hal_format3(hal_path) else ['hal2fasta']
+
+# These two used to come from toil.lib.bioio.  Don't import that module: it loads toil.test,
+# which looks for AWS credentials as it is imported, by connecting to the EC2 metadata address
+# (169.254.169.254) up to six times with a one second timeout.  Wherever that address times out
+# instead of refusing, every cactus command and every Toil worker takes six seconds to start.
+def system(command):
+    """ Run a command, through the shell if it's a string, raising CalledProcessError if it fails
+    """
+    logger.debug("Running: {}".format(command))
+    subprocess.check_call(command, shell=isinstance(command, str), bufsize=-1)
+
+def getLogLevelString():
+    """ The name of the root logger's level, in the form the cactus binaries' --logLevel takes
+    """
+    return logging.getLevelName(logging.getLogger().getEffectiveLevel())
 
 def cactus_cpu_count():
     """ try the more cluster-friendly cpu counter before reverting to toil's
@@ -152,6 +167,53 @@ def cactus_slurm_max_memory(options):
     # leave headroom for memory Slurm reserves per node (e.g. MemSpecLimit); a job asking for a
     # node's full RealMemory can otherwise sit pending forever.
     return int(max_mb * 1024 * 1024 * 0.95)
+
+def cactus_slurm_max_cores(options, partition_set=None):
+    """ The most CPUs a job may ask for on the Slurm cluster and still be scheduled, or None if it can't be determined:
+    the cores analogue of cactus_slurm_max_memory().  A job that asks for more CPUs than every node of its partition
+    has cannot be submitted at all.  A partition's is its biggest node's; sinfo writes a partition whose nodes differ
+    as 256+, the fewest of them, which is taken as is.  Toil sends a job of more than one core to --slurmPE if that is
+    given, else to --slurmPartition, else to the partition PartitionSet.get_partition() picks for its time limit
+    (--slurmTime, or its walltime).  It picks by time alone, so without those options this is the smallest over the
+    partitions it can pick for any time: on a cluster whose short partition has 16-core nodes and whose long one 64,
+    a 32-core job with a short walltime would go to the short one, and sbatch would refuse it.  (It never picks a GPU
+    partition while a partition without GPUs has the time.)  partition_set is for testing: Toil's PartitionSet, which
+    runs sinfo, by default """
+    try:
+        if partition_set is None:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+            partition_set = SlurmBatchSystem.PartitionSet()
+        partitions = partition_set.all_partitions
+    except Exception as e:
+        logger.warning('Unable to query Slurm for node CPUs ({}); not clamping job cores'.format(e))
+        return None
+    partition_max_cpus = {}
+    for partition in partitions or []:
+        try:
+            cpus = int(str(partition.cpus).rstrip('+'))
+        except (ValueError, TypeError):
+            continue
+        if cpus > 0:
+            partition_max_cpus[partition.partition_name] = max(partition_max_cpus.get(partition.partition_name, 0), cpus)
+    if not partition_max_cpus:
+        return None
+    target_partition = getattr(options, 'slurm_pe', None) or getattr(options, 'slurm_partition', None)
+    if not target_partition and getattr(options, 'slurm_time', None):
+        try:
+            target_partition = partition_set.get_partition(options.slurm_time)
+        except Exception:
+            target_partition = None
+    if target_partition and target_partition in partition_max_cpus:
+        return partition_max_cpus[target_partition]
+    # the partitions Toil can pick: which one it picks only changes at a partition's time limit
+    chosen = set()
+    for time_limit in sorted({partition.time_limit for partition in partitions}):
+        try:
+            chosen.add(partition_set.get_partition(time_limit))
+        except Exception:
+            continue
+    chosen_cpus = [partition_max_cpus[name] for name in chosen if name in partition_max_cpus]
+    return min(chosen_cpus) if chosen_cpus else max(partition_max_cpus.values())
 
 def cactus_slurm_max_walltime(options):
     """ Query the Slurm cluster for the longest walltime any reachable partition will accept,
@@ -242,6 +304,7 @@ def cactus_override_toil_options(options):
         options.defaultCores = max(1, int(options.defaultCores))
 
     # store toil memory limits here so we can get at them without carrying options around
+    slurm_max_mem = slurm_max_cores = None
     max_mem = human2bytes(str(options.maxMemory)) if options.maxMemory else sys.maxsize
     if options.batchSystem.lower() in ['single_machine', 'singleMachine']:
         max_mem = min(max_mem, physicalMemory())
@@ -256,6 +319,20 @@ def cactus_override_toil_options(options):
             max_mem = min(max_mem, slurm_max_mem)
     os.environ['CACTUS_MAX_MEMORY'] = str(max_mem)
     os.environ['CACTUS_DEFAULT_MEMORY'] = str(human2bytes(str(options.defaultMemory)) if options.defaultMemory else 2**31)
+    # and the most cores, for the jobs that size their cores to the work rather than to an option (the batched
+    # minigraph mapping): --maxCores, the machine on single_machine, the biggest node on Slurm
+    max_cores = int(options.maxCores) if options.maxCores else sys.maxsize
+    if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+        max_cores = min(max_cores, cactus_cpu_count())
+    elif options.batchSystem.lower() == 'slurm':
+        slurm_max_cores = cactus_slurm_max_cores(options)
+        if slurm_max_cores:
+            max_cores = min(max_cores, slurm_max_cores)
+    os.environ['CACTUS_MAX_CORES'] = str(max_cores)
+    # whether sinfo told us Slurm's nodes.  The batched minigraph mapping fits a batch to them; without them, as on any
+    # batch system but single_machine and Slurm, where --maxCores and --maxMemory may be caps on the whole run, a batch
+    # asks for no more than the one-genome jobs it stands in for (minigraph_map_batch_limits)
+    os.environ['CACTUS_SLURM_NODES_KNOWN'] = '1' if slurm_max_mem and slurm_max_cores else '0'
 
     # store the walltime knobs here so cactus_walltime() can get at them without carrying
     # options around, and so they propagate to workers just like the memory limits above
@@ -371,26 +448,121 @@ def cactus_walltime(seconds=WALLTIME_COORDINATION, io_bytes=0):
         estimate = min(estimate, max_walltime)
     return int(math.ceil(estimate))
 
+def batch_by_size(names, sizes, max_bytes):
+    """ split names, in order, into consecutive batches whose sizes add up to at most max_bytes.  a name
+    bigger than max_bytes gets a batch to itself.
+
+    for handing many small inputs to a few jobs rather than one job each.  every job is a trip through the
+    batch system, so a fan-out of jobs that each do a few seconds of work is paced by how fast they can be
+    scheduled rather than by the work: in the HPRC v2.1 run (Slurm, 465 haplotypes), sanitizing every
+    chromosome of every haplotype took 89 min as ~11k jobs of 9 s each """
+    batches = []
+    batch_bytes = 0
+    for name, size in zip(names, sizes):
+        if not batches or batch_bytes + size > max_bytes:
+            batches.append([])
+            batch_bytes = 0
+        batches[-1].append(name)
+        batch_bytes += size
+    return batches
+
+class FastaFileID(FileID):
+    """ the FileID of a fasta stored compressed, carrying the size it has uncompressed (raw_size) as well as the size
+    it is stored at (size, which is what Toil goes by).  the pipeline's resource estimates, and the choices it makes
+    by size (which genomes to train a scoring model on, for one), were set on uncompressed fasta, which the size of a
+    compressed one can't tell them.  like any FileID, it survives the pickling of job arguments and promises """
+    def __init__(self, fileStoreID, size, executable=False, raw_size=None):
+        super().__init__(fileStoreID, size, executable)
+        self.raw_size = size if raw_size is None else raw_size
+
+    @classmethod
+    def with_raw_size(cls, file_id, raw_size):
+        """ file_id, carrying raw_size """
+        return cls(str(file_id), file_id.size, file_id.executable, raw_size)
+
+def fasta_raw_size(file_id):
+    """ the size of a fasta file id uncompressed: what a FastaFileID carries, or the size of any other """
+    return getattr(file_id, 'raw_size', file_id.size)
+
+# The bgzip level of the fastas the pangenome pipeline keeps in the jobstore (sanitize_fasta_header with bgzip,
+# split_fa_into_contigs).  Extracting a 3.08 GB HPRC haplotype on one core of a cluster node and compressing it:
+#   level            1      2      3      4      default (6)
+#   seconds         61     73     98    132    250
+#   MB             965    939    856    809    804
+FASTA_BGZIP_LEVEL = 3
+# bytes of uncompressed fasta per second that bgzip compresses at FASTA_BGZIP_LEVEL on one core, from the same test
+FASTA_BGZIP_BYTES_PER_SEC = 31e6
+# bytes of uncompressed fasta per second that read_fasta_plain() gets back out of bgzip: 610 MB in 4.8 s on one core,
+# level 3 (gzip -dc took 4-6 s)
+FASTA_GUNZIP_BYTES_PER_SEC = 125e6
+
+def write_fasta_bgzip(file_store, raw_path, out_path=None, threads=1):
+    """ write the fasta at raw_path to the jobstore bgzipped (at out_path, raw_path + '.gz' by default), removing
+    raw_path.  Returns a FastaFileID, carrying the size it has uncompressed.  The pipeline's C tools read gzip, as
+    do minigraph, minimap2, mash and samtools faidx (which needs it to be bgzip) """
+    raw_size = os.path.getsize(raw_path)
+    out_path = out_path or raw_path + '.gz'
+    cactus_call(parameters=['bgzip', '-l', str(FASTA_BGZIP_LEVEL), '--threads', str(max(1, int(threads))), '-c',
+                            raw_path], outfile=out_path)
+    os.remove(raw_path)
+    return FastaFileID.with_raw_size(file_store.writeGlobalFile(out_path), raw_size)
+
+def fasta_is_gzipped(path):
+    """ whether the (fasta) file at path is gzipped, bgzipped included, by its first two bytes """
+    with open(path, 'rb') as fa_file:
+        return fa_file.read(2) == b'\x1f\x8b'
+
+def read_fasta_plain(file_store, file_id, plain_path):
+    """ read the fasta file_id to plain_path, uncompressed, for the steps whose tools need a plain file: the
+    whole genomes of cactus's own pipelines are kept bgzipped in the jobstore (chunks are not).  Whether it is
+    gzipped is told by its first two bytes, read from the jobstore, so a plain one is read straight to plain_path
+    as ever.  A gzipped one is decompressed as it streams out of the jobstore, so the compressed copy never
+    lands on local disk.  Returns whether it was gzipped, for write_fasta_like() """
+    with file_store.readGlobalFileStream(file_id) as stream:
+        gzipped = stream.read(2) == b'\x1f\x8b'
+    if not gzipped:
+        file_store.readGlobalFile(file_id, plain_path)
+        return False
+    with file_store.readGlobalFileStream(file_id) as stream, gzip.GzipFile(fileobj=stream) as gz_stream, \
+         open(plain_path, 'wb') as plain_file:
+        shutil.copyfileobj(gz_stream, plain_file, 1 << 22)
+    return True
+
+def fasta_gzip_secs(file_id, threads=1, rewrite=True):
+    """ seconds a step spends getting the fasta file_id out of bgzip (read_fasta_plain()) and, if rewrite, back
+    into it on threads cores (write_fasta_like()).  0 unless it is kept bgzipped, which its FastaFileID tells by a
+    raw size bigger than its size, or if it is not yet a file (a promise) """
+    if not hasattr(file_id, 'size') or fasta_raw_size(file_id) <= file_id.size:
+        return 0
+    raw_size = fasta_raw_size(file_id)
+    secs = raw_size / FASTA_GUNZIP_BYTES_PER_SEC
+    if rewrite:
+        secs += raw_size / (FASTA_BGZIP_BYTES_PER_SEC * max(1, threads))
+    return secs
+
+def write_fasta_like(file_store, path, gzipped, threads=1):
+    """ write the fasta at path to the jobstore as the step's input was stored: bgzipped (write_fasta_bgzip(),
+    which removes path) if it was gzipped, as it is """
+    if gzipped:
+        return write_fasta_bgzip(file_store, path, threads=threads)
+    return file_store.writeGlobalFile(path)
+
 def add_cactus_toil_options(parser):
     """ Add cactus-specific options on top of Toil's default argument parser
     (Job.Runner.getDefaultArgumentParser).  Call this right after creating the parser. """
     parser.add_argument("--walltimeFactor", type=float, default=WALLTIME_FACTOR,
-                        help="Safety multiplier applied to every per-job walltime Cactus estimates "
-                             "[default: {}].  Raise it if jobs are being killed for running over "
-                             "(a slower cluster than the estimates were tuned on); pass 0 to switch "
-                             "per-job walltimes off entirely, leaving every job on Toil's "
-                             "--defaultWalltime.".format(WALLTIME_FACTOR))
+                        help="Multiply every per-job walltime Cactus estimates by this factor. "
+                             "Raise it if jobs are being killed for running over their time; 0 "
+                             "turns the estimates off, leaving every job on Toil's "
+                             "--defaultWalltime [default: {}]".format(WALLTIME_FACTOR))
     parser.add_argument("--minWalltime", type=int, default=WALLTIME_MIN,
-                        help="Floor, in seconds, for any walltime Cactus requests [default: {}].  "
-                             "Cactus schedules many jobs that finish in under a second; this keeps "
-                             "worker startup and jobstore I/O from pushing them over their "
-                             "limit.".format(WALLTIME_MIN))
+                        help="Minimum walltime, in seconds, that Cactus requests for a job "
+                             "[default: {}]".format(WALLTIME_MIN))
     parser.add_argument("--maxWalltime", type=int, default=0,
-                        help="Ceiling, in seconds, for any walltime Cactus requests [default: on "
-                             "Slurm, the longest time limit of any partition the jobs could land "
-                             "on; otherwise none].  This matters because Toil raises, rather than "
-                             "falling back to a default, when no partition can fit a job's "
-                             "walltime.")
+                        help="Maximum walltime, in seconds, that Cactus requests for a job "
+                             "[default: on Slurm, the longest time limit of any partition the "
+                             "jobs could land on, halved when --doubleTime is on to leave room "
+                             "for the retry; otherwise none]")
 
 
 def makeURL(path_or_url):
@@ -699,7 +871,7 @@ def getDockerTag(gpu=False):
         return "latest"    
     else:
         # must be manually kept current with each release        
-        return 'v3.3.0' + ('-gpu' if gpu else '')
+        return 'v4.0.0' + ('-gpu' if gpu else '')
 
 def getDockerImage(gpu=False):
     """Get fully specified Docker image name."""
@@ -1038,6 +1210,18 @@ def prepareWorkDir(work_dir, parameters):
         parameters = [adjustPath(par, work_dir) for par in parameters]
     return work_dir, parameters
 
+# shlex.quote's safe set leaves out '#', so every PanSN file name (HG02257#2.fa) got quoted, and
+# with CACTUS_LOG_MEMORY the whole bash -c script is quoted again around it, which logs each one as
+# '"'"'HG02257#2.fa'"'"'.  '#' only starts a comment at the beginning of a word, so leave it bare
+# anywhere else
+_shell_unsafe = re.compile(r'[^\w@%+=:,./#-]', re.ASCII)
+
+def shell_quote(s):
+    """ shlex.quote, but without quoting a '#' that is not the first character """
+    if s and not s.startswith('#') and _shell_unsafe.search(s) is None:
+        return s
+    return shlex.quote(s)
+
 def cactus_call(tool=None,
                 work_dir=None,
                 parameters=None,
@@ -1074,7 +1258,7 @@ def cactus_call(tool=None,
     if (len(parameters) > 0) and isinstance(parameters[0], list):
         # We have a list of lists, which is the convention for commands piped into one another.
         flattened = [i for sublist in parameters for i in sublist]
-        chain_params = [' '.join(p) for p in [list(map(shlex.quote, q)) for q in parameters]]
+        chain_params = [' '.join(map(shell_quote, q)) for q in parameters]
         parameters = ['bash', '-c', 'set -eo pipefail && ' + ' | '.join(chain_params)]
         if mode == "docker":
             # We want to shell into bash directly rather than going
@@ -1152,7 +1336,7 @@ def cactus_call(tool=None,
     if time_v:
         if not shell:
             shell = True
-            call = ' '.join(shlex.quote(t) for t in call)
+            call = ' '.join(shell_quote(t) for t in call)
         call = '/usr/bin/time -f "CACTUS-LOGGED-MEMORY-IN-KB: %M" {}'.format(call)
 
     # optionally pipe stderr (but only if realtime logging enabled)
@@ -1362,6 +1546,91 @@ def cactus_call(tool=None,
     if returnStdErr:
         return stderr
 
+# KegAlign's kegalign prints the lastz commands for the HSPs it finds, and its run_kegalign script runs them as it
+# reads them, through a process substitution: the script never sees how kegalign ended.  If kegalign is killed (by
+# the kernel, typically, for the memory of its job) or crashes, run_kegalign lets the lastz it has started finish
+# and exits 0 with their alignments, which are a part of the alignment that looks like all of it.  kegalign prints
+# nothing as it ends, either way, that could be looked for.  So Cactus has run_kegalign find the script below in
+# place of kegalign: it runs kegalign, and writes its exit status where cactus_call_kegalign reads it
+KEGALIGN_STATUS_DIR = 'kegalign_status'
+KEGALIGN_STATUS_SCRIPT = '''#!/bin/bash
+# Written by Cactus (cactus_call_kegalign), which puts this ahead of kegalign in the PATH of run_kegalign:
+# run_kegalign does not look at the exit status of kegalign, so this writes it down for Cactus to
+"$CACTUS_KEGALIGN" "$@"
+status=$?
+echo "$status" >> "$CACTUS_KEGALIGN_STATUS"
+exit $status
+'''
+# What runs run_kegalign with that script in its PATH.  It is in the directory of the call when it starts, which is
+# where a container has the work_dir, and the kegalign it finds is the container's.  No single quotes: the Docker
+# image's entrypoint puts each argument between them
+KEGALIGN_STATUS_ENV = ('CACTUS_KEGALIGN="$(command -v kegalign)"; CACTUS_KEGALIGN_STATUS="$PWD/{0}/status"; '
+                       'PATH="$PWD/{0}:$PATH"; export CACTUS_KEGALIGN CACTUS_KEGALIGN_STATUS PATH; '
+                       'exec "$@"').format(KEGALIGN_STATUS_DIR)
+# in what run_kegalign and all it runs write to stderr.  bash's report of a lastz that a signal ended has one
+KEGALIGN_ERROR_KEYWORDS = ['terminate', 'error', 'fail', 'assert', 'signal', 'abort', 'segmentation', 'sigsegv', 'kill']
+
+
+def cactus_call_kegalign(parameters, outfile, work_dir, fileStore, gpus=None, cpus=None, job_memory=None):
+    """ Run KegAlign's run_kegalign (parameters: the command, which begins with it, and names its files as they
+    are in work_dir) for its alignments in outfile, and raise unless it got through all of them, which its exit
+    status does not say """
+    status_dir = os.path.join(work_dir, KEGALIGN_STATUS_DIR)
+    status_path = os.path.join(status_dir, 'status')
+    os.makedirs(status_dir, exist_ok=True)
+    if os.path.exists(status_path):
+        os.remove(status_path)
+    script_path = os.path.join(status_dir, 'kegalign')
+    with open(script_path, 'w') as script_file:
+        script_file.write(KEGALIGN_STATUS_SCRIPT)
+    os.chmod(script_path, 0o755)
+
+    messages = cactus_call(parameters=['bash', '-c', KEGALIGN_STATUS_ENV, 'bash'] + parameters, outfile=outfile,
+                           work_dir=work_dir, returnStdErr=True, gpus=gpus, cpus=cpus, job_memory=job_memory)
+
+    # one status for each kegalign that run_kegalign ran, which is one
+    statuses = []
+    if os.path.exists(status_path):
+        with open(status_path) as status_file:
+            statuses = status_file.read().split()
+    shutil.rmtree(status_dir)
+    failed = [status for status in statuses if status != '0']
+    if failed or not statuses:
+        if failed:
+            what = 'kegalign exited {}'.format(failed[0])
+            signal_number = int(failed[0]) - 128 if failed[0].isdigit() else 0
+            if signal_number > 0:
+                try:
+                    what = 'kegalign was ended by signal {} ({})'.format(signal_number, signal.Signals(signal_number).name)
+                except ValueError:
+                    pass
+            if signal_number == signal.SIGKILL:
+                what += ', which is what the kernel does to a job that is over its memory (--lastzMemory gives the job more)'
+        else:
+            what = ('kegalign did not leave an exit status: it was stopped along with what Cactus runs it with, or '
+                    'run_kegalign did not run the kegalign of its PATH')
+        fileStore.logToMaster('KegAlign: {}.  The end of what run_kegalign wrote to stderr:\n{}'.format(
+            what, '\n'.join(messages.strip().split('\n')[-10:])))
+        # a part of the alignments, which nothing should come upon
+        os.remove(outfile)
+        raise RuntimeError('{} exited 0 but {}: its alignments are not all of them'.format(parameters, what))
+
+    # and whatever else was run may have said that it failed
+    for line in messages.lower().split('\n'):
+        if not line.startswith('signals delivered'):
+            for keyword in KEGALIGN_ERROR_KEYWORDS:
+                if keyword in line and 'signals' not in line:
+                    fileStore.logToMaster('KegAlign offending line: ' + line)
+                    raise RuntimeError('{} exited 0 but keyword "{}" found in stderr'.format(parameters, keyword))
+
+    # run_kegalign writes a line that says so where there are no alignments, which is not the format asked for
+    with open(outfile) as alignment_file:
+        no_alignments = alignment_file.readline().lower().startswith('no alignment')
+    if no_alignments:
+        assert os.path.getsize(outfile) < 32
+        with open(outfile, 'w'):
+            pass
+
 class RunAsFollowOn(Job):
     def __init__(self, job, *args, **kwargs):
         Job.__init__(self, cores=0.1, memory=100000000, preemptable=True)
@@ -1434,6 +1703,19 @@ def readGlobalFileWithoutCache(fileStore, jobStoreID):
     f = fileStore.getLocalTempFile()
     fileStore.jobStore.readFile(jobStoreID, f)
     return f
+
+def read_global_file_mutable(job, file_id, path):
+    """ readGlobalFile(mutable=True), for a file that will be changed in place.  toil's non-caching
+    file store (the default for a file job store) ignores mutable and hardlinks the job store's file,
+    which for an imported local file is the user's own input (--symlinkImports).  changing that would
+    change the input, as well as the copy a retried job starts from, so anything still sharing its
+    inode is copied first """
+    job.fileStore.readGlobalFile(file_id, path, mutable=True)
+    if os.path.islink(path) or os.stat(path).st_nlink > 1:
+        copy_path = path + '.copy'
+        shutil.copyfile(path, copy_path)
+        os.replace(copy_path, path)
+    return path
 
 class ChildTreeJob(RoundedJob):
     """Spreads the child-job initialization work among multiple jobs.

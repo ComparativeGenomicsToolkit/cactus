@@ -17,8 +17,9 @@ from operator import itemgetter
 
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.pipeline.cactus_workflow import cactus_cons_with_resources
-from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_ancestor_scaled_tree
+from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_alignment_trees, get_cons_genome_order
 from cactus.progressive.cactus_progressive import export_hal
+from cactus.paf.local_alignment import prepare_cons_inputs
 from cactus.shared.common import makeURL, catFiles, resolve_pangenome_name
 from cactus.shared.common import RAW_VG_SUFFIX
 from cactus.shared.common import enableDumpStack
@@ -34,7 +35,7 @@ from cactus.pipeline.cactus_workflow import cons_core_scale
 from cactus.shared.common import clean_jobstore_files
 from cactus.shared.version import cactus_commit
 from cactus.shared.configWrapper import ConfigWrapper
-from cactus.refmap.cactus_graphmap import filter_paf
+from cactus.refmap.cactus_graphmap import filter_paf, filter_paf_end_pins, filter_paf_needs_sequences
 from cactus.refmap.cactus_minigraph import check_sample_names
 from cactus.preprocessor.checkUniqueHeaders import sanitize_fasta_headers
 from cactus.paf.last_scoring import parse_train_file, apply_scores_to_config
@@ -46,7 +47,6 @@ from toil.statsAndLogging import set_logging_from_options
 from cactus.shared.common import cactus_cpu_count
 from cactus.progressive.cactus_prepare import human2bytesN
 
-from sonLib.nxnewick import NXNewick
 from sonLib.bioio import getTempDirectory, getTempFile
 
 # How much bigger a PAF gets when it is unzipped.  Measured over the 576 VGP 577-way
@@ -105,6 +105,11 @@ def main():
 
     parser.add_argument("--collapse", help = "Incorporate minimap2 self-alignments.", action='store_true', default=False)
     parser.add_argument("--minIdentity", type=float, help = "Ignore PAF lines with identity (column 10/11) < this (overrides minIdentity in <graphmap> in config)")
+    parser.add_argument("--pinEnds", action="store_true", default=False,
+                        help="Pin the contig ends that are exact copies of an end of a reference contig to it, so that their paths begin (or end) "
+                        "on the same nodes as the reference's.  The pinned contigs also keep their mapping blocks under minGAFBlockLength.  "
+                        "For input that was cut at shared anchors, to be aligned piece by piece and put back together: give --pinEnds to "
+                        "cactus-graphmap and cactus-graphmap-split too (sets endPins in <graphmap> in config)")
     parser.add_argument("--scoresFile", type=str,
                         help = "File containing scoring parameters (a .train file, as made by cactus-minigraph by default, or from last-train)")
     parser.add_argument("--scoresFromChromfile", action="store_true", default=False,
@@ -150,8 +155,8 @@ def main():
                         help="Memory in bytes for each cactus_consolidated job (defaults to an estimate based on the input data size). "
                         "Standard suffixes like K, Ki, M, Mi, G or Gi are supported (default=bytes))", default=None)
     parser.add_argument("--consRetainPages", choices=['auto', '0', '1'], default=None,
-                        help="Whether cactus_consolidated keeps the memory pages jemalloc frees, which is much faster but takes 2-3x the peak memory. "
-                        "auto (the default, from <consolidated retain_pages> in the config) keeps them when memory_retain_multiple times the estimate, plus one further estimate of headroom, fits what the job can be given, and asks for that multiple; where that ceiling is unknown (any batch system but single_machine and slurm, unless --maxMemory is given) the pages are returned")
+                        help="Whether cactus_consolidated keeps the memory pages it frees, which is much faster but takes 2-3x the peak memory. "
+                        "auto keeps them when the job can be given enough memory for it [default: retain_pages in <consolidated> in the config, auto]")
     parser.add_argument("--chromInfo",
                         help="Two-column file mapping genome (col 1) to comma-separated list of sex chromosomes. This information "
                         "will be used to guide outgroup selection so that, where possible, all chromosomes are present in"
@@ -163,10 +168,9 @@ def main():
     # HAL format 3 is opted into in the config (<hal format="3">); this overrides it, for testing
     parser.add_argument("--halFormat", choices=["hdf5", "3"], default=None, help=SUPPRESS)
     parser.add_argument("--validate", action="store_true",
-                        help="Before writing the output, check that every sequence in the HAL is "
-                        "still identical (modulo soft-masking) to the sequence that was aligned. "
-                        "Costs one extra pass over the alignment; cactus-validate runs the same "
-                        "check by hand later.")
+                        help="Fail if any sequence in the output HAL differs (other than in soft-masking) "
+                        "from the sequence that was aligned. cactus-validate runs the same check "
+                        "on an existing HAL")
 
     options = parser.parse_args()
 
@@ -201,6 +205,8 @@ def main():
     if options.maxCores is not None and options.maxCores < 2**20 and options.consCores > int(options.maxCores):
         raise RuntimeError('--consCores must be <= --maxCores')
 
+    if options.pinEnds and not (options.pangenome and options.reference):
+        raise RuntimeError('--pinEnds can only be used with --pangenome and --reference')
     if options.scoresFile and not options.pangenome:
         raise RuntimeError('--scoresFile is only currently supported with --pangenome')
     if options.scoresFromChromfile and (not options.pangenome or not options.batch or options.scoresFile):
@@ -332,6 +338,12 @@ def make_align_job(options, toil, config_wrapper=None, chrom_name=None):
             findRequiredNode(config_node, "graphmap").attrib["collapse"] = 'all'
         if getattr(options, 'minIdentity', None) is not None:
             findRequiredNode(config_node, "graphmap").attrib["minIdentity"] = str(options.minIdentity)
+        if getattr(options, 'pinEnds', False):
+            findRequiredNode(config_node, "graphmap").attrib["endPins"] = "1"
+    if options.pangenome and getOptionalAttrib(config_node.find("graphmap"), "telomereAnchors", typeFn=bool, default=False):
+        # telomere motifs that can't be anchored fail here, not in every chromosome's alignment
+        from cactus.refmap.telomere_anchors import config_motifs
+        config_motifs(config_node.find("graphmap"))
     if hasattr(options, 'hdf5Codec') and options.hdf5Codec:
         config_node.find("hal").attrib["hdf5Codec"] = options.hdf5Codec
     if getattr(options, 'halFormat', None):
@@ -422,6 +434,12 @@ def make_align_job(options, toil, config_wrapper=None, chrom_name=None):
         cafNode.attrib["maxRecoverableChainLength"] = str(int(options.maxLen / 2))
 
     if options.pangenome:
+        # pangenome mode has an ordering of its own for the reference phase too (<reference pangenomeOrdering>, pairs by
+        # default): the median ordering has only been tested on progressive alignments
+        referenceNode = findRequiredNode(config_node, "reference")
+        referenceNode.attrib["ordering"] = getOptionalAttrib(referenceNode, "pangenomeOrdering", typeFn=str, default="pairs")
+        # the pair secondaries of multifurcations come from progressive alignment's chaining, which this does not use
+        findRequiredNode(config_node, "blast").attrib["multifurcationPairSecondaries"] = "0"
         # turn off the megablock filter as it ruins non-all-to-all alignments
         cafNode.attrib["minimumBlockHomologySupport"] = "0"
         cafNode.attrib["minimumBlockDegreeToCheckSupport"] = "9999999999"
@@ -505,8 +523,11 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
         score_dict = parse_train_file(scores_path)
         apply_scores_to_config(score_dict, config_wrapper.xmlRoot, label=chrom_name)
 
-    # unzip the input sequences and enforce unique header prefixes
-    sanitize_job = head_job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, pangenome=doVG or doGFA or do_filter_paf, walltime=cactus_walltime())
+    # enforce unique header prefixes.  for a pangenome, the sequences are kept bgzipped (and cactus_consolidated
+    # reads them so): otherwise they are unzipped
+    is_pangenome = doVG or doGFA or do_filter_paf
+    sanitize_job = head_job.addChildJobFn(sanitize_fasta_headers, input_seq_id_map, pangenome=is_pangenome, bgzip=is_pangenome,
+                                          walltime=cactus_walltime())
     new_seq_id_map = sanitize_job.rv()
 
     # run pangenome-specific paf filter.  this also runs in cactus-graphmap-split, but that stage is
@@ -521,37 +542,38 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
     # run spent the split stage preserving those reference alignments and then dropped them here
     # anyway.  that is the common path, not just --noSplit.  referenceEvents[0] matches the "first
     # reference" convention cactus-graphmap-split already normalises to.
+    #
+    # with end pins, the contigs that get one have a minimum block length of their own, and the filter reads the
+    # sanitized sequences to find them (as it does in cactus-graphmap-split): it then follows the job that makes them
     if do_filter_paf:
         paf_filter_mem = max(paf_size * 10, 2**32)
-        paf_filter_job = head_job.addChildJobFn(filter_paf, paf_id, config_wrapper,
-                                                reference=referenceEvents[0] if referenceEvents else None,
-                                                disk = paf_size * 10, memory=paf_filter_mem,
-                                                walltime=cactus_walltime(FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
-                                                                         io_bytes=2 * paf_size))
+        filter_reference = referenceEvents[0] if referenceEvents else None
+        if filter_paf_needs_sequences(config_wrapper, filter_reference):
+            paf_filter_job = sanitize_job.addFollowOnJobFn(filter_paf_end_pins, paf_id, paf_size, config_wrapper,
+                                                           filter_reference, new_seq_id_map, walltime=cactus_walltime())
+        else:
+            paf_filter_job = head_job.addChildJobFn(filter_paf, paf_id, config_wrapper,
+                                                    reference=filter_reference,
+                                                    disk = paf_size * 10, memory=paf_filter_mem,
+                                                    walltime=cactus_walltime(FILTER_PAF_SECS_PER_GB * paf_size / 1e9,
+                                                                             io_bytes=2 * paf_size))
         paf_id = paf_filter_job.rv()
 
     # apply tree scaling to reflect branch scaling and/or uncertainty in ancestor placement/sequences
-    scaled_tree = mc_tree
-    # ancestral reconstruction (bases and adjacencies) takes --branchScale but not the upweighting,
-    # which is for alignment sensitivity only
-    reconstruction_tree = mc_tree if branch_scale == 1.0 else \
-        get_ancestor_scaled_tree(mc_tree, root_name, None, branch_scale=branch_scale)
-    findRequiredNode(config_wrapper.xmlRoot, 'reference').set('reconstructionTree', NXNewick().writeString(reconstruction_tree))
-    upweight_ancestors = getOptionalAttrib(config_wrapper.xmlRoot.find('constants').find('divergences'),
-                                           'upweightAncestorDistances', typeFn=bool, default=False)
-    if branch_scale != 1.0 or upweight_ancestors:
-        max_div = float(config_wrapper.xmlRoot.find('constants').find('divergences').attrib['five'])
-        scaled_tree = get_ancestor_scaled_tree(mc_tree, root_name, max_div,
-                                               branch_scale=branch_scale,
-                                               upweight_ancestors=upweight_ancestors)
+    scaled_tree = get_alignment_trees(mc_tree, config_wrapper.xmlRoot, branch_scale=branch_scale)
 
     # get the spanning tree (which is what consolidated wants)
     spanning_tree = get_spanning_subtree(scaled_tree, root_name, config_wrapper, og_map)
 
+    # order the sequences and trim the outgroups (if <blast trimOutgroups>) as cactus does.  A pangenome keeps its order
+    genome_order = None if is_pangenome else get_cons_genome_order(mc_tree, root_name, config_wrapper, og_map)
+    inputs_job = head_job.addFollowOnJobFn(prepare_cons_inputs, new_seq_id_map, paf_id, genome_order,
+                                           og_map.get(root_name, []), config_wrapper.xmlRoot, walltime=cactus_walltime())
+
     # run consolidated
-    cons_job = head_job.addFollowOnJobFn(cactus_cons_with_resources, spanning_tree, root_name, config_wrapper.xmlRoot, new_seq_id_map, og_map, paf_id,
-                                         cons_cores = cons_cores, cons_memory=cons_memory, chrom_name=chrom_name,
-                                         cons_retain_pages=cons_retain_pages, walltime=cactus_walltime())
+    cons_job = inputs_job.addFollowOnJobFn(cactus_cons_with_resources, spanning_tree, root_name, config_wrapper.xmlRoot, inputs_job.rv(0), og_map,
+                                           inputs_job.rv(1), cons_cores = cons_cores, cons_memory=cons_memory, chrom_name=chrom_name,
+                                           cons_retain_pages=cons_retain_pages, walltime=cactus_walltime())
     results = {root_name : (cons_job.rv(1), cons_job.rv(2))}
 
     # get the immediate subtree (which is all export_hal can use)
@@ -562,13 +584,14 @@ def cactus_align(job, config_wrapper, mc_tree, input_seq_map, input_seq_id_map, 
     # export_hal called without has_resources stages no file: it resolves the c2h/fasta promises
     # into sizes and re-dispatches itself with them, so this pass is coordination.  halAppendCactusSubtree
     # runs in the resourced pass, which sizes its own walltime.
-    hal_job = cons_job.addFollowOnJobFn(export_hal, sub_tree, config_wrapper.xmlRoot, new_seq_id_map, og_map, results, event=root_name, inMemory=True,
+    # cons_job.rv(4) is new_seq_id_map as consolidated aligned it: the minigraph fasta with any telomere anchor targets
+    hal_job = cons_job.addFollowOnJobFn(export_hal, sub_tree, config_wrapper.xmlRoot, cons_job.rv(4), og_map, results, event=root_name, inMemory=True,
                                         checkpointInfo=checkpointInfo, acyclicEvent=referenceEvents[0] if referenceEvents and not allow_collapse else None,
                                         memory_override=cons_memory, validate=validate,
                                         walltime=cactus_walltime())
 
     # clean out some of the  intermediate jobstore files
-    hal_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[new_seq_id_map], file_ids=[paf_id], walltime=cactus_walltime())
+    hal_job.addFollowOnJobFn(clean_jobstore_files, file_id_maps=[new_seq_id_map, cons_job.rv(4)], file_ids=[paf_id, inputs_job.rv(1)], walltime=cactus_walltime())
 
     # optionally create the VG
     if doVG or doGFA:

@@ -10,11 +10,9 @@ Cactus is a reference-free whole-genome alignment program, as well as a pangenom
 
 ## Getting help
 
-Please subscribe to the [cactus-announce](https://groups.google.com/d/forum/cactus-announce) low-volume mailing list so we may reach out about releases and other announcements.
+To file a bug report or enhancement request against the code or documentation, create a [GitHub Issue](https://github.com/ComparativeGenomicsToolkit/cactus/issues).
 
 To ask questions or request help, please use the [Cactus GitHub Discussions](https://github.com/ComparativeGenomicsToolkit/cactus/discussions).
-
-To file a bug report or enhancement request against the code or documentation, create a [GitHub Issue](https://github.com/ComparativeGenomicsToolkit/cactus/issues).
 
 ## Align Genomes from Different Species
 
@@ -35,6 +33,7 @@ Cactus uses many different algorithms and individual code contributions, princip
 - Bob Harris for providing endless support for his [LastZ](https://github.com/lastz/lastz) pairwise, blast-like genome alignment tool.
 - Melissa Jane Hubiz and Adam Siepel for halPhyloP and [Phast](http://compgen.cshl.edu/phast/).
 - B Gulhan, R Burhans, R Harris, M Kandemir, M Haeussler, A Nekrutenko for [KegAlign](https://github.com/galaxyproject/KegAlign), the GPU-accelerated version of LastZ.
+- Alejandro Gonzales-Irribarren and the Hiller lab for [hspZ](https://github.com/hillerlab/hspZ), the GPU seeding and gap-free extension that Cactus runs ahead of LastZ with `--gpu`.
 - Yan Gao et al. for [abPOA](https://github.com/yangao07/abPOA)
 - Haodong Liu et al. for [minipoa](https://github.com/NCl3-lhd/minipoa), an optional alternative base aligner in BAR: "Minipoa: A minimizer-based method for fast and memory-efficient partial order alignment" ([doi:10.64898/2026.02.18.706716](https://doi.org/10.64898/2026.02.18.706716))
 - Heng Li for [minigraph](https://github.com/lh3/minigraph), [minimap2](https://github.com/lh3/minimap2), [gfatools](https://github.com/lh3/gfatools) and [dna-brnn](https://github.com/lh3/dna-rnn)
@@ -153,7 +152,7 @@ brew install coreutils libomp hdf5 libdeflate parallel wget samtools bcftools py
 For Minigraph-Cactus, `build-tools/downloadPangenomeTools` builds vg, mash and odgi from source on Mac, so it also needs vg's dependencies (from the Brewfile of the vg version it builds), mash's `capnp` and `gsl`, and odgi's `jemalloc`:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/vgteam/vg/v1.78.0/Brewfile | brew bundle --file=-
+curl -fsSL https://raw.githubusercontent.com/vgteam/vg/v1.79.0/Brewfile | brew bundle --file=-
 brew install capnp gsl jemalloc
 ```
 

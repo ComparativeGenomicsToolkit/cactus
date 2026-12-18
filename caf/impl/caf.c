@@ -337,6 +337,26 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
         secondaryFilterFn = filterFn;
         sortSecondaryAlignments = sortAlignments;
     }
+    // optionally override the filter for the secondary alignments alone. "sharedSpecies" never joins two
+    // segments or blocks that have a species in common: it is used for multifurcations, whose secondaries are the
+    // alignments of each pair of ingroups, to join the groups of ingroups that the primaries left apart. The
+    // secondaries are then annealed in the order they are in the file
+    if (cactusParams_has(params, 2, "caf", "secondaryAlignmentFilter")) {
+        char *secondaryAlignmentFilter = cactusParams_get_string(params, 2, "caf", "secondaryAlignmentFilter");
+        if (secondaryAlignmentFilter[0] != '\0') {
+            if (strcmp(secondaryAlignmentFilter, "sharedSpecies") == 0) {
+                secondaryFilterFn = stCaf_filterByRepeatSpecies;
+            } else if (strcmp(secondaryAlignmentFilter, "multipleSequences") == 0) {
+                secondaryFilterFn = stCaf_filterByMultipleSequences;
+            } else if (strcmp(secondaryAlignmentFilter, "none") == 0) {
+                secondaryFilterFn = NULL;
+            } else {
+                st_errAbort("Could not recognize secondaryAlignmentFilter option %s", secondaryAlignmentFilter);
+            }
+            sortSecondaryAlignments = false;
+        }
+        free(secondaryAlignmentFilter);
+    }
 
     ///////////////////////////////////////////////////////////////////////////
     // (0) Check the inputs.
@@ -457,6 +477,8 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
                 }
             }
             double secondaryAnnealTime = stCaf_now() - t;
+            // free what stCaf_filterByRepeatSpecies keeps of the blocks, as melting leaves some of it to dead blocks
+            stCaf_clearRepeatSpeciesCache();
 
             t = stCaf_now();
             st_logInfo("Sequence graph statistics after annealing:\n");
@@ -544,6 +566,21 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
             stCaf_breakupComponentsGreedily(threadSet, maximumAdjacencyComponentSizeRatio);
             st_logInfo("caf-timing: breakup-components %.3fs\n", stCaf_now() - t);
         }
+
+        //The constraints are annealed at the start of each round, but the melting that follows can take them out
+        //again: anneal them once more, so a constraint is kept whatever the length of the chain it ends up in
+        if (pinchIteratorForConstraints != NULL) {
+            t = stCaf_now();
+            stCaf_anneal(threadSet, pinchIteratorForConstraints, NULL, flower);
+            st_logInfo("caf-timing: constraints %.3fs\n", stCaf_now() - t);
+        }
+
+        //Lay the blocks out in an order of their own (stCaf_finish does it too, for bar, and here finds it done)
+        t = stCaf_now();
+        int64_t reorderedBlocks = stPinchThreadSet_sortBlockSegments(threadSet);
+        double sortTime = stCaf_now() - t;
+        st_logInfo("caf-timing: sort-blocks %.3fs, %" PRIi64 " of %" PRIi64 " blocks reordered\n", sortTime,
+                   reorderedBlocks, stPinchThreadSet_getTotalBlockNumber(threadSet));
 
         //Finish up
         t = stCaf_now();

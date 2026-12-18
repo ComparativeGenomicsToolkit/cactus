@@ -12,22 +12,49 @@ pin down.
 
 These are fast and offline.  The end-to-end extension is covered by evolverTest.py.
 
-TestGafOverlapFilterConfig, at the end, pins down which GAF overlap filter command each <graphmap>
-setting runs (the exact filter, gaffilter -x, is on by default; "0" must give the stock command).
+TestGafOverlapFilterConfig pins down which GAF overlap filter command each <graphmap> setting runs
+(the exact filter, gaffilter -x, is on by default; "0" must give the stock command).
+
+TestAddGenomeToSeqFile checks that the seqfile cactus-graphmap adds the minigraph assembly to keeps
+the pangenome default branch length.
+
+TestMinigraphMapBatch checks the batched per-chromosome mapping's pure parts (<graphmap minigraphMapBatchBytes>):
+how the genomes are cut into batches, how the attributes are read, the memory model and the cores it fits a
+batch to, and how a batch's output is split back into each genome's, open-file limit included.
+
+TestPruneOtherContigs, at the end, checks the prune of what a --mgSplit wholeGenomeRef construction
+added to other chromosomes' reference (<graphmap_split pruneOtherContigs>): which segments and links
+go, that the reference never does, that both namings and the --otherContig lump are handled, and
+that anything but an rGFA is refused.
 """
 
 import copy
 import gzip
 import os
+import random
 import re
+import resource
+import shutil
+import sys
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 
-from cactus.shared.common import cactusRootPath
+from cactus.shared.common import cactusRootPath, cactus_slurm_max_cores
+from cactus.shared.configWrapper import ConfigWrapper
+from cactus.progressive.progressive_decomposition import parse_seqfile
 from cactus.refmap.cactus_graphmap import (
     gaf_from_pansn, gaf_to_pansn, pansn_to_event_map, split_gaf_file_by_event, trim_unstable_gaf,
-    gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides)
+    gaf_to_unstable_commands, overlap_filter_exact, check_overlap_filter_config, apply_mgsplit_filter_overrides,
+    one_to_one_filter_options, divergent_stretch_filter_options, divergent_stretch_rehome, paf_unalign_options,
+    add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event,
+    minigraph_map_batches, minigraph_map_batch_config, minigraph_map_batch_memory, minigraph_map_batch_fit_cores,
+    minigraph_map_batch_limits,
+    split_lines_by_event, rebase_junction_rows, JUNCTION_COLUMNS, MINIGRAPH_MAP_BATCH_MAX_GENOMES)
+from cactus.refmap.cactus_graphmap_split import (
+    prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
+    prune_other_contigs_report, prune_own_contigs, scan_rgfa, gfa_ref_contig, PRUNE_MIN_MEMORY)
 
 
 # a stable GAF line as minigraph writes it: query name, then a path of stable segments with
@@ -404,6 +431,124 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         self.assertFalse(overlap_filter_exact(root))
         self.assertEqual(self.commands(root)[1:], (None, None))
 
+    def test_one_to_one_filter(self):
+        # (the divergent step, also on by default, is off here: test_divergent_stretch_filter has the two together)
+        # off at 0, and for a config from before the attribute existed
+        root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='0')
+        self.assertIsNone(one_to_one_filter_options(root))
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+        del root.find('graphmap').attrib['PAFOneToOneFilter']
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+        # on by default: the step and its margin, the graph's nodes as the only targets that take part, the reference left alone
+        root = self.config(PAFDivergentStretchFilter='0')
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        self.assertEqual(paf_unalign_options(root), ['--one-to-one', '--margin', '0.005', '--target-prefix', 'id=_MINIGRAPH_|'])
+        root = self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin='0.02', PAFOneToOneFilterOptions='--pad 10000 -a 2000',
+                           PAFDivergentStretchFilter='0')
+        self.assertEqual(paf_unalign_options(root, 'S288C', 'mg'),
+                         ['--one-to-one', '--margin', '0.02', '--pad', '10000', '-a', '2000', '--target-prefix', 'id=mg|', '--ref', 'S288C'])
+        for value in ('-0.01', 'x', ''):
+            with self.assertRaises(RuntimeError):
+                paf_unalign_options(self.config(PAFOneToOneFilter='1', PAFOneToOneFilterMargin=value))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config(PAFOneToOneFilter='1')
+        apply_mgsplit_filter_overrides(root)
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+
+    def test_divergent_stretch_filter(self):
+        # on by default, with the one-to-one filter: one paf-unalign run of both steps
+        root = self.config()
+        self.assertEqual(divergent_stretch_filter_options(root), ['--divergent', '--min-rate', '0.03', '--max-distance', '100000'])
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--one-to-one', '--margin', '0.005', '--divergent', '--min-rate', '0.03', '--max-distance', '100000',
+                          '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        # off at 0, and for a config from before the attribute existed
+        self.assertIsNone(divergent_stretch_filter_options(self.config(PAFDivergentStretchFilter='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchFilter']
+        self.assertIsNone(divergent_stretch_filter_options(root))
+        # on its own
+        root = self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='1', PAFDivergentStretchFilterMinRate='0.05',
+                           PAFDivergentStretchFilterMaxDistance='10000', PAFDivergentStretchFilterOptions='--min-bins 4 -k 100')
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         ['--divergent', '--min-rate', '0.05', '--max-distance', '10000', '--min-bins', '4', '-k', '100',
+                          '--target-prefix', 'id=_MINIGRAPH_|', '--ref', 'S288C'])
+        for attrib, values in (('PAFDivergentStretchFilterMinRate', ('-0.01', '1.5', 'x', '')),
+                               ('PAFDivergentStretchFilterMaxDistance', ('-1', '1.5', 'x', ''))):
+            for value in values:
+                with self.assertRaises(RuntimeError):
+                    paf_unalign_options(self.config(PAFDivergentStretchFilter='1', **{attrib: value}))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config(PAFDivergentStretchFilter='1')
+        apply_mgsplit_filter_overrides(root)
+        self.assertIsNone(paf_unalign_options(root, 'S288C'))
+
+    def test_divergent_stretch_rehome(self):
+        # on by default, with the divergent step, whose command line it leaves alone (its own options are added by
+        # the job, which has the files)
+        root = self.config()
+        self.assertTrue(divergent_stretch_rehome(root))
+        self.assertEqual(paf_unalign_options(root, 'S288C'),
+                         paf_unalign_options(self.config(PAFDivergentStretchRehome='0'), 'S288C'))
+        # off at 0, and for a config from before the attribute existed
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='0')))
+        del root.find('graphmap').attrib['PAFDivergentStretchRehome']
+        self.assertFalse(divergent_stretch_rehome(root))
+        # and off without the divergent step
+        self.assertFalse(divergent_stretch_rehome(self.config(PAFDivergentStretchRehome='1', PAFDivergentStretchFilter='0')))
+        # mgSplit's reference-only pass turns it off with the other mapping filters
+        root = self.config()
+        apply_mgsplit_filter_overrides(root)
+        self.assertFalse(divergent_stretch_rehome(root))
+
+    def test_rehome_options_without_rehome(self):
+        # the rehome step's options, long, short, with a value attached or not, and none of the divergent step's
+        options = '--bin-rate 0.05 --rehome-min-gain 0.02 -G g.gfa --seqfile=s.txt -j4 --threads 2 -M mm2'
+        self.assertEqual(rehome_options_given(self.config(PAFDivergentStretchFilterOptions=options)),
+                         ['--rehome-min-gain', '-G', '--seqfile=s.txt', '-j4', '--threads', '-M'])
+        self.assertEqual(rehome_options_given(self.config(PAFDivergentStretchFilterOptions='--bin-rate 0.05 --divergent-bin 500')), [])
+        # with the rehome step off, they are refused before anything is mapped
+        with self.assertRaisesRegex(RuntimeError, r'options of the rehome step \(--rehome-min-gain\)'):
+            check_paf_unalign_tool(self.config(PAFDivergentStretchRehome='0',
+                                               PAFDivergentStretchFilterOptions='--rehome-min-gain 0.02'))
+        # without the divergent step, its options are not passed at all, so they do not matter
+        check_paf_unalign_tool(self.config(PAFOneToOneFilter='0', PAFDivergentStretchFilter='0', PAFDivergentStretchRehome='0',
+                                           PAFDivergentStretchFilterOptions='--rehome-min-gain 0.02'))
+
+    def test_rehome_batches(self):
+        class FileID(str):
+            def __new__(cls, name, size):
+                file_id = str.__new__(cls, name)
+                file_id.size = size
+                return file_id
+        seq_id_map = {'c': FileID('c', 40), 'a': FileID('a', 30), 'b': FileID('b', 30), 'd': FileID('d', 150),
+                      'e': FileID('e', 10), 'ref': None}
+        # sorted by event, cut where the next genome would take a batch over the limit; a genome over it alone
+        self.assertEqual([sorted(batch) for batch in rehome_batches(seq_id_map, 100)], [['a', 'b', 'c'], ['d'], ['e']])
+        self.assertEqual(rehome_batches(seq_id_map, 100)[0]['a'].size, 30)
+        # all in one when they fit, as they do in any small run
+        self.assertEqual([sorted(batch) for batch in rehome_batches(seq_id_map, 260)], [['a', 'b', 'c', 'd', 'e']])
+        self.assertEqual(rehome_batches({'ref': None}, 100), [{}])
+
+    def test_split_paf_lines_by_event(self):
+        lines = ['id=b|c1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n', 'id=a|c1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n',
+                 'id=ref|chr1\t10\t0\t5\t+\tid=_MINIGRAPH_|s1\n', 'c|c2\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n',
+                 'id=b|c2\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n', 'a\t10\t0\t5\t+\tid=_MINIGRAPH_|s2\n']
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        paf_path = os.path.join(temp_dir, 'in.paf')
+        with open(paf_path, 'w') as paf_file:
+            paf_file.write(''.join(lines))
+        out_paths = [os.path.join(temp_dir, 'out.{}.paf'.format(i)) for i in range(2)]
+        split_paf_lines_by_event(paf_path, out_paths, {b'a': 0, b'b': 1, b'c': 1})
+        outs = []
+        for out_path in out_paths:
+            with open(out_path) as out_file:
+                outs.append(out_file.read())
+        # by the query's genome, with or without id=, in their order; one of no batch's genome to the first
+        self.assertEqual(outs[0], lines[1] + lines[2] + lines[5])
+        self.assertEqual(outs[1], lines[0] + lines[3] + lines[4])
+
     def test_exact_options(self):
         root = self.config(GAFOverlapFilterExactRatio='2', GAFOverlapFilterExactGuard='1', GAFOverlapFilterExactGap='21000',
                            GAFOverlapFilterExactOptions='--min-remainder 5000', collapse='all')
@@ -448,6 +593,505 @@ class TestGafOverlapFilterConfig(unittest.TestCase):
         root = self.config(GAFOverlapFilterTrim='0', GAFOverlapFilterTrimEdge='5000', GAFOverlapFilterTrimMinMAPQ='20',
                            GAFOverlapFilterExact='0')
         self.assertEqual(self.commands(root), (self.STOCK, None, None))
+
+
+class TestAddGenomeToSeqFile(unittest.TestCase):
+    """ cactus-graphmap adds the minigraph assembly to the seqfile cactus-align then reads (the
+    chrom-graphmap/*.gm.seqfile of --mgSplit).  the tree cactus-align gets must have the pangenome
+    default branch length, which picks <caf annealingRounds>, rather than SeqFile's own 1.0 """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        config_root = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        # the seqfiles below use the old HG002.N spelling of a haplotype
+        config_root.find('graphmap').set('dotHaplotypes', '1')
+        self.config = ConfigWrapper(config_root)
+        self.pg_len = self.config.getDefaultBranchLen(pangenome=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def write_seqfile(self, lines):
+        path = os.path.join(self.temp_dir, 'seqfile.txt')
+        with open(path, 'w') as seq_file:
+            seq_file.write('\n'.join(lines) + '\n')
+        return path
+
+    def branch_lengths(self, path):
+        mc_tree = parse_seqfile(path, self.config, pangenome=True)[0]
+        return {mc_tree.getName(leaf) : mc_tree.getWeight(mc_tree.getParent(leaf), leaf) for leaf in mc_tree.getLeaves()}
+
+    def test_no_tree(self):
+        # written back without a tree, so cactus-align makes its own star tree
+        self.assertNotEqual(self.pg_len, 1.0)
+        path = self.write_seqfile(['CHM13\tchm13.fa', 'HG002.1\tpat.fa', '*HG002#2\tmat.fa'])
+        add_genome_to_seqfile(path, 'mg.fa', '_MINIGRAPH_', self.pg_len)
+        with open(path) as seq_file:
+            self.assertEqual(seq_file.read(), 'CHM13\tchm13.fa\nHG002.1\tpat.fa\n*HG002#2\tmat.fa\n_MINIGRAPH_\tmg.fa\n')
+        self.assertEqual(self.branch_lengths(path), {name : self.pg_len for name in ['CHM13', 'HG002#1', 'HG002#2', '_MINIGRAPH_']})
+
+    def test_tree(self):
+        # a given tree keeps its lengths, and the minigraph assembly and a missing branch get the pangenome default
+        path = self.write_seqfile(['(CHM13:0.01,HG002.1,HG002.2:0.03);', 'CHM13\tchm13.fa', 'HG002.1\tpat.fa', 'HG002.2\tmat.fa'])
+        add_genome_to_seqfile(path, 'mg.fa', '_MINIGRAPH_', self.pg_len)
+        self.assertEqual(self.branch_lengths(path), {'CHM13' : 0.01, 'HG002#1' : self.pg_len, 'HG002#2' : 0.03, '_MINIGRAPH_' : self.pg_len})
+        # adding it again changes nothing
+        with open(path) as seq_file:
+            before = seq_file.read()
+        add_genome_to_seqfile(path, 'mg.fa', '_MINIGRAPH_', self.pg_len)
+        with open(path) as seq_file:
+            self.assertEqual(seq_file.read(), before)
+
+
+
+def rgfa_segment(name, seq, sn, sr, so=0):
+    """ an rGFA S line as minigraph writes it """
+    return 'S\t{}\t{}\tLN:i:{}\tSN:Z:{}\tSO:i:{}\tSR:i:{}\n'.format(name, seq, len(seq), sn, so, sr)
+
+def rgfa_link(a, b, sr):
+    return 'L\t{}\t+\t{}\t+\t0M\tSR:i:{}\n'.format(a, b, sr)
+
+
+class TestPruneOtherContigs(unittest.TestCase):
+    """ the prune of a --mgSplit wholeGenomeRef graph, built for one chromosome but against the whole
+    reference, back to what that chromosome's construction could have added to its own reference
+    (prune_other_contigs_plan) """
+
+    # CHM13's chr4, chr10 and chr22, each as linear rank-0 segments, plus what chr4's haplotypes added:
+    #   s9          a bubble on chr4                                  kept
+    #   s10-s11     a component on chr10 alone (eg D4Z4 units)        dropped, with its 3 links
+    #   s12         bridging chr4's s3 and chr22's s7                 kept, its link onto s7 dropped
+    #   s13         attached to nothing                               dropped
+    #   s14         a component on chr22 alone                        dropped, with its link
+    # and three sample links between rank-0 segments: a deletion on chr4 (kept), a deletion on chr10
+    # and a translocation from chr4 onto chr10 (both dropped)
+    SEGMENTS = [('s1', 'ACGTACGTAC', 'chr4', 0), ('s2', 'ACGTACGTAC', 'chr4', 0), ('s3', 'ACGTACGTAC', 'chr4', 0),
+                ('s4', 'GGGGCCCCAA', 'chr10', 0), ('s5', 'GGGGCCCCAA', 'chr10', 0), ('s6', 'GGGGCCCCAA', 'chr10', 0),
+                ('s7', 'TTTTAAAA', 'chr22', 0), ('s8', 'TTTTAAAA', 'chr22', 0),
+                ('s9', 'AAA', 'HG1#1|ctg1', 1),
+                ('s10', 'CCCCCCCCCCCC', 'HG1#1|ctg1', 1), ('s11', 'CCCCCCCC', 'HG1#1|ctg1', 1),
+                ('s12', 'GGGGG', 'HG2#1|ctg7', 2),
+                ('s13', 'TT', 'HG2#1|ctg9', 2),
+                ('s14', 'AAAAAAA', 'HG1#1|ctg3', 1)]
+    LINKS = [('s1', 's2', 0), ('s2', 's3', 0), ('s4', 's5', 0), ('s5', 's6', 0), ('s7', 's8', 0),
+             ('s1', 's9', 1), ('s9', 's2', 1),
+             ('s4', 's10', 1), ('s10', 's11', 1), ('s11', 's5', 1),
+             ('s3', 's12', 2), ('s12', 's7', 2),
+             ('s8', 's14', 1),
+             ('s1', 's3', 1),
+             ('s4', 's6', 2),
+             ('s3', 's4', 2)]
+    KEPT_SEGMENTS = {'s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9', 's12'}
+    KEPT_LINKS = {('s1', 's2'), ('s2', 's3'), ('s4', 's5'), ('s5', 's6'), ('s7', 's8'), ('s1', 's9'), ('s9', 's2'),
+                  ('s3', 's12'), ('s1', 's3')}
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.work_dir)
+
+    def write_gfa(self, segments, links, name='g.gfa', pansn=False, gzipped=False):
+        """ the toy graph, named as the cactus pipeline names it (id=CHM13|chr4) or in PanSN (CHM13#0#chr4) """
+        def sn(name, rank):
+            if rank == 0:
+                return 'CHM13#0#' + name if pansn else 'id=CHM13|' + name
+            return name.replace('|', '#') if pansn else 'id=' + name
+        text = 'H\tVN:Z:1.0\n'
+        text += ''.join(rgfa_segment(n, seq, sn(c, r), r) for n, seq, c, r in segments)
+        text += ''.join(rgfa_link(a, b, r) for a, b, r in links)
+        path = os.path.join(self.work_dir, name + ('.gz' if gzipped else ''))
+        with (gzip.open(path, 'wt') if gzipped else open(path, 'w')) as gfa_file:
+            gfa_file.write(text)
+        return path
+
+    def read_gfa(self, path):
+        """ (S names, L (from, to) pairs, every line) of a GFA """
+        with open(path) as gfa_file:
+            lines = gfa_file.readlines()
+        segs = set(line.split('\t')[1] for line in lines if line.startswith('S\t'))
+        links = set(tuple(line.split('\t')[1:4:2]) for line in lines if line.startswith('L\t'))
+        return segs, links, lines
+
+    def prune(self, chrom, segments=None, links=None, bin_ref_contigs=None, **kwargs):
+        in_path = self.write_gfa(segments or self.SEGMENTS, links or self.LINKS, **kwargs)
+        out_path = os.path.join(self.work_dir, 'pruned.gfa')
+        summary = prune_other_contigs_gfa(in_path, out_path, chrom, bin_ref_contigs)
+        return summary, self.read_gfa(out_path)
+
+    def assert_reference_kept(self, segments, links, kept_segs, kept_links):
+        # every rank-0 segment and rank-0 link survives, whatever else goes
+        self.assertTrue(set(n for n, _, _, r in segments if r == 0) <= kept_segs)
+        self.assertTrue(set((a, b) for a, b, r in links if r == 0) <= kept_links)
+
+    def test_other_chromosome_material_goes(self):
+        summary, (segs, links, lines) = self.prune('chr4')
+        self.assertEqual(segs, self.KEPT_SEGMENTS)
+        self.assertEqual(links, self.KEPT_LINKS)
+        self.assert_reference_kept(self.SEGMENTS, self.LINKS, segs, links)
+        # anything that is neither S nor L is copied, and what is kept is copied unchanged and in order
+        self.assertEqual(lines[0], 'H\tVN:Z:1.0\n')
+        with open(os.path.join(self.work_dir, 'g.gfa')) as gfa_file:
+            self.assertEqual([line for line in gfa_file if line in lines], lines)
+        self.assertEqual(summary['own_contigs'], ['chr4'])
+        self.assertEqual(summary['dropped_components'], {'chr10': (1, 2, 20), 'chr22': (1, 1, 7), 'none': (1, 1, 2)})
+        self.assertEqual(summary['bridging_components'], {'chr22,chr4': (1, 1, 5)})
+        self.assertEqual(summary['links_to_dropped_segments'], 4)
+        self.assertEqual(summary['sample_links_onto_other_contigs'], {'chr10': 2, 'chr22': 1})
+        self.assertEqual((summary['dropped_segments'], summary['dropped_bp'], summary['dropped_links']), (4, 29, 7))
+        report = prune_other_contigs_report(summary)
+        self.assertIn('dropped 1 non-reference component(s) attached only to chr10: 2 segments, 20 bp', report)
+        self.assertIn('kept 1 bridging component(s) attached to chr22,chr4: 1 segments, 5 bp (their sample links onto '
+                      'other contigs are dropped)', report)
+        self.assertIn('dropped 1 non-reference component(s) attached to no reference contig: 1 segments, 2 bp', report)
+        self.assertEqual(report[-1], 'kept 10 of 14 segments (29 bp dropped) and 9 of 16 links')
+
+    def test_from_the_other_side(self):
+        # chr10's graph keeps the chr10 component and the chr10 deletion, and loses chr4's bubble, the
+        # bridge (which touches no chr10 reference), the chr4 deletion and the translocation, whose
+        # other end is on chr4's reference
+        summary, (segs, links, _) = self.prune('chr10')
+        self.assertEqual(segs, {'s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's10', 's11'})
+        self.assertEqual(links, {('s1', 's2'), ('s2', 's3'), ('s4', 's5'), ('s5', 's6'), ('s7', 's8'),
+                                 ('s4', 's10'), ('s10', 's11'), ('s11', 's5'), ('s4', 's6')})
+        self.assertEqual(summary['bridging_components'], {})
+        self.assertEqual(summary['sample_links_onto_other_contigs'], {'chr4': 2})
+
+    def test_pansn_and_gzip_prune_the_same(self):
+        _, cactus = self.prune('chr4')
+        for kwargs in ({'pansn': True}, {'gzipped': True}, {'pansn': True, 'gzipped': True}):
+            summary, pruned = self.prune('chr4', **kwargs)
+            self.assertEqual(pruned[:2], cactus[:2])
+            self.assertEqual(summary['dropped_links'], 7)
+
+    def test_contig_names(self):
+        self.assertEqual(gfa_ref_contig('id=CHM13|chr4'), 'chr4')
+        self.assertEqual(gfa_ref_contig('CHM13#0#chr4'), 'chr4')
+        self.assertEqual(gfa_ref_contig('S288C#chrIV'), 'chrIV')
+        self.assertEqual(gfa_ref_contig('chr4'), 'chr4')
+        self.assertEqual(gfa_ref_contig('id=CHM13|chrUn#1'), 'chrUn#1')
+
+    def test_other_contig_lump(self):
+        # the --otherContig bin (chrOther) owns the contigs its own reference fasta holds: chrUn_a and
+        # chrUn_b, not chr1.  A sample link between its two contigs is its own, and stays
+        segments = [('a1', 'ACGT', 'chrUn_a', 0), ('a2', 'ACGT', 'chrUn_a', 0), ('b1', 'GGCC', 'chrUn_b', 0),
+                    ('c1', 'TTTTTTTT', 'chr1', 0), ('c2', 'TTTTTTTT', 'chr1', 0),
+                    ('x1', 'AA', 'HG1#1|u1', 1), ('x2', 'CCC', 'HG1#1|u2', 1)]
+        links = [('a1', 'a2', 0), ('c1', 'c2', 0), ('a1', 'x1', 1), ('x1', 'a2', 1), ('c1', 'x2', 1), ('x2', 'c2', 1),
+                 ('a2', 'b1', 1), ('b1', 'c1', 1)]
+        calls = []
+        def bin_ref_contigs():
+            calls.append(1)
+            return {'id=CHM13|chrUn_a', 'id=CHM13|chrUn_b', 'id=CHM13|chrUn_gone'}
+        summary, (segs, kept_links, _) = self.prune('chrOther', segments, links, bin_ref_contigs)
+        self.assertEqual(calls, [1])
+        self.assertEqual(summary['own_contigs'], ['chrUn_a', 'chrUn_b'])
+        self.assertEqual(segs, {'a1', 'a2', 'b1', 'c1', 'c2', 'x1'})
+        self.assertEqual(kept_links, {('a1', 'a2'), ('c1', 'c2'), ('a1', 'x1'), ('x1', 'a2'), ('a2', 'b1')})
+        self.assert_reference_kept(segments, links, segs, kept_links)
+        # a plain set does as well as the function
+        self.assertEqual(self.prune('chrOther', segments, links, {'chrUn_a', 'chrUn_b'})[1][:2], (segs, kept_links))
+
+    def test_named_chromosome_never_reads_the_fasta(self):
+        def bin_ref_contigs():
+            raise AssertionError('the bin reference fasta is only for the --otherContig lump')
+        self.assertEqual(self.prune('chr4', bin_ref_contigs=bin_ref_contigs)[1][0], self.KEPT_SEGMENTS)
+        self.assertEqual(prune_own_contigs('chr4', ['chr4', 'chr10'], bin_ref_contigs), {'chr4'})
+
+    def test_no_own_contig_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, 'nothing to prune it back to'):
+            self.prune('chrOther', bin_ref_contigs={'chrUn_x'})
+        with self.assertRaises(RuntimeError):
+            self.prune('chr5')
+
+    def test_nothing_to_prune(self):
+        # only chr4's own material: nothing goes, and the job leaves the graphs as they were
+        segments = [s for s in self.SEGMENTS if s[0] in ('s1', 's2', 's3', 's4', 's9')]
+        links = [l for l in self.LINKS if l[0] in ('s1', 's2', 's9') and l[1] in ('s2', 's3', 's9')]
+        scan = scan_rgfa(self.write_gfa(segments, links))
+        prune = prune_other_contigs_plan(scan, {'chr4'})
+        self.assertFalse(prune.dropped())
+        self.assertEqual(prune_other_contigs_report(prune.summary)[-1], 'kept 5 of 5 segments (0 bp dropped) and 5 of 5 links')
+
+    def test_not_an_rgfa(self):
+        path = os.path.join(self.work_dir, 'plain.gfa')
+        with open(path, 'w') as gfa_file:
+            gfa_file.write('S\ts1\tACGT\nS\ts2\tACGT\nL\ts1\t+\ts2\t+\t0M\n')
+        with self.assertRaisesRegex(RuntimeError, 'Segment s1 .* has no SR:i: tag: it is not an rGFA'):
+            scan_rgfa(path)
+        two_segments = rgfa_segment('s1', 'ACGT', 'id=CHM13|chr4', 0) + rgfa_segment('s2', 'ACGT', 'id=CHM13|chr4', 0)
+        # a link without its rank could be a sample link onto another chromosome, which the prune
+        # would then keep, so it is refused as a segment without one is
+        with open(path, 'w') as gfa_file:
+            gfa_file.write(two_segments + 'L\ts1\t+\ts2\t+\t0M\n')
+        with self.assertRaisesRegex(RuntimeError, 'Link s1 \\+ s2 \\+ .* has no SR:i: tag: it is not an rGFA'):
+            scan_rgfa(path)
+        # a path can name a segment the prune drops, and the prune does not know how to cut one
+        for path_line in ('W\tHG1\t1\tctg1\t0\t8\t>s1>s2\n', 'P\tHG1#1#ctg1\ts1+,s2+\t*\n'):
+            with open(path, 'w') as gfa_file:
+                gfa_file.write(two_segments + rgfa_link('s1', 's2', 0) + path_line)
+            with self.assertRaisesRegex(RuntimeError, 'has {} lines'.format(path_line[0])):
+                scan_rgfa(path)
+        with open(path, 'w') as gfa_file:
+            gfa_file.write(rgfa_segment('s1', 'ACGT', 'id=CHM13|chr4', 0) + rgfa_link('s1', 's2', 0))
+        with self.assertRaisesRegex(RuntimeError, 'have no S line'):
+            scan_rgfa(path)
+
+    def test_config(self):
+        root = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        node = root.find('graphmap_split')
+        # on in the default config, and in one without the attribute
+        self.assertEqual(node.get('pruneOtherContigs'), '1')
+        self.assertTrue(prune_other_contigs_enabled(root))
+        del node.attrib['pruneOtherContigs']
+        self.assertTrue(prune_other_contigs_enabled(root))
+        for value in ('0', 'false', 'False'):
+            node.set('pruneOtherContigs', value)
+            self.assertFalse(prune_other_contigs_enabled(root))
+        node.set('pruneOtherContigs', 'true')
+        self.assertTrue(prune_other_contigs_enabled(root))
+        # it applies to every chromosome or none: a list of them is refused rather than read as on
+        for value in ('chr4,chr21', ''):
+            node.set('pruneOtherContigs', value)
+            with self.assertRaisesRegex(RuntimeError, 'must be 0 or 1'):
+                prune_other_contigs_enabled(root)
+
+    def test_memory(self):
+        # 6x the longest reference contig, with a floor: CHM13 (chr1, 248 Mbp) is under the floor, a
+        # genome with a 2 Gbp chromosome is not
+        self.assertEqual(prune_other_contigs_memory(None), PRUNE_MIN_MEMORY)
+        self.assertEqual(prune_other_contigs_memory(248387328), PRUNE_MIN_MEMORY)
+        self.assertEqual(prune_other_contigs_memory(2 * 10**9), 12 * 10**9)
+
+
+class TestMinigraphMapBatch(unittest.TestCase):
+
+    def lengths(self, batches):
+        return [len(batch) for batch in batches]
+
+    def check_batches(self, sizes, batch_bytes, max_genomes=MINIGRAPH_MAP_BATCH_MAX_GENOMES):
+        """ the properties every cut must have: each genome once and in order, no empty batch, both caps held
+        (a genome over the byte cap alone), and the same batches for the same sizes whatever the names """
+        batches = minigraph_map_batches(sizes, batch_bytes, max_genomes)
+        self.assertEqual([event for batch in batches for event in batch], [event for event, _ in sizes])
+        size_of = dict(sizes)
+        for batch in batches:
+            self.assertTrue(batch)
+            self.assertLessEqual(len(batch), max_genomes)
+            if len(batch) > 1:
+                self.assertLessEqual(sum(size_of[event] for event in batch), batch_bytes)
+        renamed = minigraph_map_batches([('x{}'.format(i), size) for i, (_, size) in enumerate(sizes)], batch_bytes, max_genomes)
+        self.assertEqual(self.lengths(renamed), self.lengths(batches))
+        return batches
+
+    def test_batches(self):
+        self.assertEqual(minigraph_map_batches([], 100), [])
+        self.assertEqual(self.check_batches([('a', 10), ('b', 20)], 100), [['a', 'b']])
+        # even shares of what is left: no small extra batch at the end, whether the byte cap or the genome cap binds
+        self.assertEqual(self.lengths(self.check_batches([(i, 10**8) for i in range(31)], int(1.4e9))), [10, 11, 10])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(1201)], int(4e9))), [400, 401, 400])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(500)], int(4e9))), [500])
+        self.assertEqual(self.lengths(self.check_batches([(i, 16569) for i in range(501)], int(4e9))), [251, 250])
+        # a genome over the byte cap is a batch of its own, and does not break up the genomes after it
+        self.assertEqual(self.check_batches([('a', 10), ('b', 500), ('c', 10), ('d', 10)], 100), [['a'], ['b'], ['c', 'd']])
+        # genomes of no bytes are shared out by count
+        self.assertEqual(self.lengths(self.check_batches([(i, 0) for i in range(1001)], 100)), [334, 334, 333])
+        self.assertEqual(self.lengths(self.check_batches([('a', 0), ('b', 50), ('c', 0), ('d', 60)], 100)), [3, 1])
+        rng = random.Random(1)
+        for _ in range(200):
+            sizes = [(i, rng.choice([0, rng.randint(1, 300)])) for i in range(rng.randint(1, 60))]
+            self.check_batches(sizes, rng.randint(1, 1000), rng.randint(1, 20))
+
+    def config(self, **attribs):
+        return ET.fromstring('<cactus><graphmap {}/></cactus>'.format(
+            ' '.join('{}="{}"'.format(name, value) for name, value in attribs.items())))
+
+    def test_config(self):
+        # without the attributes: off, on default_cores, at least 1 (a cpu="0" config must not raise in the mapping)
+        self.assertEqual(minigraph_map_batch_config(self.config()), (0, 1))
+        self.assertEqual(minigraph_map_batch_config(self.config(), 6), (0, 6))
+        self.assertEqual(minigraph_map_batch_config(self.config(), 0), (0, 1))
+        self.assertEqual(minigraph_map_batch_config(self.config(minigraphMapBatchBytes='4e9', minigraphMapBatchCores='32'), 6),
+                         (4000000000, 32))
+        self.assertEqual(minigraph_map_batch_config(self.config(minigraphMapBatchBytes='1500000000.5', minigraphMapBatchCores='3.2e1')),
+                         (1500000000, 32))
+        for name, value in (('minigraphMapBatchBytes', '4GB'), ('minigraphMapBatchBytes', '-1'), ('minigraphMapBatchBytes', '0.5'),
+                            ('minigraphMapBatchBytes', 'inf'), ('minigraphMapBatchCores', '0'), ('minigraphMapBatchCores', '1.5'),
+                            ('minigraphMapBatchCores', '')):
+            with self.assertRaisesRegex(RuntimeError, '<graphmap {}> must be'.format(name)):
+                minigraph_map_batch_config(self.config(**{name: value}), 6)
+        # the stock config: on, 4e9 bytes on 32 cores
+        config_path = os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')
+        self.assertEqual(minigraph_map_batch_config(ET.parse(config_path).getroot()), (4000000000, 32))
+
+    def test_memory_and_cores(self):
+        gfa = 3 * 10**9
+        sizes = [250 * 10**6] * 16 + [10**6]
+        memory = [minigraph_map_batch_memory(gfa, sizes, cores) for cores in range(1, 40)]
+        self.assertEqual(memory, sorted(memory))
+        # the graph and its index, then the genomes mapped at once: the biggest, one per core, and 0.4 GB a core
+        self.assertEqual(memory[0], 10 * gfa + 42 * 250 * 10**6 + 4 * 10**8)
+        self.assertEqual(memory[15], 10 * gfa + 42 * 16 * 250 * 10**6 + 16 * 4 * 10**8)
+        # past the batch's genomes, only the cores add
+        self.assertEqual(memory[38] - memory[16], (39 - 17) * 4 * 10**8)
+        # a batch on a 32-core node: 12.8 GB more than the 10x + 42x it asked before
+        self.assertEqual(minigraph_map_batch_memory(gfa, sizes[:15], 32), 10 * gfa + 42 * 15 * 250 * 10**6 + 128 * 10**8)
+        # the most cores that fit, 0 for none
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, 10**15), 32)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5]), 6)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5] - 1), 5)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0]), 1)
+        self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[0] - 1), 0)
+
+    def test_limits(self):
+        G = 10**9
+        big = 2 * 10**12
+        # (batch system, slurm nodes known, max cores, max memory) -> (cores, memory) for a batch of 32 cores whose
+        # genomes would each ask 4 cores and at most 30 GB on their own
+        def limits(system, known=False, max_cores=sys.maxsize, max_memory=sys.maxsize, batch_cores=32):
+            return minigraph_map_batch_limits(system, batch_cores, 4, 30 * G, max_cores, max_memory, known)
+        # the nodes are known: fitted to them, and to --maxCores and --maxMemory, which are in max_cores and max_memory
+        self.assertEqual(limits('slurm', True, 256, big), (32, big))
+        self.assertEqual(limits('slurm', True, 16, big), (16, big))
+        self.assertEqual(limits('single_machine', False, 8, 64 * G), (8, 64 * G))
+        self.assertEqual(limits('singleMachine', False, 64, 512 * G, batch_cores=48), (48, 512 * G))
+        # anywhere else, what the one-genome jobs would ask, whether or not --maxCores and --maxMemory are given
+        for system in ('lsf', 'gridengine', 'kubernetes', 'torque', 'htcondor'):
+            self.assertEqual(limits(system), (4, 30 * G))
+            self.assertEqual(limits(system, max_cores=512, max_memory=4 * big), (4, 30 * G))
+            # and no more than they allow
+            self.assertEqual(limits(system, max_cores=2, max_memory=20 * G), (2, 20 * G))
+            self.assertEqual(limits(system, batch_cores=3), (3, 30 * G))
+        # Slurm without sinfo: as anywhere else, even with --maxCores and --maxMemory
+        self.assertEqual(limits('slurm', False), (4, 30 * G))
+        self.assertEqual(limits('Slurm', False, 64, big), (4, 30 * G))
+        # never below one core
+        self.assertEqual(minigraph_map_batch_limits('lsf', 32, 0, 30 * G), (1, 30 * G))
+
+    def test_split_lines_by_event(self):
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        # more genomes than files a job may have open: only one is open at a time
+        events = ['G{}#1'.format(i) for i in range(1000)]
+        in_path = os.path.join(temp_dir, 'batch.gaf')
+        with open(in_path, 'w') as in_file:
+            for i, event in enumerate(events):
+                # genome 7 has no records
+                for j in range(0 if i == 7 else 1 + i % 3):
+                    in_file.write(gaf_line('id={}|ctg{}'.format(event, j), '>s1'))
+        prefixes = {'id={}|'.format(event): event for event in events}
+        out_paths = {event: os.path.join(temp_dir, 'g{}.gaf'.format(i)) for i, event in enumerate(events)}
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, soft), hard))
+        try:
+            counts = {}
+            split_lines_by_event(in_path, prefixes, out_paths, counts=counts)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (soft, hard))
+        for i, event in enumerate(events):
+            with open(out_paths[event]) as out_file:
+                lines = out_file.readlines()
+            self.assertEqual(len(lines), 0 if i == 7 else 1 + i % 3)
+            self.assertTrue(all(line.startswith('id={}|'.format(event)) for line in lines))
+        self.assertNotIn(events[7], counts)
+        self.assertEqual(sum(counts.values()), sum(0 if i == 7 else 1 + i % 3 for i in range(1000)))
+        # records that come back out of order raise when they have to be in order, and are gathered when not
+        with open(in_path, 'w') as in_file:
+            for event in (events[0], events[1], events[0]):
+                in_file.write(gaf_line('id={}|ctg'.format(event), '>s1'))
+        some = {event: out_paths[event] for event in events[:2]}
+        with self.assertRaisesRegex(RuntimeError, 'comes back after the next genome started'):
+            split_lines_by_event(in_path, prefixes, some)
+        split_lines_by_event(in_path, prefixes, some, ordered=False)
+        with open(some[events[0]]) as out_file:
+            self.assertEqual(len(out_file.readlines()), 2)
+        # and a record of no genome of the batch always raises
+        with open(in_path, 'w') as in_file:
+            in_file.write(gaf_line('id=other|ctg', '>s1'))
+        with self.assertRaisesRegex(RuntimeError, 'names no genome of its batch'):
+            split_lines_by_event(in_path, prefixes, some)
+
+    def test_rebase_junction_rows(self):
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        def row(query, p_idx, q_idx, act):
+            values = {name: str(i) for i, name in enumerate(JUNCTION_COLUMNS)}
+            values.update(query=query, p_idx=str(p_idx), q_idx=str(q_idx), act=act)
+            return '\t'.join(values[name] for name in JUNCTION_COLUMNS) + '\n'
+        in_path = os.path.join(temp_dir, 'batch.junctions.tsv')
+        with open(in_path, 'w') as in_file:
+            in_file.write(row('id=a#1|c1', 0, 1, 'keep'))
+            in_file.write(row('id=b#1|c1', 5, 7, 'trim:6:100'))
+            in_file.write(row('id=b#1|c2', 8, 9, 'drop'))
+        prefixes = {'id=a#1|': 'a#1', 'id=b#1|': 'b#1', 'id=c#1|': 'c#1'}
+        out_paths = {event: os.path.join(temp_dir, event) for event in ('a#1', 'b#1', 'c#1')}
+        # each index counts the batch's GAF: less the genome's first record's, it counts the genome's own
+        rebase_junction_rows(in_path, prefixes, out_paths, {'a#1': 0, 'b#1': 5, 'c#1': 10})
+        with open(out_paths['a#1']) as out_file:
+            self.assertEqual(out_file.read(), row('id=a#1|c1', 0, 1, 'keep'))
+        with open(out_paths['b#1']) as out_file:
+            self.assertEqual(out_file.read(), row('id=b#1|c1', 0, 2, 'trim:1:100') + row('id=b#1|c2', 3, 4, 'drop'))
+        with open(out_paths['c#1']) as out_file:
+            self.assertEqual(out_file.read(), '')
+        with open(in_path, 'w') as in_file:
+            in_file.write('id=a#1|c1\t1\t2\n')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected junction row'):
+            rebase_junction_rows(in_path, prefixes, out_paths, {'a#1': 0, 'b#1': 5, 'c#1': 10})
+
+
+class TestSlurmMaxCores(unittest.TestCase):
+    """ cactus_slurm_max_cores() on partitions as Toil's PartitionSet parses sinfo, without running it """
+
+    def partition_set(self, *partitions):
+        try:
+            from toil.batchSystems.slurm import SlurmBatchSystem
+        except ImportError:
+            self.skipTest('no Toil Slurm batch system')
+        class Partitions(SlurmBatchSystem.PartitionSet):
+            def __init__(self):
+                # Toil's own get_partition(), on these partitions: (name, gres, time limit, priority, cpus)
+                self.all_partitions = [SlurmBatchSystem.PartitionInfo(name, gres, time, priority, cpus, '1000000')
+                                       for name, gres, time, priority, cpus in partitions]
+                self._get_gpu_partitions()
+        return Partitions()
+
+    def max_cores(self, partition_set, slurm_partition=None, slurm_pe=None, slurm_time=None):
+        options = types.SimpleNamespace(slurm_partition=slurm_partition, slurm_pe=slurm_pe, slurm_time=slurm_time)
+        return cactus_slurm_max_cores(options, partition_set)
+
+    def test_partitions_a_job_can_land_on(self):
+        hour, day = 3600, 86400
+        # short jobs go to the 16-core partition, long ones to the 64-core one: a job may land on either.  The GPU
+        # partition is never picked while one without GPUs has the time, and "big" never, as "long" has the same time
+        # at a lower priority
+        cluster = self.partition_set(('short', False, hour, 500, '16'), ('long', False, 14 * day, 500, '64'),
+                                     ('gpu', True, 7 * day, 500, '128'), ('big', False, 14 * day, 600, '256'))
+        self.assertEqual(self.max_cores(cluster), 16)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='long'), 64)
+        self.assertEqual(self.max_cores(cluster, slurm_partition='gpu'), 128)
+        # a job of more than one core goes to --slurmPE before --slurmPartition
+        self.assertEqual(self.max_cores(cluster, slurm_partition='short', slurm_pe='big'), 256)
+        # --slurmTime gives every job that time limit, so one partition
+        self.assertEqual(self.max_cores(cluster, slurm_time=2 * day), 64)
+        # a partition that is not there does not narrow it
+        self.assertEqual(self.max_cores(cluster, slurm_partition='nope'), 16)
+        # a GPU partition is picked when it alone has the time
+        self.assertEqual(self.max_cores(self.partition_set(('short', False, hour, 500, '16'),
+                                                           ('gpu', True, 7 * day, 500, '8'))), 8)
+        # emerald: nodes that differ are written 256+, the fewest; a partition of nodes with and without GPUs is two
+        # lines; partitions whose time is unlimited parse to inf
+        emerald = self.partition_set(('short', False, hour, 500, '256+'), ('medium', False, 12 * hour, 500, '256+'),
+                                     ('long', False, 14 * day, 500, '256+'), ('gpu', True, 7 * day, 5000, '256'),
+                                     ('high_priority', True, 7 * day, 65000, '256'),
+                                     ('high_priority', False, 7 * day, 65000, '256+'),
+                                     ('forever', False, float('inf'), 500, '512'))
+        self.assertEqual(self.max_cores(emerald), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='high_priority'), 256)
+        self.assertEqual(self.max_cores(emerald, slurm_partition='forever'), 512)
+        # nothing known
+        self.assertIsNone(self.max_cores(self.partition_set()))
+        self.assertIsNone(self.max_cores(self.partition_set(('short', False, hour, 500, 'n/a'))))
 
 
 if __name__ == '__main__':

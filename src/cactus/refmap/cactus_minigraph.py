@@ -18,7 +18,7 @@ from operator import itemgetter
 import gzip
 
 from cactus.progressive.seqFile import SeqFile
-from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
+from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime, batch_by_size, fasta_raw_size
 from cactus.refmap.pangenome_exclusions import event_to_pansn_prefix
 from cactus.shared.common import cactusRootPath
 from cactus.shared.common import normalize_pangenome_name, resolve_pangenome_name, pangenome_name_sample
@@ -65,9 +65,8 @@ def main():
                         help="Only build the graph out of reference genome(s). Can be used when it will only be used for chromosome-splitting, for example")
     parser.add_argument("--inGFA", type=str, default=None,
                         help="Start from this existing minigraph GFA (as made by a previous cactus-minigraph or cactus-pangenome run) "
-                        "instead of building from scratch. Only the seqFile genomes that are not already in the graph get added, in "
-                        "mash-distance order among themselves; if there are none, the graph is passed through untouched. The seqFile "
-                        "must still contain every genome in the graph: genomes cannot be removed from a minigraph")
+                        "instead of building from scratch, adding only the seqFile genomes that are not already in it. The seqFile "
+                        "must contain every genome in the graph")
     parser.add_argument("--batch", action="store_true",
                         help="Run independently on set of chromosomea inputs (chromfile as from cactus-graphmap-split). Note that the output will be a directory and not a GFA")
         
@@ -121,6 +120,9 @@ def main():
             config_wrapper.substituteAllPredefinedConstantsWithLiterals(options)
             # a zip setting that cannot run should fail here, not after construction
             check_graph_rewrite_config(config_node)
+            # likewise the mapping batches zipWalks="gaf" maps with (cactus_graphmap imports this module)
+            from cactus.refmap.cactus_graphmap import minigraph_map_batch_config
+            minigraph_map_batch_config(config_node)
             # from here on options.lastTrain is the config's say, not the deprecated flag's.  a
             # --refOnly graph is only used for splitting, so no alignment will read its model
             options.lastTrain = last_train_enabled(options, config_node) and not options.refOnly
@@ -215,10 +217,6 @@ def minigraph_construct_import_sequences(options, config_wrapper, input_seqfiles
         leaves = set([seqFile.tree.getName(node) for node in seqFile.tree.getLeaves()])
         for (genome, seq) in input_seq_map.items():
             if genome != graph_event and genome in leaves:                
-                if os.path.isdir(seq):
-                    tmpSeq = getTempFile()
-                    catFiles([os.path.join(seq, subSeq) for subSeq in sorted(os.listdir(seq))], tmpSeq)
-                    seq = tmpSeq
                 seq = makeURL(seq)
                 input_seq_id_map[genome] = file_store.importFile(seq)
             elif genome in input_seq_order:
@@ -281,7 +279,7 @@ def export_minigraph_construct_output(options, input_seqfiles, output_dict, toil
             train_path = None
         #export the gfa
         # with mgSplitWholeGenomeRef this graph is still whole-genome: it only becomes
-        # chromosome-only after the post-mapping prune, which writes it to this same path
+        # chromosome-only after the post-mapping separation pass, which writes it to this same path
         # (export_pruned_minigraph_gfa_wrapper in cactus_pangenome.py).  the chromfile below is
         # still written now -- downstream only ever reads its .train column
         if not getattr(options, 'mgSplitWholeGenomeRef', False):
@@ -290,10 +288,11 @@ def export_minigraph_construct_output(options, input_seqfiles, output_dict, toil
             toil.exportFile(pansn_gfa_id, makeURL(gfa_path))
         # the pre-zip graph, the report and (zipWalks="gaf") the walks GAF are extra artifacts kept
         # beside the graph for comparison.  They go out even when the main export above is deferred
-        # to the prune: the prune never touches them, and keeping such artifacts inside that branch
+        # to the separation pass: it never touches them, and keeping such artifacts inside that branch
         # once left a 460-haplotype mgSplitWholeGenomeRef run with 25 rewritten chromosomes and not
-        # one report on disk.  In that mode the unzipped graph is the unpruned, whole-reference one,
-        # and the walks GAF is against it.
+        # one report on disk.  In that mode the unzipped graph is the whole-reference one (less, with
+        # <graphmap_split pruneOtherContigs>, what construction added to other chromosomes, see
+        # prune_other_contigs_workflow), and the walks GAF is against it.
         export_rewrite_artifacts(toil, gfa_path, input_pansn_gfa_id, rewrite_artifacts)
         if train_path:
             # export the scoring model (.train)
@@ -362,7 +361,26 @@ def minigraph_construct_batch_workflow(job, options, config_node, input_dict, gf
     # unresolved promise whenever it started first ("This job was passed promise ... that wasn't yet
     # resolved"), and only got through by being retried
     root_job = Job(walltime=cactus_walltime())
-    job.addChild(root_job)
+    # with the whole reference swapped in, each chromosome's graph is pruned of what its construction
+    # added to the rest of the reference (<graphmap_split pruneOtherContigs>), by a job whose memory
+    # follows the longest reference contig.  That is measured once, off the whole reference, ahead
+    # of every construction, so that all of them can read it
+    prune, longest_ref_contig = False, None
+    if construct_ref_id_map and options.batch:
+        # imported here because cactus_graphmap_split imports this module
+        from cactus.refmap.cactus_graphmap_split import prune_other_contigs_enabled, fasta_longest_record
+        prune = prune_other_contigs_enabled(config_node)
+        RealtimeLogger.info('{} what construction adds to other reference contigs from the whole-reference graphs of '
+                            'the {} chromosome(s) (<graphmap_split pruneOtherContigs>)'.format(
+                                'Pruning' if prune else 'Not pruning', len(input_dict)))
+    if prune:
+        ref_fa_id = construct_ref_id_map[options.reference[0]]
+        measure_job = job.addChildJobFn(fasta_longest_record, ref_fa_id, disk=2 * ref_fa_id.size,
+                                        walltime=cactus_walltime(60, io_bytes=ref_fa_id.size))
+        measure_job.addFollowOn(root_job)
+        longest_ref_contig = measure_job.rv()
+    else:
+        job.addChild(root_job)
     output_dict = {}
     for chrom, input_info in input_dict.items():
         seq_id_map, seq_order = input_info
@@ -376,11 +394,12 @@ def minigraph_construct_batch_workflow(job, options, config_node, input_dict, gf
             gfa_path = options.outputGFA
         mgwf_job = root_job.addChildJobFn(minigraph_construct_workflow, options, config_node, seq_id_map, seq_order, gfa_path,
                                           sanitize, construct_seq_id_map=construct_seq_id_map, in_gfa_id=in_gfa_id,
-                                          scores_id=scores_id, walltime=cactus_walltime())
+                                          scores_id=scores_id, prune_chrom=chrom if prune else None,
+                                          longest_ref_contig=longest_ref_contig, walltime=cactus_walltime())
         output_dict[chrom] = mgwf_job.rv()
     if options.lastTrain and len(input_dict) > 1:
         # sized off the chromosome's own reference slice, which is what it trains on
-        ref_sizes = {chrom: input_info[0][options.reference[0]].size for chrom, input_info in input_dict.items()
+        ref_sizes = {chrom: fasta_raw_size(input_info[0][options.reference[0]]) for chrom, input_info in input_dict.items()
                      if options.reference[0] in input_info[0]}
         return root_job.addFollowOnJobFn(borrow_last_train_models, output_dict, ref_sizes,
                                          walltime=cactus_walltime()).rv()
@@ -406,7 +425,8 @@ def borrow_last_train_models(job, output_dict, ref_sizes):
     return output_dict
                                     
 def minigraph_construct_workflow(job, options, config_node, seq_id_map, seq_order, gfa_path, sanitize=True,
-                                 construct_seq_id_map=None, in_gfa_id=None, scores_id=None):
+                                 construct_seq_id_map=None, in_gfa_id=None, scores_id=None, prune_chrom=None,
+                                 longest_ref_contig=None):
     """ minigraph can handle bgzipped files but not gzipped; so unzip everything in case before running
 
     construct_seq_id_map, when given, replaces seq_id_map for the graph construction alone.  it is how
@@ -420,10 +440,15 @@ def minigraph_construct_workflow(job, options, config_node, seq_id_map, seq_orde
     with a graph to extend, which genomes still need constructing is not known until that graph's
     SN tags have been read, so the rest of the workflow is deferred behind the job that reads them
 
-    scores_id is a --scoresFile model, only read by zipAlleles' zipWalks="gaf" mapping """
+    scores_id is a --scoresFile model, only read by zipAlleles' zipWalks="gaf" mapping
+
+    prune_chrom, given only with construct_seq_id_map, is the bin (chromosome) the whole-reference
+    graph is pruned back towards right after construction (<graphmap_split pruneOtherContigs>), by a
+    job sized off longest_ref_contig, the bytes of the reference's longest record """
     if not in_gfa_id:
         return minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gfa_path, sanitize,
-                                       construct_seq_id_map=construct_seq_id_map, scores_id=scores_id)
+                                       construct_seq_id_map=construct_seq_id_map, scores_id=scores_id,
+                                       prune_chrom=prune_chrom, longest_ref_contig=longest_ref_contig)
 
     # the renaming pass decompresses the GFA before bgzipping it back up, so it needs room for
     # the raw copy (reckoned at 10x, as elsewhere) on top of the compressed input and output
@@ -434,7 +459,8 @@ def minigraph_construct_workflow(job, options, config_node, seq_id_map, seq_orde
     run_job = rename_job.addFollowOnJobFn(minigraph_construct_run, options, config_node, seq_id_map, seq_order, gfa_path,
                                           sanitize, construct_seq_id_map,
                                           rename_job.rv(0), rename_job.rv(1), in_gfa_id,
-                                          scores_id=scores_id, walltime=cactus_walltime())
+                                          scores_id=scores_id, prune_chrom=prune_chrom,
+                                          longest_ref_contig=longest_ref_contig, walltime=cactus_walltime())
     # all five slots: minigraph_construct_run returns
     # (gfa, pansn_gfa, input_pansn_gfa, rewrite_artifacts, train).  Truncating here to three
     # left cactus_pangenome's rv(3)/rv(4) reading off the end of the tuple, which Toil reports as
@@ -443,12 +469,12 @@ def minigraph_construct_workflow(job, options, config_node, seq_id_map, seq_orde
 
 def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gfa_path, sanitize=True,
                             construct_seq_id_map=None, seed_gfa_id=None, seed_events=None, seed_pansn_gfa_id=None,
-                            scores_id=None):
+                            scores_id=None, prune_chrom=None, longest_ref_contig=None):
     assert type(options.reference) is list
     # the substituted map is a plain dict here, but sanitized_seq_id_map below is a promise when
     # sanitize is on, so the two can't be reconciled in this job
     assert not (construct_seq_id_map and sanitize)
-    ref_size = seq_id_map[options.reference[0]].size
+    ref_size = fasta_raw_size(seq_id_map[options.reference[0]])
     # the PanSN rename at the end of construction has to resolve every SN tag in the finished
     # graph, which on the extend path is more genomes than minigraph is being given
     graph_names = set(seq_id_map.keys())
@@ -530,7 +556,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
         if construct_seq_id_map:
             construct_seq_id_map = {seq: construct_seq_id_map[seq] for seq in refonly_seq_order}
     if sanitize:
-        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, walltime=cactus_walltime())
+        sanitize_job = job.addChildJobFn(sanitize_fasta_headers, seq_id_map, pangenome=True, bgzip=True, walltime=cactus_walltime())
         sanitized_seq_id_map = sanitize_job.rv()
     else:
         sanitized_seq_id_map = seq_id_map
@@ -552,6 +578,23 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
                                               whole_genome_ref=bool(construct_seq_id_map),
                                               seed_gfa_id=seed_gfa_id, graph_names=graph_names,
                                               walltime=cactus_walltime())
+
+    # with mgSplitWholeGenomeRef, take what this chromosome's construction added to the other
+    # chromosomes' reference back out (<graphmap_split pruneOtherContigs>; see
+    # prune_other_contigs_plan) before anything maps to the graph: the zip below (and its
+    # zipWalks="gaf" mapping), and graphmap after it.  Both namings are pruned, the PanSN graph
+    # remade from the pruned cactus-named one, and they replace the unpruned pair from here on.
+    # The rest of the reference stays in, as linear sequence, until the separation pass
+    graph_job = minigraph_job
+    if prune_chrom and construct_seq_id_map and not getattr(options, 'refOnly', False):
+        # imported here because cactus_graphmap_split imports this module
+        from cactus.refmap.cactus_graphmap_split import prune_other_contigs_workflow
+        # the bin's own reference fasta, which says what the --otherContig lump owns
+        graph_job = minigraph_job.addFollowOnJobFn(prune_other_contigs_workflow, prune_chrom,
+                                                   minigraph_job.rv(0), minigraph_job.rv(1), gfa_path, graph_names,
+                                                   seq_id_map[options.reference[0]],
+                                                   longest_ref_contig=longest_ref_contig, max_cores=options.mgCores,
+                                                   walltime=cactus_walltime())
 
     # training is scheduled ahead of the zip below only because zipWalks="gaf" maps with its
     # model, and so has to wait for it.  It still runs alongside construction either way
@@ -588,9 +631,10 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
     # skipped on the --mgSplit reference-only first pass: that graph has no non-reference nodes, so
     # there is nothing to zip and the snarl decomposition would be pure cost.  it still runs on
     # the per-chromosome all-sample graphs, which is where the alleles are.  With
-    # mgSplitWholeGenomeRef those graphs hold the whole reference until the prune after graphmap,
-    # so that is the graph zipped: graphmap maps to it, and the prune then cuts the zipped graph
-    # back to the chromosome.
+    # mgSplitWholeGenomeRef those graphs hold the whole reference until the separation pass after
+    # graphmap (less what the prune above took off the other chromosomes), so that is the graph
+    # zipped: graphmap maps to it, and the separation pass then cuts the zipped graph back to the
+    # chromosome.
     input_pansn_gfa_id, rewrite_artifacts = None, None
     if not getattr(options, 'refOnly', False) and zip_alleles_enabled(config_node):
         # Size on the reference the graph was actually built from.  ref_size above is the
@@ -599,7 +643,7 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
         # haplotype human run 8x the slice came to 2 GiB, and vg snarls alone peaks at 2.0-2.4
         # GiB: every chromosome OOM'd (exit 137 in vg snarls) and passed only after Toil had
         # doubled it to 8 GiB, or 16 GiB for chr6, chr17 and chrX.
-        zip_ref_size = (construct_seq_id_map or seq_id_map)[options.reference[0]].size
+        zip_ref_size = fasta_raw_size((construct_seq_id_map or seq_id_map)[options.reference[0]])
         gaf_seq_id_maps, zip_scores_id, wait_for_training = None, None, False
         if zip_walks_mode(config_node) == 'gaf':
             # every genome in the graph is mapped, the way graphmap will map them: rgfa-zip trusts
@@ -610,8 +654,9 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
             seed_only = {name: fa_id for name, fa_id in train_seq_id_map.items()
                          if name not in seq_id_map} if seed_events is not None else {}
             if seed_only and sanitize:
-                # a child of construction, so it is done before construction's follow-on, the zip
-                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True,
+                # a child of construction, so it is done before construction's follow-ons, which
+                # lead to the zip
+                seed_sanitize_job = minigraph_job.addChildJobFn(sanitize_fasta_headers, seed_only, pangenome=True, bgzip=True,
                                                                 walltime=cactus_walltime())
                 gaf_seq_id_maps.append(seed_sanitize_job.rv())
             elif seed_only:
@@ -627,18 +672,19 @@ def minigraph_construct_run(job, options, config_node, seq_id_map, seq_order, gf
                 elif last_train_job:
                     zip_scores_id = train_id
                     wait_for_training = True
-        zip_job = minigraph_job.addFollowOnJobFn(zip_alleles_workflow, options, config_node,
-                                                 minigraph_job.rv(0), minigraph_job.rv(1), gfa_path, graph_names,
-                                                 zip_ref_size, gaf_seq_id_maps=gaf_seq_id_maps,
-                                                 scores_id=zip_scores_id, walltime=cactus_walltime())
+        zip_job = graph_job.addFollowOnJobFn(zip_alleles_workflow, options, config_node,
+                                             graph_job.rv(0), graph_job.rv(1), gfa_path, graph_names,
+                                             zip_ref_size, gaf_seq_id_maps=gaf_seq_id_maps,
+                                             scores_id=zip_scores_id, walltime=cactus_walltime())
         if wait_for_training:
             # a second predecessor: the zip starts once both construction and training are done
             last_train_job.addFollowOn(zip_job)
-        input_pansn_gfa_id = minigraph_job.rv(1)
+        # what the zip read, which with the prune above is the pruned graph
+        input_pansn_gfa_id = graph_job.rv(1)
         rewrite_artifacts = zip_job.rv(2)
         gfa_ids = (zip_job.rv(0), zip_job.rv(1))
     else:
-        gfa_ids = (minigraph_job.rv(0), minigraph_job.rv(1))
+        gfa_ids = (graph_job.rv(0), graph_job.rv(1))
 
     # (cactus-named graph, PanSN graph, the PanSN graph before zipping or None, the zip's artifacts
     #  or None, trained scoring model or None).  slots 0 and 1 are the graph the pipeline uses; slot 3
@@ -804,9 +850,11 @@ def zip_alleles_workflow(job, options, config_node, gfa_id, pansn_gfa_id, gfa_pa
     (scores_id) -- and rgfa-zip reads its walks from the merged GAF.  The graph mapped to is always
     the one this zip is about to rewrite, so the GAF and the graph match in every mode:
       whole-genome           the whole-genome graph and every genome
-      --mgSplit              this chromosome's graph as built, before graphmap's prune: the whole
-                             reference plus the genomes binned to the chromosome, of which the
-                             reference is mapped as its chromosome slice, as graphmap maps it
+      --mgSplit              this chromosome's graph as built (less, with <graphmap_split
+                             pruneOtherContigs>, what that added to other chromosomes), before
+                             the separation pass: the whole reference plus the genomes binned to
+                             the chromosome, of which the reference is mapped as its chromosome
+                             slice, as graphmap maps it
       --mgSplit, with <graphmap_split wholeGenomeRef="0">
                              this chromosome's graph and the genomes binned to it """
     gaf_id = None
@@ -1150,6 +1198,11 @@ MASH_SKETCH_BYTES_PER_SEC = 1e7
 # Budgeting those two at ~2e7 and ~2e8 B/s respectively lands the whole job here.
 MASH_DIST_BYTES_PER_SEC = 3e6
 
+# The most query fasta, in bytes, one mash_dist job takes on.  A whole-genome sample is bigger than this on
+# its own, so each still gets a job, while the haplotypes of a per-chromosome graph (~1.3e8 bytes each, in
+# HPRC) go ~15 to a job.  HPRC v2.1 ran those as 10,920 jobs of ~11 s, which took 68 min on Slurm.
+MASH_DIST_BATCH_BYTES = 2e9
+
 def match_gfa_compression(job, gfa_id, pansn_gfa_id, in_path, out_path):
     """ re-emit an unchanged seed graph at the compression its output path asks for.
 
@@ -1188,7 +1241,7 @@ def sort_minigraph_input_with_mash(job, options, config_node, seq_id_map, seq_or
     # assumption : reference is first
     mash_dists = [(0, sys.maxsize)]
     # start by sketching the reference to avoid a bunch of recomputation
-    ref_bytes = seq_id_map[seq_order[0]].size
+    ref_bytes = fasta_raw_size(seq_id_map[seq_order[0]])
     sketch_job = job.addChildJobFn(mash_sketch, seq_order[0], seq_id_map,
                                    disk = ref_bytes * 2,
                                    walltime=cactus_walltime(ref_bytes / MASH_SKETCH_BYTES_PER_SEC,
@@ -1216,12 +1269,15 @@ def sort_minigraph_input_with_mash(job, options, config_node, seq_id_map, seq_or
 
     # list of dictionary (promises) that map genome name to mash distance output
     dist_maps = []
-    for sample, names in seq_by_sample.items():
-        sample_bytes = sum(seq_id_map[x].size for x in names)
-        dist_map = dist_root_job.addChildJobFn(mash_dist, names, seq_order[0], seq_id_map, ref_sketch_id,
-                                               disk = 2 * sample_bytes + ref_bytes,
-                                               walltime=cactus_walltime(sample_bytes / MASH_DIST_BYTES_PER_SEC,
-                                                                        io_bytes=sample_bytes)).rv()
+    samples = list(seq_by_sample.values())
+    sample_bytes = [sum(fasta_raw_size(seq_id_map[x]) for x in names) for names in samples]
+    for batch in batch_by_size(range(len(samples)), sample_bytes, MASH_DIST_BATCH_BYTES):
+        batch_bytes = sum(sample_bytes[i] for i in batch)
+        dist_map = dist_root_job.addChildJobFn(mash_dist, [samples[i] for i in batch], seq_order[0], seq_id_map,
+                                               ref_sketch_id,
+                                               disk = 2 * batch_bytes + ref_bytes,
+                                               walltime=cactus_walltime(batch_bytes / MASH_DIST_BYTES_PER_SEC,
+                                                                        io_bytes=batch_bytes)).rv()
         dist_maps.append(dist_map)
             
     return dist_root_job.addFollowOnJobFn(mash_distance_order, options, config_node, seq_order, dist_maps, trim_ref,
@@ -1237,45 +1293,52 @@ def mash_sketch(job, ref_seq, seq_id_map):
 
     return job.fileStore.writeGlobalFile(ref_path + '.msh')
     
-def mash_dist(job, query_seqs, ref_seq, seq_id_map, ref_sketch_id):
-    """ get the mash distance
+def mash_dist(job, samples, ref_seq, seq_id_map, ref_sketch_id):
+    """ get the mash distances of a batch of samples, each a list of genome names
     returns a map from genome name to -> (sample distance, distance, size)
     where sample_distance is the concatentation of all sequences from the same sample (ie HG002#1 and HG002#2)
     """
     work_dir = job.fileStore.getLocalTempDir()
     ref_sketch_path = os.path.join(ref_seq + '.fa.msh')
-    query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
     job.fileStore.readGlobalFile(ref_sketch_id, ref_sketch_path)
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
 
     def parse_mash_output(mash_output):
         return float(mash_output.strip().split()[2])
 
     output_dist_map = {}
-    
-    # make the concatenated distance
-    cat_mash_dist = None
-    if len(query_seqs) > 1:        
-        cat_path = query_paths[0] + '.cat'
-        catFiles(query_paths, cat_path)
-        cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
-        cat_mash_dist = parse_mash_output(cat_mash_output)
-        # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
-        cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
 
-    # make the individual distance
-    for query_seq, query_path in zip(query_seqs, query_paths):
-        mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
-        dist = parse_mash_output(mash_output)
-        sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
-        size = sum([len(r.seq) for r in SeqIO.parse(query_path, 'fasta')])
-        output_dist_map[query_seq] = (sample_dist, dist, size)
-        log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
-        if cat_mash_dist is not None:
-            log_msg += ' sample distance = {}'.format(cat_mash_dist)
-        RealtimeLogger.info(log_msg)
-        
+    for query_seqs in samples:
+        query_paths = [os.path.join(query_seq + '.fa') for query_seq in query_seqs]
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            job.fileStore.readGlobalFile(seq_id_map[query_seq], query_path)
+
+        # make the concatenated distance
+        cat_mash_dist = None
+        if len(query_seqs) > 1:
+            cat_path = query_paths[0] + '.cat'
+            catFiles(query_paths, cat_path)
+            cat_mash_output = cactus_call(parameters=['mash', 'dist', cat_path, ref_sketch_path], check_output=True)
+            cat_mash_dist = parse_mash_output(cat_mash_output)
+            # we want samples to stay together in the event of ties (which happen).  So add a a little bit to make unique
+            cat_mash_dist += float(sorted(seq_id_map.keys()).index(query_seqs[0])) * sys.float_info.epsilon
+
+        # make the individual distance
+        for query_seq, query_path in zip(query_seqs, query_paths):
+            mash_output = cactus_call(parameters=['mash', 'dist', query_path, ref_sketch_path], check_output=True)
+            dist = parse_mash_output(mash_output)
+            sample_dist = cat_mash_dist if cat_mash_dist is not None else dist
+            # gzipped if it is a per-chromosome fasta of the --mgSplit second pass, which is not decompressed
+            # by sanitize_fasta_headers
+            with open(query_path, 'rb') as query_file:
+                gzipped = query_file.read(2) == b'\x1f\x8b'
+            with (gzip.open(query_path, 'rt') if gzipped else open(query_path, 'r')) as query_file:
+                size = sum([len(r.seq) for r in SeqIO.parse(query_file, 'fasta')])
+            output_dist_map[query_seq] = (sample_dist, dist, size)
+            log_msg = 'mash distance of {} (size = {}) to reference {} = {}'.format(query_seq, size, ref_seq, dist)
+            if cat_mash_dist is not None:
+                log_msg += ' sample distance = {}'.format(cat_mash_dist)
+            RealtimeLogger.info(log_msg)
+
     return output_dist_map
     
 def mash_distance_order(job, options, config_node, seq_order, mash_output_maps, trim_ref=False):
@@ -1405,8 +1468,8 @@ def minigraph_construct_in_batches(job, options, config_node, seq_id_map, seq_or
     already feeds its output to the next, so extending a graph and constructing one in batches are
     the same operation """
 
-    max_size = max([x.size for x in seq_id_map.values()])
-    total_size = sum([x.size for x in seq_id_map.values()])
+    max_size = max([fasta_raw_size(x) for x in seq_id_map.values()])
+    total_size = sum([fasta_raw_size(x) for x in seq_id_map.values()])
     # a seed graph can dwarf the genomes being added to it (one sample onto an HPRC-scale graph),
     # so it needs to be in the estimates rather than lost in the headroom the way a batch-to-batch
     # intermediate is
@@ -1450,9 +1513,9 @@ def minigraph_construct_in_batches(job, options, config_node, seq_id_map, seq_or
         """ (bytes batch i adds to the graph, seconds minigraph spends adding them) """
         start = i * max_batch_size
         batch_size = len(seq_order) - start if i == num_batches - 1 else max_batch_size
-        batch_bytes = sum(seq_id_map[e].size for e in seq_order[start:start + batch_size])
+        batch_bytes = sum(fasta_raw_size(seq_id_map[e]) for e in seq_order[start:start + batch_size])
         # everything already in the graph this batch has to align against
-        prior_bytes = sum(seq_id_map[e].size for e in seq_order[:start])
+        prior_bytes = sum(fasta_raw_size(seq_id_map[e]) for e in seq_order[:start])
         return batch_bytes, (batch_bytes * minigraph_graph_growth(prior_bytes, batch_bytes) /
                              (MINIGRAPH_CONSTRUCT_BYTES_PER_SEC_PER_CORE *
                               minigraph_effective_cores(options.mgCores)))

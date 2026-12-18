@@ -7,7 +7,7 @@ modules = api setup caf bar hal reference pipeline preprocessor
 # submodules are in multiple pass to handle dependencies cactus2hal being dependent on
 # both cactus and sonLib
 # jemalloc is conditionally added based on include.mk settings
-submodules1 = sonLib cPecan hal matchingAndOrdering pinchesAndCacti abPOA lastz paffy red collapse-bubble FASTGA FASTAN alntools pgrealign
+submodules1 = sonLib cPecan hal matchingAndOrdering pinchesAndCacti abPOA lastz paffy red collapse-bubble FASTGA FASTAN alntools pgrealign centrolign
 ifeq ($(minipoa),on)
 submodules1 += minipoa
 endif
@@ -85,6 +85,14 @@ all_progs.%:
 # special ordering
 all_libs.blastLib: all_libs.api
 
+# What the modules need from each other.  Before make 4.4, the .NOTPARALLEL below serialized this whole
+# file whatever it names, so the order of ${modules} was enough.  From 4.4 it only applies to what it
+# names, these run in parallel under -j, and a clean build stopped at "No rule to make target
+# ../lib/cactusLib.a".  stCactusToHal.a, which pipeline links, is built by hal's all_progs.
+all_libs.setup all_libs.caf all_libs.reference: all_libs.api
+all_libs.bar: all_libs.caf
+all_progs.pipeline: all_progs.hal
+
 ##
 # tests, see DEVELOPMENT.md for environment variables controling tests.
 ##
@@ -93,14 +101,18 @@ all_libs.blastLib: all_libs.api
 testModules = \
     progressive/outgroupTest.py \
     hal/cactus_validateTest.py \
+    maf/cactus_phastTest.py \
     paf/pafTest.py \
+    paf/cactus_hspzTest.py \
     preprocessor/cactus_preprocessorTest.py \
     preprocessor/checkPreprocessedSequenceTest.py \
     preprocessor/lastzRepeatMasking/cactus_lastzRepeatMaskTest.py \
     progressive/multiCactusTreeTest.py \
     refmap/cactus_graphmap_extendTest.py \
+    refmap/end_pinsTest.py \
     refmap/cactus_panpatchTest.py \
     refmap/pangenome_exclusionsTest.py \
+    refmap/telomere_anchorsTest.py \
     update/cactus_update_prepareTest.py
 
 # Unit tests (just collecting everything in bin/ with "test" in the name)
@@ -191,9 +203,8 @@ evolver_test_prepare_script: all ${CWD}/test/mammals-truth.maf
 evolver_test_decomposed_local: all ${CWD}/test/mammals-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverDecomposedLocal
 
-evolver_test_decomposed_docker: all ${CWD}/test/mammals-truth.maf
-#note make docker needs to be run beforehand
-	PYTHONPATH="${CWD}/submodules/" CACTUS_DOCKER_ORG=evolvertestdocker CACTUS_USE_LATEST=1 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverDecomposedDocker
+evolver_test_decomposed_matches_whole_local: all
+	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverDecomposedMatchesWholeLocal
 
 evolver_test_docker: all ${CWD}/test/mammals-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverDocker
@@ -211,6 +222,9 @@ evolver_test_update_node_local: ${CWD}/test/mammals-truth.maf
 evolver_test_update_branch_local: ${CWD}/test/mammals-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverUpdateBranchLocal
 
+evolver_test_mammals_star_local: ${CWD}/test/mammals-truth.maf
+	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverMammalsStarLocal
+
 evolver_test_poa_local: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPOALocal
 
@@ -226,18 +240,8 @@ evolver_test_minipoa_mammals_local: all ${CWD}/test/mammals-truth.maf
 evolver_test_pecan_local: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPecanLocal
 
-# the mammals head-to-head against evolver_test_local, which runs the same data through abpoa
-evolver_test_pecan_mammals_local: all ${CWD}/test/mammals-truth.maf
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPecanMammalsLocal
-
 evolver_test_refmap_local: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverRefmapLocal
-
-evolver_test_minigraph_local: all ${CWD}/test/primates-truth.maf
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverMinigraphLocal
-
-evolver_test_primates_pangenome_local: all ${CWD}/test/primates-truth.maf
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeLocal
 
 evolver_test_primates_pangenome_docker: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=docker CACTUS_DOCKER_MODE=1 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeDocker
@@ -247,9 +251,6 @@ evolver_test_primates_pangenome_split_local: all ${CWD}/test/primates-truth.maf
 
 evolver_test_primates_pangenome_steps_mgsplit_local: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeStepByStepSplitLocal
-
-evolver_test_primates_pangenome_steps_mgsplit_docker: all ${CWD}/test/primates-truth.maf
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=docker CACTUS_DOCKER_MODE=1 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeStepByStepSplitDocker
 
 
 pangenome_extend_null_test_local:
@@ -264,16 +265,10 @@ yeast_test_extend_local:
 evolver_test_primates_pangenome_resume_local: all ${CWD}/test/primates-truth.maf
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeResumeLocal
 
-evolver_test_primates_pangenome_extend_local: all ${CWD}/test/primates-truth.maf
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testEvolverPrimatesPangenomeExtendLocal
-
-evolver_test_all_local: evolver_test_local evolver_test_prepare_toil evolver_test_decomposed_local evolver_test_prepare_no_outgroup_local evolver_test_poa_local evolver_test_minipoa_local evolver_test_minipoa_mammals_local evolver_test_pecan_local evolver_test_pecan_mammals_local evolver_test_refmap_local evolver_test_minigraph_local
+evolver_test_all_local: evolver_test_local evolver_test_prepare_toil evolver_test_decomposed_local evolver_test_prepare_no_outgroup_local evolver_test_poa_local evolver_test_minipoa_local evolver_test_minipoa_mammals_local evolver_test_pecan_local evolver_test_refmap_local evolver_test_mammals_star_local
 
 yeast_test_local:
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPangenomeLocal
-
-yeast_test_stock_filter_local:
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPangenomeStockOverlapFilterLocal
 
 yeast_test_mgsplit_local:
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPangenomeMgSplitLocal
@@ -283,9 +278,6 @@ yeast_test_split_local:
 
 yeast_test_step_by_step_local:
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPangenomeStepByStepLocal
-
-panpatch_test_local:
-	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPanpatchLocal
 
 panpatch_test_reference_local:
 	PYTHONPATH="${CWD}/submodules/" CACTUS_BINARIES_MODE=local CACTUS_DOCKER_MODE=0 ${PYTHON} -m pytest ${pytestOpts} -s test/evolverTest.py::TestCase::testYeastPanpatchReferenceLocal
@@ -310,11 +302,26 @@ clean: selfClean ${submodules:%=subclean.%} subclean.jemalloc
 suball1: ${submodules1:%=suball.%}
 suball2: ${submodules2:%=suball.%}
 
+# Hard link what a submodule built into bin/, lib/ and include/ if it is out of date by mtime, as
+# make would judge it.  A bare "ln -f" replaces the directory entry even when nothing changed, which
+# moves the mtime of those directories in every make.  A missing source still fails, in ln.
+define linkFile
+if [ ! -e "$(1)" ] || [ "$(1)" -nt "$(2)" ]; then echo ln -f "$(1)" "$(2)"; ln -f "$(1)" "$(2)" || exit 1; fi
+endef
+define linkInto
+@for f in $(1); do $(call linkFile,$$f,$(2)/$${f##*/}); done
+endef
+
+# The touch: sonLib's rule for its daemonize script has the phony cP as a prerequisite, so its
+# make recopies the script every time, and bin/ has a hard link to the copy.  Its own make has to
+# keep running, so give the copy the source's time stamp back.  Then it only moves if the source
+# did.  The fix belongs in sonLib, as an order-only "| cP", which would make this line redundant.
 suball.sonLib:
 	cd submodules/sonLib && PKG_CONFIG_PATH=${CWD}/lib/pkgconfig:${PKG_CONFIG_PATH} ${archEnvExt} ${MAKE} ${archCC}
+	touch -r submodules/sonLib/sonLib_daemonize.py submodules/sonLib/bin/sonLib_daemonize.py
 	rm -rf submodules/sonLib/bin/*.dSYM
-	ln -f submodules/sonLib/bin/[a-zA-Z]* ${BINDIR}
-	ln -f submodules/sonLib/lib/*.a ${LIBDIR}
+	$(call linkInto,submodules/sonLib/bin/[a-zA-Z]*,${BINDIR})
+	$(call linkInto,submodules/sonLib/lib/*.a,${LIBDIR})
 
 ifeq ($(jemalloc),on)
 # The clean first: jemalloc's build records each object's header dependencies in src/*.d,
@@ -339,38 +346,54 @@ suball.jemalloc:
 endif
 
 suball.pinchesAndCacti: suball.sonLib
-	cd submodules/pinchesAndCacti && ${archEnvExt} ${MAKE} ${archCC}
+	cd submodules/pinchesAndCacti && ${archEnv} ${MAKE}
 
 suball.matchingAndOrdering: suball.sonLib
 	cd submodules/matchingAndOrdering && ${archEnvExt} ${MAKE} ${archCC}
 
+# Two workarounds for cPecan's make.
+#
+# Its last step reinstalls its bundled lastz into sonLib's bin/ and renames it, unconditionally.
+# install -p keeps that lastz's mtime, so the copy in bin/ is not seen as out of date.
+#
+# It publishes inc/*.h to sonLib's lib/, and safesort.h is also sonLib's own, so cPecan's copy lands
+# on top of sonLib's and is newer than every sonLib object, all of which depend on lib/*.h.  The
+# next sonLib make, in suball2 of the same build, then recompiled all of sonLib after everything
+# that links it had been built, so the following make relinked the whole tree.  Put sonLib's copy
+# back with its own time stamp.  The fix belongs in cPecan, by not publishing a header it does not
+# own.
 suball.cPecan: suball.sonLib
-	cd submodules/cPecan && ${archEnvExt} ${MAKE} ${archCC}
-	rm -f ${BINDIR}/cPecanLastz*
+	cd submodules/cPecan && ${archEnvExt} ${MAKE} ${archCC} INSTALL="install -p"
+	cp -p submodules/sonLib/C/inc/safesort.h submodules/sonLib/lib/safesort.h
 
 suball.cactus2hal: suball.sonLib suball.hal all_libs.api
 	cd submodules/cactus2hal && ${archEnv} ${MAKE}
-	-ln -f submodules/cactus2hal/bin/* bin/
+	-$(call linkInto,submodules/cactus2hal/bin/*,bin)
 
 suball.hal: suball.sonLib
 	cd submodules/hal && ${archEnv} LIBS="${jemallocLib}" ${MAKE}
-	-ln -f submodules/hal/bin/* bin/
-	-ln -f submodules/hal/lib/libHal.a submodules/hal/lib/halLib.a
+	-$(call linkInto,submodules/hal/bin/*,bin)
+	-@$(call linkFile,submodules/hal/lib/libHal.a,submodules/hal/lib/halLib.a)
 
 # abPOA's makefile sets its own CFLAGS, so -static (make static, the binary release) reaches the abpoa
 # command's link line through LIB, its list of libraries, instead
-suball.abPOA:
+suball.abPOA: ${INCLDIR}/simde
 	cd submodules/abPOA && CFLAGS="$(filter-out --pedantic,$(CFLAGS))" ${MAKE} LIB="-lm -lz -lpthread $${LIBS}"
-	if [ -f submodules/abPOA/lib/libabpoa_sse2.a ]; then ln -f submodules/abPOA/lib/libabpoa_sse2.a ${LIBDIR}/libabpoa.a; fi
-	if [ -f submodules/abPOA/lib/libabpoa_sse41.a ]; then ln -f submodules/abPOA/lib/libabpoa_sse41.a ${LIBDIR}/libabpoa.a; fi
-	if [ -f submodules/abPOA/lib/libabpoa_avx2.a ]; then ln -f submodules/abPOA/lib/libabpoa_avx2.a ${LIBDIR}/libabpoa.a; fi
-	if [ -f submodules/abPOA/lib/libabpoa_avx512bw.a ]; then ln -f submodules/abPOA/lib/libabpoa_avx512bw.a ${LIBDIR}/libabpoa.a; fi
-	if [ -f submodules/abPOA/lib/libabpoa.a ]; then ln -f submodules/abPOA/lib/libabpoa.a ${LIBDIR}/libabpoa.a; fi
-	ln -f submodules/abPOA/include/*.h ${INCLDIR}
-	rm -fr ${INCLDIR}/simde && cp -r submodules/abPOA/include/simde ${INCLDIR}
+	@if [ -f submodules/abPOA/lib/libabpoa_sse2.a ]; then $(call linkFile,submodules/abPOA/lib/libabpoa_sse2.a,${LIBDIR}/libabpoa.a); fi
+	@if [ -f submodules/abPOA/lib/libabpoa_sse41.a ]; then $(call linkFile,submodules/abPOA/lib/libabpoa_sse41.a,${LIBDIR}/libabpoa.a); fi
+	@if [ -f submodules/abPOA/lib/libabpoa_avx2.a ]; then $(call linkFile,submodules/abPOA/lib/libabpoa_avx2.a,${LIBDIR}/libabpoa.a); fi
+	@if [ -f submodules/abPOA/lib/libabpoa_avx512bw.a ]; then $(call linkFile,submodules/abPOA/lib/libabpoa_avx512bw.a,${LIBDIR}/libabpoa.a); fi
+	@if [ -f submodules/abPOA/lib/libabpoa.a ]; then $(call linkFile,submodules/abPOA/lib/libabpoa.a,${LIBDIR}/libabpoa.a); fi
+	$(call linkInto,submodules/abPOA/include/*.h,${INCLDIR})
 	# the abpoa command, for pgrealign (--pgrealign).  It is named for the SIMD level it was built at, like
 	# the library, so take the one just built
-	ln -f $$(ls -t submodules/abPOA/bin/abpoa* | head -1) ${BINDIR}/abpoa
+	@f=$$(ls -t submodules/abPOA/bin/abpoa* | head -1) && $(call linkFile,$$f,${BINDIR}/abpoa)
+
+# The directory stands for the copy: it is newer than everything it was copied from until one of
+# those changes.  find, with no -type, so that a file deleted from simde counts as well, through
+# the mtime of the directory it was in.
+${INCLDIR}/simde: $(shell find submodules/abPOA/include/simde 2>/dev/null)
+	rm -fr $@ && cp -r submodules/abPOA/include/simde ${INCLDIR}/
 
 # minipoa carries a plain Makefile for this, because cactus does not drive cmake and because
 # upstream's CMakeLists picks its SIMD backend by probing the build host.  It reads the same
@@ -379,10 +402,21 @@ suball.abPOA:
 # Only minipoa_c.h is published: the rest of minipoa's headers are C++ and bar is C.
 suball.minipoa:
 	cd submodules/minipoa && ${MAKE}
-	ln -f submodules/minipoa/lib/libminipoa.a ${LIBDIR}/libminipoa.a
-	ln -f submodules/minipoa/include/minipoa_c.h ${INCLDIR}
+	$(call linkInto,submodules/minipoa/lib/libminipoa.a,${LIBDIR})
+	$(call linkInto,submodules/minipoa/include/minipoa_c.h,${INCLDIR})
 
-suball.lastz: suball.jemalloc
+# A real file target, because the PGO build below starts by running lastz's make clean and so can
+# never be a no-op once it starts: as a rule with no file behind it, every make spent about 25 s
+# instrumenting, training and recompiling lastz only to arrive at the same binary.  The
+# prerequisites are what lastz's own makefile checks.
+lastzDepends = ${jemallocDepends} $(wildcard submodules/lastz/src/*.[ch]) submodules/lastz/src/version.mak
+ifeq ($(lastzPgo),on)
+lastzDepends += build-tools/buildLastzPgo build-tools/lastzPgoTrain
+endif
+
+suball.lastz: suball.jemalloc ${BINDIR}/lastz
+
+${BINDIR}/lastz: ${lastzDepends}
 # Inject ${LIBS} into lastz's link lines so jemalloc reaches it.  This must not assume the
 # link line is still pristine: makeBinRelease seds 's/-lm/-lm -static/g' into this same file
 # *before* make runs, and the old pattern here ('-lm -o') then no longer matched, so ${LIBS}
@@ -422,31 +456,34 @@ suball.paffy:
 	git -C submodules/paffy/submodules/sonLib checkout -q $$(git -C submodules/sonLib rev-parse HEAD)
 	cd submodules/paffy && ${archEnvExt} LIBS="${jemallocLib}" ${MAKE} ${archCC}
 	rm -rf submodules/paffy/bin/*.dSYM
-	ln -f submodules/paffy/bin/[a-zA-Z]* ${BINDIR}
-	ln -f submodules/paffy/lib/*.a ${LIBDIR}
-	ln -f submodules/paffy/inc/*.h ${INCLDIR}
+	$(call linkInto,submodules/paffy/bin/[a-zA-Z]*,${BINDIR})
+# Not paffy/lib/*.a: that also has sonLib.a and cuTest.a from paffy's nested sonLib clone, and lib/
+# takes those two from cactus's own sonLib (suball.sonLib).  Linking both swapped the same two
+# files back and forth in every make.
+	$(call linkInto,submodules/paffy/lib/stPaf.a submodules/paffy/lib/libsonLib.a,${LIBDIR})
+	$(call linkInto,submodules/paffy/inc/*.h,${INCLDIR})
 
 suball.red: suball.jemalloc
 	cd submodules/red && sed -i.bak -e '/LIBS/!s/-o \$$(TRed) \$$(OBJS)/-o $$(TRed) $$(OBJS) $$(LIBS)/' src/Makefile && rm -f src/Makefile.bak
 	cd submodules/red && CXXFLAGS="$${CXXFLAGS} ${CACTUS_ARCH_FLAGS}" LIBS="${jemallocSubLibs}" ${MAKE}
-	ln -f submodules/red/bin/Red ${BINDIR}
+	$(call linkInto,submodules/red/bin/Red,${BINDIR})
 
 suball.collapse-bubble:
 	chmod +x submodules/collapse-bubble/scripts/merge_duplicates.py
-	ln -f submodules/collapse-bubble/scripts/merge_duplicates.py ${BINDIR}
+	$(call linkInto,submodules/collapse-bubble/scripts/merge_duplicates.py,${BINDIR})
 suball.FASTGA: suball.jemalloc
 	cd submodules/FASTGA && sed -i.bak -e '/-lpthread/!s/-lm -lz/-lpthread -lm -lz/g' -e '/LIBS/!s/-lpthread -lm -lz/-lpthread -lm -lz $$(LIBS)/g' Makefile && rm -f Makefile.bak && LIBS="${jemallocSubLibs}" ${MAKE} CC="$${CC:-gcc} ${CACTUS_ARCH_FLAGS}"
-	ln -f submodules/FASTGA/FastGA ${BINDIR}
-	ln -f submodules/FASTGA/ALNtoPAF ${BINDIR}
-	ln -f submodules/FASTGA/FAtoGDB ${BINDIR}
-	ln -f submodules/FASTGA/GIXmake ${BINDIR}
-	ln -f submodules/FASTGA/GIXrm ${BINDIR}
+	$(call linkInto,submodules/FASTGA/FastGA,${BINDIR})
+	$(call linkInto,submodules/FASTGA/ALNtoPAF,${BINDIR})
+	$(call linkInto,submodules/FASTGA/FAtoGDB,${BINDIR})
+	$(call linkInto,submodules/FASTGA/GIXmake,${BINDIR})
+	$(call linkInto,submodules/FASTGA/GIXrm,${BINDIR})
 suball.FASTAN: suball.jemalloc
 	cd submodules/FASTAN && sed -i.bak -e 's/-lm -lz/-lm -lpthread -lz/g' -e '/LIBS/!s/-lm -lpthread -lz/-lm -lpthread -lz $$(LIBS)/g' Makefile && rm -f Makefile.bak && LIBS="${jemallocSubLibs}" ${MAKE} CC="$${CC:-gcc} ${CACTUS_ARCH_FLAGS}" || true
-	ln -f submodules/FASTAN/FasTAN ${BINDIR}
+	$(call linkInto,submodules/FASTAN/FasTAN,${BINDIR})
 suball.alntools:
 	cd submodules/alntools && ${MAKE} CC="$${CC:-gcc} ${CACTUS_ARCH_FLAGS}"
-	ln -f submodules/alntools/tanbed ${BINDIR}
+	$(call linkInto,submodules/alntools/tanbed,${BINDIR})
 
 # pgrealign (--pgrealign) is pip installed with cactus from its submodule (setup.py).  Its catalog stage
 # compiles its tandem-repeat finders on first use, which a container with no compiler cannot do, so build
@@ -455,9 +492,26 @@ suball.alntools:
 # RepeatMasker uses, for the short ones.  They take nothing from CFLAGS, which in make static and the
 # binary release is exported carrying sonLib's -Werror --pedantic; -static comes in LIBS, which include.mk
 # leaves alone
-suball.pgrealign:
-	$${CC:-gcc} ${CACTUS_ARCH_FLAGS} -O2 -o ${BINDIR}/trfind submodules/pgrealign/pgrealign/c/trfind.c -lm $${LIBS}
-	$${CC:-gcc} ${CACTUS_ARCH_FLAGS} -O2 -o ${BINDIR}/strf submodules/pgrealign/pgrealign/c/strf.c -lm $${LIBS}
+suball.pgrealign: ${BINDIR}/trfind ${BINDIR}/strf
+
+${BINDIR}/trfind ${BINDIR}/strf: ${BINDIR}/%: submodules/pgrealign/pgrealign/c/%.c
+	$${CC:-gcc} ${CACTUS_ARCH_FLAGS} -O2 -o $@ $< -lm $${LIBS}
+
+# centrolign (--centrolign) is built by its own CMake, in build/centrolign, which leaves its submodule's
+# tree clean.  It takes nothing from CFLAGS or CXXFLAGS, which make static and the binary release export
+# with sonLib's -Werror --pedantic, and -static comes in LIBS.  jemalloc, which takes a sixth to a quarter off
+# its peak memory, goes on the end of the link line (CMAKE_CXX_STANDARD_LIBRARIES): an archive only
+# replaces malloc when it comes after the objects that call it
+suball.centrolign: suball.jemalloc
+	mkdir -p build/centrolign
+	cd build/centrolign && CFLAGS="" CXXFLAGS="" LDFLAGS="" cmake $(abspath submodules/centrolign) \
+	    -DCMAKE_C_FLAGS="${CACTUS_ARCH_FLAGS}" -DCMAKE_CXX_FLAGS="${CACTUS_ARCH_FLAGS}" \
+	    -DCMAKE_EXE_LINKER_FLAGS="$${LIBS}" -DCMAKE_CXX_STANDARD_LIBRARIES="${jemallocSubLibs} -lpthread" && \
+	    ${MAKE} centrolign_exec
+	$(call linkFile,build/centrolign/centrolign,${BINDIR}/centrolign)
+
+subclean.centrolign:
+	rm -rf build/centrolign
 
 ifeq ($(jemalloc),on)
 subclean.jemalloc:
