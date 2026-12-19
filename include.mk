@@ -270,6 +270,10 @@ CPPFLAGS += ${inclDirs:%=-I${rootPath}/%} -I${LIBDIR} -I${rootPath}/include
 hal3Dir = ${rootPath}/submodules/hal
 hal3Libs = ${hal3Dir}/lib/libHal3.a ${hal3Dir}/submodules/twobit64/libtwobit64.a ${hal3Dir}/submodules/liftmap/libliftmap.a
 CPPFLAGS += -I${hal3Dir}/format3/inc
+# hal builds liftmap with HTTP reads whenever libcurl links (not in a -static build without a
+# static libcurl), and the library then needs libcurl: the test hal's own include.mk makes
+# (format3LDLIBS).  Recursive, so it looks at the library built before the modules link
+hal3LDLIBS = $(shell nm ${hal3Dir}/submodules/liftmap/libliftmap.a 2>/dev/null | grep -q ' U curl_easy_init' && echo -lcurl)
 
 # libraries can't be added until they are build, so add as to LDLIBS until needed
 cactusLibs = ${LIBDIR}/stCaf.a ${LIBDIR}/stReference.a ${LIBDIR}/cactusBarLib.a ${LIBDIR}/cactusLib.a
@@ -298,5 +302,5 @@ ifeq ($(minipoa),on)
 	minipoaDepends = ${LIBDIR}/libminipoa.a
 	CFLAGS += -DHAVE_MINIPOA
 endif
-LDLIBS += ${cactusLibs} ${hal3Libs} ${sonLibLibs} ${LIBS} -L${rootPath}/lib -Wl,-rpath,${rootPath}/lib -labpoa ${minipoaLib} ${jemallocLib} -lz -lbz2 -lpthread -lm -lstdc++ -lm -lxml2 ${CACTUS_STATIC_LINK_FLAGS}
+LDLIBS += ${cactusLibs} ${hal3Libs} ${sonLibLibs} ${LIBS} -L${rootPath}/lib -Wl,-rpath,${rootPath}/lib -labpoa ${minipoaLib} ${jemallocLib} -lz -lbz2 -lpthread -lm -lstdc++ -lm -lxml2 ${hal3LDLIBS} ${CACTUS_STATIC_LINK_FLAGS}
 LIBDEPENDS = ${sonLibDir}/sonLib.a ${sonLibDir}/cuTest.a ${jemallocDepends}
