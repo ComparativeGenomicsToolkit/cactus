@@ -91,7 +91,16 @@ cd taffy
 git checkout ebad8ffbb238a0dbfe13a93d7109a27b15bebe5d
 git submodule update --init --recursive
 export HALDIR=${CWD}/submodules/hal
-LIBS="${jemallocLib} -llz4 -lzstd" make -j ${numcpu}
+# hal's blockViz, which taffy links, opens HAL format 3 too, through hal's format 3 library and
+# the two it is built on; and libcurl when hal built liftmap with HTTP reads (whenever libcurl
+# links, so not in a static build without a static libcurl).  taffy's include.mk links neither
+halFormat3Libs="${HALDIR}/lib/libHal3.a ${HALDIR}/submodules/twobit64/libtwobit64.a ${HALDIR}/submodules/liftmap/libliftmap.a"
+# (grep reads it all: -q would stop nm early, and pipefail would take that as a failure)
+if nm ${HALDIR}/submodules/liftmap/libliftmap.a 2>/dev/null | grep ' U curl_easy_init' > /dev/null
+then
+	 halFormat3Libs="${halFormat3Libs} -lcurl"
+fi
+LIBS="${jemallocLib} -llz4 -lzstd ${halFormat3Libs}" make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd bin/taffy | grep so | wc -l) -eq 0 ]]
 then
     mv bin/taffy ${binDir}
