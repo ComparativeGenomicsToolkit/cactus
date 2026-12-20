@@ -47,6 +47,7 @@ from cactus.refmap.cactus_minigraph import check_sample_names, read_chromfile
 from cactus.refmap.cactus_minigraph import minigraph_construct_import_sequences, export_minigraph_construct_output, export_rewrite_artifacts
 from cactus.refmap.cactus_minigraph import check_graph_rewrite_config
 from cactus.refmap.cactus_graphmap import minigraph_workflow, minigraph_batch_workflow, export_graphmap_output
+from cactus.refmap.cactus_graphmap import export_delfilter_warnings
 from cactus.refmap.cactus_graphmap import apply_mgsplit_filter_overrides, add_separate_ref_contigs_job
 from cactus.refmap.cactus_graphmap import check_overlap_filter_config, check_overlap_filter_tools, minigraph_map_batch_config
 from cactus.refmap.cactus_graphmap import short_block_identity
@@ -422,6 +423,12 @@ def export_graphmap_wrapper(job, options, paf_id, paf_path, gaf_id, unfiltered_p
         job.fileStore.exportFile(paf_filter_log, makeURL(paf_path + '.filter.log'))        
     if junctions_id:
         job.fileStore.exportFile(junctions_id, makeURL(paf_path + '.junctions.tsv'))
+    export_delfilter_warnings(job.fileStore, [paf_filter_log], delfilter_warning_url(options))
+
+def delfilter_warning_url(options):
+    """ the deletion filter's warnings go at the top level, where they will be seen.  not <outName>.WARNING:
+    the join writes that one, and would overwrite them """
+    return os.path.join(options.outDir, '{}.delFilter.WARNING'.format(options.outName))
 
 def update_seqfile(job, options, seq_id_map, seq_path_map, seq_order, gfa_fa_id, gfa_fa_path, graph_event):
     """ put the minigraph gfa.fa file into the seqfile and export both """
@@ -549,7 +556,8 @@ def export_graphmap_batch_wrapper(job, options, config_node, graphmap_batch_resu
     options.outputPAF = out_dir
     # we set this so that the .train files can be carried over from the minigraph chromfile
     options.seqFile = os.path.join(options.outDir, 'chrom-minigraph', 'chromfile.mg.txt')
-    export_graphmap_output(options, config_node, input_seqfiles, graphmap_batch_results, job.fileStore)
+    export_graphmap_output(options, config_node, input_seqfiles, graphmap_batch_results, job.fileStore,
+                           warning_url=delfilter_warning_url(options))
 
     chromfile_path = os.path.join(out_dir, 'chromfile.gm.txt')
 

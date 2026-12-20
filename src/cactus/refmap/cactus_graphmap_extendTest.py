@@ -22,6 +22,9 @@ TestMinigraphMapBatch checks the batched per-chromosome mapping's pure parts (<g
 how the genomes are cut into batches, how the attributes are read, the memory model and the cores it fits a
 batch to, and how a batch's output is split back into each genome's, open-file limit included.
 
+TestDelFilterWarnings checks how cactus reads the deletions filter-paf-deletions reports leaving in, from
+its stderr, and which of them it warns about (a big one that few contigs assert), and in what words.
+
 TestPruneOtherContigs, at the end, checks the prune of what a --mgSplit wholeGenomeRef construction
 added to other chromosomes' reference (<graphmap_split pruneOtherContigs>): which segments and links
 go, that the reference never does, that both namings and the --otherContig lump are handled, and
@@ -51,7 +54,9 @@ from cactus.refmap.cactus_graphmap import (
     add_genome_to_seqfile, rehome_options_given, check_paf_unalign_tool, rehome_batches, split_paf_lines_by_event,
     minigraph_map_batches, minigraph_map_batch_config, minigraph_map_batch_memory, minigraph_map_batch_fit_cores,
     minigraph_map_batch_limits,
-    split_lines_by_event, rebase_junction_rows, JUNCTION_COLUMNS, MINIGRAPH_MAP_BATCH_MAX_GENOMES)
+    split_lines_by_event, rebase_junction_rows, JUNCTION_COLUMNS, MINIGRAPH_MAP_BATCH_MAX_GENOMES,
+    parse_delfilter_left_in, delfilter_warnings, read_delfilter_warnings, DELFILTER_LEFT_IN_PREFIX,
+    DELFILTER_WARNING_PREFIX)
 from cactus.refmap.cactus_graphmap_split import (
     prune_other_contigs_gfa, prune_other_contigs_enabled, prune_other_contigs_memory, prune_other_contigs_plan,
     prune_other_contigs_report, prune_own_contigs, scan_rgfa, gfa_ref_contig, PRUNE_MIN_MEMORY)
@@ -642,6 +647,77 @@ class TestAddGenomeToSeqFile(unittest.TestCase):
         with open(path) as seq_file:
             self.assertEqual(seq_file.read(), before)
 
+
+
+class TestDelFilterWarnings(unittest.TestCase):
+    """ filter-paf-deletions reports each deletion it leaves in on stderr, a tab-separated line apiece;
+    cactus warns about those of delFilter bp or more that fewer than delFilterMinSupport contigs assert """
+
+    @staticmethod
+    def left_in(query, ref_path, size, support, drop_matches=1366170):
+        return '\t'.join([DELFILTER_LEFT_IN_PREFIX, query, '142631419', '2229030', '2239856', '724828', '2229030',
+                          str(drop_matches), ref_path, '5097', '77819143', str(size), str(support)]) + '\n'
+
+    def stderr(self):
+        # the chr9 scaffolding error of a 232-sample HPRC build, among a consensus deletion, a small one
+        # (that -s found) and the tool's other output
+        return ['[filter-paf-deletions]: Loaded graph\n',
+                '[filter-paf-deletions]: detected deletion of size 77793519 with overlap 150319 on ref path id=CHM13|chr9\n',
+                '  I=5838779: id=NA18967#1|JBKABW010000009.1\t142631419\t2227511\t2229030\t+\tid=_MINIGRAPH_|s35941\n',
+                self.left_in('id=NA18967#1|JBKABW010000009.1', 'id=CHM13|chr9', 77793519, 1),
+                self.left_in('id=HG002#1|chr9', 'id=CHM13|chr9', 30000000, 5),
+                self.left_in('id=HG002#2|ctg7', 'id=CHM13|chr9', 600000, 1, drop_matches=400000),
+                DELFILTER_LEFT_IN_PREFIX + '\ttoo\tfew\tcolumns\n',
+                'CACTUS-LOGGED-MEMORY-IN-KB: 7044916\n']
+
+    def test_parse(self):
+        rows = parse_delfilter_left_in(self.stderr())
+        self.assertEqual([(r['query'], r['size'], r['support']) for r in rows],
+                         [('id=NA18967#1|JBKABW010000009.1', 77793519, 1), ('id=HG002#1|chr9', 30000000, 5),
+                          ('id=HG002#2|ctg7', 600000, 1)])
+        self.assertEqual(rows[0], {'query': 'id=NA18967#1|JBKABW010000009.1', 'query_len': 142631419,
+                                   'junction_start': 2229030, 'junction_end': 2239856, 'drop_start': 724828,
+                                   'drop_end': 2229030, 'drop_matches': 1366170, 'ref_path': 'id=CHM13|chr9',
+                                   'ref_start': 5097, 'ref_end': 77819143, 'size': 77793519, 'support': 1})
+
+    def test_older_tool(self):
+        # a build that predates the report: no warning, and no error
+        old = [line for line in self.stderr() if not line.startswith(DELFILTER_LEFT_IN_PREFIX)]
+        self.assertEqual(parse_delfilter_left_in(old), [])
+        self.assertEqual(delfilter_warnings(parse_delfilter_left_in(old), 10000000, 2, 0.01, 1000000), [])
+
+    def test_warnings(self):
+        rows = parse_delfilter_left_in(self.stderr())
+        warnings = delfilter_warnings(rows, 10000000, 2, 0.01, 1000000)
+        self.assertEqual(len(warnings), 1)
+        warning = warnings[0]
+        self.assertNotIn('\n', warning)
+        for text in ['77.79 Mb (77,793,519 bp) deletion of chr9:5097-77819143 (CHM13)', 'only 1 input contig asserts (delFilterMinSupport is 2)',
+                     'contig JBKABW010000009.1 of NA18967#1 (142,631,419 bp)', 'jump across it at query 2229030-2239856',
+                     'query 724828-2229030 of that contig, 1,366,170 matched bases',
+                     'delFilterThreshold (777,935) and delFilterMaxRemove (1,000,000)',
+                     'one snarl spanning at least chr9:5097-77819143', 'clipped graph is normally unaffected',
+                     'scaffolding error', 'split it at the junction', 'drops out of the clipped graph']:
+            self.assertIn(text, warning)
+        # the support and size thresholds are the config's
+        self.assertEqual(len(delfilter_warnings(rows, 10000000, 6, 0.01, 1000000)), 2)
+        self.assertEqual(len(delfilter_warnings(rows, 500000, 2, 0.01, 1000000)), 2)
+        self.assertEqual(len(delfilter_warnings(rows, 77793520, 2, 0.01, 1000000)), 0)
+        self.assertIn('delFilterMaxRemove is off', delfilter_warnings(rows, 10000000, 2, 0.01, None)[0])
+
+    def test_log_head(self):
+        # filter_paf_deletions() puts them at the head of its log, for the export to find
+        warnings = delfilter_warnings(parse_delfilter_left_in(self.stderr()), 500000, 2, 0.01, 1000000)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = os.path.join(temp_dir, 'mg.paf.filter.log')
+            with open(log_path, 'w') as log_file:
+                for warning in warnings:
+                    log_file.write(DELFILTER_WARNING_PREFIX + warning + '\n')
+                log_file.write(''.join(self.stderr()))
+            self.assertEqual(read_delfilter_warnings(log_path), warnings)
+            with open(log_path, 'w') as log_file:
+                log_file.write(''.join(self.stderr()))
+            self.assertEqual(read_delfilter_warnings(log_path), [])
 
 
 def rgfa_segment(name, seq, sn, sr, so=0):

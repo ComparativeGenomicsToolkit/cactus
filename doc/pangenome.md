@@ -605,10 +605,11 @@ Further reading:
 #### Statistics and Clipping Reports
 
 Every run writes a `<outName>.stats/` directory describing what went into the graph and what did
-not, plus two files at the top level:
+not, plus these files at the top level:
 
 ```
 <outName>.WARNING                    only exists if something looks wrong -- see below
+<outName>.delFilter.WARNING          only exists if a big deletion was left in the mappings -- see below
 <outName>.input-contig-sizes.tsv.gz  input contig lengths, as cactus saw them
 <outName>.stats/
     clipped-by-genome.tsv               one row per input genome and reason
@@ -717,6 +718,16 @@ It deliberately stays quiet on losses that are uniform across the panel, since t
 run was configured rather than a problem: dropping whole chromosomes with `--refContigs` and removing
 rare alleles with `--filter` both do that. Each note is a heuristic, so check it against your data --
 a genuinely rearranged assembly will trip the first one, correctly.
+
+##### `<outName>.delFilter.WARNING`
+
+Written by the mapping step when its deletion filter (`delFilter` in `<graphmap>`) leaves in an
+implied deletion of at least `delFilter` bp that fewer than `delFilterMinSupport` input contigs
+assert. Such a deletion becomes one snarl spanning the whole interval in the full graph (the clipped
+graph is normally unaffected, as clipping cuts the junction), and it is usually a misjoin in that one
+contig. Each note names the contig, the query position to inspect, the reference interval, and what
+to do. The same notes are in the log, and `cactus-graphmap` run on its own writes them beside its
+PAF, as `<PAF>.delFilter.WARNING` (`delFilter.WARNING` in its output directory with `--batch`).
 
 ##### Running `cactus-graphmap-join` on its own
 
