@@ -22,6 +22,7 @@ from cactus.shared.common import getOptionalAttrib
 from cactus.shared.common import makeURL
 from cactus.shared.common import get_faidx_subpath_rename_cmd
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 
 from toil.realtimeLogger import RealtimeLogger
 
@@ -37,11 +38,13 @@ FILE_MASKING_SECS_PER_GB = 80
 
 class FileMaskingJob(RoundedJob):
     def __init__(self, fastaID, minLength=None, action=None, inputBedID=None, eventName=None):
-        disk = 2*(fastaID.size)
-        memory = fastaID.size
+        # uncompressed: the whole genomes are kept bgzipped
+        fasta_size = fasta_raw_size(fastaID)
+        disk = 2*(fasta_size)
+        memory = fasta_size
         RoundedJob.__init__(self, disk=disk, memory=memory, preemptable=True,
-                            walltime=cactus_walltime(FILE_MASKING_SECS_PER_GB * fastaID.size / 1e9,
-                                                     io_bytes=3 * fastaID.size))
+                            walltime=cactus_walltime(FILE_MASKING_SECS_PER_GB * fasta_size / 1e9 + fasta_gzip_secs(fastaID),
+                                                     io_bytes=3 * fasta_size))
         self.fastaID = fastaID
         self.minLength = minLength
         self.action = action
@@ -54,7 +57,7 @@ class FileMaskingJob(RoundedJob):
         """
         work_dir = fileStore.getLocalTempDir()
         fastaFile = os.path.join(work_dir, 'seq.fa')
-        fileStore.readGlobalFile(self.fastaID, fastaFile)
+        gzipped = read_fasta_plain(fileStore, self.fastaID, fastaFile)
 
         # download the input bed (which we'll merge in with the bed we compute here)
         inputBedFile = os.path.join(work_dir, 'input-regions.bed')
@@ -155,7 +158,7 @@ class FileMaskingJob(RoundedJob):
             cmd.append(get_faidx_subpath_rename_cmd())
             cactus_call(outfile=maskedFile, parameters=cmd)
         
-        return fileStore.writeGlobalFile(maskedFile), fileStore.writeGlobalFile(bedFile), fileStore.writeGlobalFile(mergedBedFile)
+        return write_fasta_like(fileStore, maskedFile, gzipped), fileStore.writeGlobalFile(bedFile), fileStore.writeGlobalFile(mergedBedFile)
 
 
 def maskJobOverride(job, config_node, mask_file_path, mask_file_id, mask_file_action, min_length):

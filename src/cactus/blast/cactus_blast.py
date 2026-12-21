@@ -11,14 +11,13 @@ from argparse import ArgumentParser
 import xml.etree.ElementTree as ET
 import timeit
 
-from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_ancestor_scaled_tree
+from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_alignment_trees
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
 from cactus.shared.configWrapper import ConfigWrapper, HSPZ_LASTZ_CORES
 from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
-from cactus.shared.common import getOptionalAttrib
 from cactus.shared.version import cactus_commit
 from cactus.progressive.cactus_prepare import human2bytesN
 
@@ -133,14 +132,7 @@ def runCactusBlastOnly(options):
                     input_seq_map[name] = override
 
             # apply tree scaling to reflect branch scaling and/or uncertainty in ancestor placement/sequences
-            scaled_tree = mc_tree
-            upweight_ancestors = getOptionalAttrib(config_node.find('constants').find('divergences'),
-                                                   'upweightAncestorDistances', typeFn=bool, default=False)
-            if options.branchScale != 1.0 or upweight_ancestors:
-                max_div = float(config_node.find('constants').find('divergences').attrib['five'])
-                scaled_tree = get_ancestor_scaled_tree(mc_tree, options.root, max_div,
-                                                       branch_scale=options.branchScale,
-                                                       upweight_ancestors=upweight_ancestors)
+            scaled_tree = get_alignment_trees(mc_tree, config_node, branch_scale=options.branchScale)
 
             # get the spanning tree (which is what it paf aligner wants)
             spanning_tree = get_spanning_subtree(scaled_tree, options.root, config_wrapper, og_map)

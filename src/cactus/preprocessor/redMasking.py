@@ -20,6 +20,7 @@ from cactus.shared.common import makeURL
 from cactus.shared.common import get_faidx_subpath_rename_cmd
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.common import cactus_walltime
+from cactus.shared.common import fasta_raw_size, read_fasta_plain, write_fasta_like, fasta_gzip_secs
 from cactus.preprocessor.checkPreprocessedSequence import check_sequence_preserved
 from cactus.preprocessor.maskingCommon import masked_base_count
 from cactus.preprocessor.maskingCommon import extract_masking_bed, soft_mask_intervals
@@ -110,21 +111,23 @@ RED_SKETCH_SECS_PER_GB = 600
 
 class RedMaskJob(RoundedJob):
     def __init__(self, fastaID, redOpts, eventName=None, unmask=False, longestRecordSize=None):
+        # uncompressed: the whole genomes are kept bgzipped
+        fasta_size = fasta_raw_size(fastaID)
         # Without a measurement, fall back to assuming the whole input is one
         # sequence, which is the worst case for Red's memory.
         if longestRecordSize is None:
-            longestRecordSize = fastaID.size
+            longestRecordSize = fasta_size
         opts = redOpts.split() if redOpts else []
         count_cap = '-cap' in opts
         sketch = '-sketch' in opts and opts[opts.index('-sketch') + 1:][:1] == ['1']
-        memory = cactus_clamp_memory(red_memory_estimate(fastaID.size, longestRecordSize,
+        memory = cactus_clamp_memory(red_memory_estimate(fasta_size, longestRecordSize,
                                                          count_cap=count_cap, sketch=sketch))
-        disk = 5*(fastaID.size)
+        disk = 5*(fasta_size)
         secs_per_gb = RED_SECS_PER_GB * (RED_CAP_SLOWDOWN if count_cap else 1.0) + \
             (RED_SKETCH_SECS_PER_GB if sketch else 0.0)
         RoundedJob.__init__(self, memory=memory, disk=disk, preemptable=True,
-                            walltime=cactus_walltime(secs_per_gb * fastaID.size / 1e9,
-                                                     io_bytes=2 * fastaID.size))
+                            walltime=cactus_walltime(secs_per_gb * fasta_size / 1e9 + fasta_gzip_secs(fastaID),
+                                                     io_bytes=2 * fasta_size))
         self.fastaID = fastaID
         self.redOpts = redOpts
         self.eventName = eventName if eventName else 'seq'
@@ -154,11 +157,11 @@ class RedMaskJob(RoundedJob):
         in_fa_path = os.path.join(red_in_dir, '{}.fa'.format(self.eventName))
         red_msk_path = os.path.join(red_out_dir, '{}.msk'.format(self.eventName))
         out_fa_path = os.path.join(work_dir, '{}.mask.fa'.format(self.eventName))
-        fileStore.readGlobalFile(self.fastaID, in_fa_path)
+        gzipped = read_fasta_plain(fileStore, self.fastaID, in_fa_path)
 
         if os.path.getsize(in_fa_path) == 0:
             RealtimeLogger.info('Skipping Red for {} because there is no sequence to give it'.format(self.eventName))
-            return fileStore.writeGlobalFile(in_fa_path)
+            return write_fasta_like(fileStore, in_fa_path, gzipped)
 
         # measure the masking the input already carried, for the log line below
         pre_mask_size = masked_base_count(in_fa_path)
@@ -185,4 +188,4 @@ class RedMaskJob(RoundedJob):
         log_masking_delta('Red', self.eventName, pre_mask_size,
                           masked_base_count(out_fa_path))
 
-        return fileStore.writeGlobalFile(out_fa_path)
+        return write_fasta_like(fileStore, out_fa_path, gzipped)

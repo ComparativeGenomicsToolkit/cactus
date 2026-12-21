@@ -383,6 +383,12 @@ def safe_event_filename(event):
     return event
 
 
+# the samples of the graph reference paths (--gref) start with this, which is how vg knows them: a
+# copy of the reference and pieces of the other haplotypes, which no input has.  most are
+# gref_<reference>, but vg names a fragment it cannot trace back to the reference after the sample
+# it came from
+GREF_SAMPLE_PREFIX = 'gref_'
+
 def synthetic_samples(config):
     """ the sample names that exist only inside the graph and have no input fasta: the minigraph
     "assembly" and, if ancestors are ever included, the cactus ancestral genomes.  read from the
@@ -424,8 +430,9 @@ def path_coverage_job(job, config, vg_path, vg_id, chrom_name, phase):
         pansn_prefix, base_contig, start, end = parsed
         # drop synthetic events at parse time, not on the output: the degraded (no baseline table)
         # mode derives its baseline *from* this coverage, so a _MINIGRAPH_ path left in here would
-        # become its own "input genome"
-        if pansn_prefix.split('#')[0] in synthetic:
+        # become its own "input genome".  so would a gref path
+        sample = pansn_prefix.split('#')[0]
+        if sample in synthetic or sample.startswith(GREF_SAMPLE_PREFIX):
             continue
         if end - start != path_length:
             raise RuntimeError(
@@ -462,12 +469,14 @@ def read_coverage_tsv(path):
     return coverage
 
 
-def ref_gaps_job(job, config, options, vg_path, vg_id, chrom_name, ref_event, drop_graph_event):
+def ref_gaps_job(job, config, options, vg_path, vg_id, chrom_name, ref_event, drop_graph_event,
+                 drop_gref=False):
     """ the reference is never clipped, so its exclusions cannot be measured by absence.  measure
     them the way refgaps.sh does instead: runs along the reference with no other assembly aligned.
 
     `vg depth -m0 -P <SAMPLE#HAP>#` prints one line per reference base as `path <TAB> 1-based-pos <TAB>
-    depth`, where depth excludes the reference path itself.  It is streamed, never materialised """
+    depth`, where depth excludes the reference path itself.  It is streamed, never materialised.
+    drop_gref says the graph has graph reference paths (--gref) """
     work_dir = job.fileStore.getLocalTempDir()
     local_vg_path = os.path.join(work_dir, os.path.basename(vg_path))
     job.fileStore.readGlobalFile(vg_id, local_vg_path)
@@ -478,14 +487,19 @@ def ref_gaps_job(job, config, options, vg_path, vg_id, chrom_name, ref_event, dr
         return None
 
     depth_input_path = local_vg_path
+    drop_cmds = []
     if drop_graph_event:
         # falling back to the full graph, which still carries minigraph fragments.  they would
         # count towards depth and mask real gaps, so take them out first
         graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"),
                                         "assemblyName", default="_MINIGRAPH_")
-        depth_input_path = local_vg_path + '.nomg'
-        cactus_call(parameters=['vg', 'paths', '-d', '-S', graph_event, '-x', local_vg_path],
-                    outfile=depth_input_path, job_memory=job.memory)
+        drop_cmds.append(['vg', 'paths', '-d', '-S', graph_event, '-x', local_vg_path])
+    if drop_gref:
+        # the gref copy of the reference covers every base of it, so it would mask every gap
+        drop_cmds.append(['vg', 'paths', '-d', '-Q', GREF_SAMPLE_PREFIX, '-x', '-' if drop_cmds else local_vg_path])
+    if drop_cmds:
+        depth_input_path = local_vg_path + '.depth'
+        cactus_call(parameters=drop_cmds, outfile=depth_input_path, job_memory=job.memory)
 
     # note: vg depth already reports positions in original contig coordinates -- it strips the
     # subrange from the path name and adds subrange.first to the offset itself (vg's
@@ -971,6 +985,36 @@ def write_per_contig_stats(result, contig_path, chrom_path):
             contigs, input_bp, in_bp, in_frags = rolled[(chrom, event)]
             out_file.write(row('{}\t{}\t{}\t{}'.format(chrom, event, contigs, input_bp),
                                in_bp, in_frags))
+
+
+# compute_exclusions_job's memory, from what it holds at once: the input contig table whole, and one
+# chromosome's coverage from every phase.  Python takes 4.6 bytes per byte of coverage TSV, read and
+# merged, and 105 per byte of the gzipped contig table, measured on tables shaped like 2,000
+# haplotypes' (1 million rows of each).  the multiples leave 1.7x and 1.9x of that, the latter
+# for real contig names compressing better than those did, and the fixed part is the interpreter
+# and the report's own tallies.  the job used 50 MB at most in the 213 of them run on our cluster
+# since 2026-11-01.  it used to be 16x the largest vg, which asked for 1.3 TB on a 2,000-haplotype
+# chr20 alone, but the coverage holds a row per surviving path fragment, not per byte of graph
+EXCLUSIONS_FIXED_MEMORY = 2 * 2**30
+EXCLUSIONS_MEMORY_PER_COVERAGE_BYTE = 8
+EXCLUSIONS_MEMORY_PER_BASELINE_GZ_BYTE = 200
+
+
+def compute_exclusions_sizing_job(job, config, options, phase_coverage, baseline_id, split_log_id,
+                                  refgap_ids, chrom_names, max_mem, disk, walltime):
+    """ run compute_exclusions_job with the memory its tables call for, which can only be known now
+    that they exist.  returns what it does """
+    chrom_bytes = [0] * len(chrom_names)
+    for results in phase_coverage.values():
+        for i, (file_id, _keys, _frags, _orphans) in enumerate(results):
+            chrom_bytes[i] += file_id.size
+    memory = EXCLUSIONS_FIXED_MEMORY + EXCLUSIONS_MEMORY_PER_COVERAGE_BYTE * max(chrom_bytes, default=0)
+    if baseline_id:
+        memory += EXCLUSIONS_MEMORY_PER_BASELINE_GZ_BYTE * baseline_id.size
+    return job.addChildJobFn(compute_exclusions_job, config, options, phase_coverage, baseline_id,
+                             split_log_id, refgap_ids, chrom_names,
+                             memory=cactus_clamp_memory(min(memory, max_mem)),
+                             disk=disk, walltime=walltime).rv()
 
 
 def compute_exclusions_job(job, config, options, phase_coverage, baseline_id, split_log_id,

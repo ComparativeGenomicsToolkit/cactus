@@ -30,6 +30,8 @@ from cactus.refmap.cactus_panpatch import output_record_name, rename_fasta_recor
 from cactus.refmap.cactus_panpatch import rescue_dropped_contigs, PANPATCH_REPORT_COLUMNS
 from cactus.refmap.cactus_panpatch import target_error_bed_keys, error_interval_sequences, covered_fraction
 from cactus.refmap.cactus_panpatch import tandem_filter_bed, filter_target_error_beds
+from cactus.refmap.cactus_panpatch import make_other_contigs, moved_contigs, drop_moved_fasta_records
+from cactus.refmap.cactus_panpatch import drop_moved_bed_blocks, drop_moved_report_rows
 
 GRAPH_EVENT = '_MINIGRAPH_'
 # <graphmap dotHaplotypes> as the default config has it, which is what the seqfiles below, with their
@@ -877,6 +879,50 @@ class TestPanpatchErrorBeds(unittest.TestCase):
         rescued = rescue_dropped_contigs(self.job, out, target, {'0#c1'}, 'T_1', 0, label='T.hap1')
         self.assertEqual(rescued, [('c2', 2), ('c3', 5)])
         self.assertEqual(open(out).read(), '>c1_hap_0\nACGTAC\n>T_1#0#c2\nGG\n>T_1#0#c3\nTTTTT\n')
+
+    def test_make_other_contigs(self):
+        # the target's contigs that are no chromosome graph's own (a gzipped input; names sanitized as for the graph),
+        # each named as its graph path, for panpatch --other-contigs
+        target = os.path.join(self.tempDir, 't.fa.gz')
+        with gzip.open(target, 'wt') as f:
+            f.write('>chr1_a comment\nACGT\n>small_b\nGGCC\nTT\n>chr2_c\nAAAA\n>unplaced_d\nCCCC\n')
+        run = {'name': 'T.hap1', 'samples': ['T_1']}
+        fid = make_other_contigs(self.job, run, {0: target}, ['chr1_a.full.vg', 'chr2_c.full.vg', 'chrOther.full.vg'])
+        self.assertEqual(_read_fasta_bytes(fid), {'T_1#0#small_b': b'GGCCTT', 'T_1#0#unplaced_d': b'CCCC'})
+        # none left: no fasta
+        self.assertIsNone(make_other_contigs(self.job, run, {0: target},
+                                             ['chr1_a.full.vg', 'small_b.full.vg', 'chr2_c.full.vg', 'unplaced_d.full.vg']))
+
+    def test_moved_contigs(self):
+        # a gap fill took T_1#0#small in whole (an accepted "moved" row): its own record, bed block and passthrough
+        # row go; T_1#0#kept's move was rejected (its patched contig reverted), so it stays, as does another
+        # sample's contig of the same name
+        def row(typ, target, decision):
+            return '\t'.join(['chr1', '0', typ, target, '9', 'T_1#0#chr1', '100', '.', '.', '.', '.', decision, '.', '.', '.'])
+        rep = self._write('mv.tsv', '\n'.join([_REPORT_HEADER, row('gap-fill', 'T_1#0#chr1', 'accepted'),
+                                               row('moved', 'T_1#0#small', 'accepted'),
+                                               row('moved', 'T_1#0#kept', 'rejected')]) + '\n')
+        moved = moved_contigs(rep, 'T_1')
+        self.assertEqual(moved, {('0', 'small')})
+        other = self._write('other.tsv', '\n'.join([_REPORT_HEADER, row('passthrough', 'T_1#0#small', 'accepted'),
+                                                    row('passthrough', 'T_1#0#kept', 'accepted'),
+                                                    row('passthrough', 'U_1#0#small', 'accepted')]) + '\n#Contig x\n')
+        drop_moved_report_rows(other, moved, 'T_1')
+        self.assertEqual(open(other).read(), '\n'.join([_REPORT_HEADER, row('passthrough', 'T_1#0#kept', 'accepted'),
+                                                        row('passthrough', 'U_1#0#small', 'accepted')]) + '\n#Contig x\n')
+        fa = self._write('mv.fa', '>chr1_hap_0\nACGT\n>T_1#0#small\nGG\nCC\n>T_1#0#kept\nTT\n>U_1#0#small\nAA\n')
+        self.assertEqual(drop_moved_fasta_records(fa, moved, 'T_1'), ['T_1#0#small'])
+        self.assertEqual(open(fa).read(), '>chr1_hap_0\nACGT\n>T_1#0#kept\nTT\n>U_1#0#small\nAA\n')
+        bed = self._write('mv.bed', '#Patched assembly on chr1 for T_1#0:\nT_1#0#chr1\t0\t10\t+\nD#1#x\t0\t5\t+\n\n'
+                                    '#Passthrough (unplaced) for T_1#0:\nT_1#0#small\t0\t4\t+\n\n'
+                                    '#Passthrough (unplaced) for T_1#0:\nT_1#0#kept\t0\t2\t+\n\n')
+        drop_moved_bed_blocks(bed, moved, 'T_1')
+        self.assertEqual(open(bed).read(), '#Patched assembly on chr1 for T_1#0:\nT_1#0#chr1\t0\t10\t+\nD#1#x\t0\t5\t+\n\n'
+                                           '#Passthrough (unplaced) for T_1#0:\nT_1#0#kept\t0\t2\t+\n\n')
+        # the moved contig is accounted for by its row, the rejected one by its own record
+        self.assertEqual(missing_target_contigs(['chr1', 'small', 'kept'], ['chr1_hap_0', 'T_1#0#kept'], bed, rep, 'T_1', 0), [])
+        # and a rejected "moved" row (its contig reverted) is no rejected candidate in the summary
+        self.assertEqual(summarize_report(rep)['rejected'], 0)
 
     def test_report_columns_match(self):
         # the header gather writes for a report panpatch never wrote is panpatch's own

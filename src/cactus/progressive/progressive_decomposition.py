@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 import copy
 from collections import defaultdict
 from cactus.shared.configWrapper import ConfigWrapper
+from cactus.shared.common import findRequiredNode, getOptionalAttrib
 from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.progressive.outgroup import GreedyOutgroup
 from cactus.progressive.seqFile import SeqFile
@@ -181,6 +182,14 @@ def get_subtree(mc_tree, root_name, config_wrapper, outgroup_map, include_outgro
     sub_tree.computeSubtreeRoots()    
     return sub_tree
 
+def get_cons_genome_order(mc_tree, root_name, config_wrapper, outgroup_map):
+    """
+    The order cactus and cactus-align both give an ancestor's genomes to cactus_consolidated in: get_subtree()'s
+    leaves.  It matters because the sequences are named in this order and CAF and BAR break ties by name.
+    """
+    subtree = get_subtree(mc_tree, root_name, config_wrapper, outgroup_map)
+    return [subtree.getName(leaf) for leaf in subtree.getLeaves()]
+
 def get_spanning_subtree(mc_tree, root_name, config_wrapper, outgroup_map):
     """
     get the tree that contains all leaf jobs
@@ -241,7 +250,25 @@ def get_ancestor_scaled_tree(mc_tree, root_name, max_div, branch_scale=1.0, upwe
                     scaled_tree.setWeight(parent, node, min(max_div, length + node_heights[name]))
     RealtimeLogger.info('Scaled Tree: {}'.format(NXNewick().writeString(scaled_tree)))
     return scaled_tree
-    
+
+def get_alignment_trees(mc_tree, config_node, branch_scale=1.0):
+    """
+    The tree cactus, cactus-blast and cactus-align all align an ancestor with: scaled by branch_scale and, if
+    <divergences upweightAncestorDistances>, by the ancestors' heights.  Also sets <reference reconstructionTree> in
+    config_node, scaled by branch_scale alone.  Both are scaled from the root of the whole tree, whatever --root is,
+    so that the branches to an ancestor's outgroups (outside its subtree) are scaled too.
+    """
+    root_name = mc_tree.getRootName()
+    reconstruction_tree = mc_tree if branch_scale == 1.0 else \
+        get_ancestor_scaled_tree(mc_tree, root_name, None, branch_scale=branch_scale)
+    findRequiredNode(config_node, 'reference').set('reconstructionTree', NXNewick().writeString(reconstruction_tree))
+    divergences = config_node.find('constants').find('divergences')
+    upweight_ancestors = getOptionalAttrib(divergences, 'upweightAncestorDistances', typeFn=bool, default=False)
+    if branch_scale == 1.0 and not upweight_ancestors:
+        return mc_tree
+    return get_ancestor_scaled_tree(mc_tree, root_name, float(divergences.attrib['five']),
+                                    branch_scale=branch_scale, upweight_ancestors=upweight_ancestors)
+
 def get_node_heights(mc_tree, root_name):
     """
     get the height of each node (longest distance to leaf below it)

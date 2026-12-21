@@ -138,10 +138,12 @@ pushd minigraph
 # ggs-ends: opt-in --ggs-ends, graph generation that adds a query's overhang past a chromosome end of
 # the graph as a tip attached at one side (off by default in minigraph; cactus's config turns it on,
 # with the telomere anchors of <graphmap telomereAnchors>).
+# ggs-ends-one-tip: a contig end is added as a tip once at most.  It could be added twice, near two chromosome
+# ends, which is not a valid rGFA: vg snarls failed on it in zip_alleles ("path of name X already exists").
 # gc-rescue: opt-in --gc-rescue, mapping that keeps the linear chains graph chaining loses although
 # they overlap no other alignment of the query, such as a short flank between a contig end and a
 # rearrangement (off by default in minigraph; cactus's config turns it on for mapping).
-git checkout b6a49903d081be2390271dadbfb536d38cea094b
+git checkout c4e9cd598df588f80defaed522cec228898da052
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
@@ -266,7 +268,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/cactus-gfa-tools.git
 cd cactus-gfa-tools
-git checkout abf2e16f5a51a3601d4ca995f850f6ff77cba584
+git checkout 5c5f69705c7a8984cc4b6f35b723891872be067c
 make -j ${numcpu}
 if [[ $STATIC_CHECK -ne 1 || $(ldd paf2lastz | grep so | wc -l) -eq 0 ]]
 then
@@ -312,6 +314,13 @@ then
 else
 	 exit 1
 fi
+# rgfa-bin (<graphmap_split kmerBinning>): bins contigs by k-mers for --mgSplit
+if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa-bin | grep so | wc -l) -eq 0 ]]
+then
+	 mv rgfa-bin ${binDir}
+else
+	 exit 1
+fi
 if [[ $STATIC_CHECK -ne 1 || $(ldd rgfa2paf | grep so | wc -l) -eq 0 ]]
 then
 	 mv rgfa2paf ${binDir}
@@ -343,7 +352,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/hal2vg.git
 cd hal2vg
-git checkout 5793ee87a4bc7d3124c50cac7f3b859c016707b6
+git checkout 5e8fdab7d3427d4f866bdc34cb0f77151219b07f
 git submodule update --init --recursive
 # makeBinRelease and the Dockerfile set ENABLE_PHYLOP, ENABLE_UDC and KENTSRC for cactus's own
 # hal, whose phast and kent sit beside it.  hal2vg builds a second hal with neither, so those
@@ -373,7 +382,7 @@ then
 	 # itself and chooses its own flags.
 	 git clone --recursive https://github.com/vgteam/vg.git
 	 cd vg
-	 git checkout v1.79.0
+	 git checkout e4c20055133214bbfddb3c8d0d62ebe80e574dbd
 	 git submodule update --init --recursive
 	 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS make -j ${numcpu}
 	 # vg links some of the libraries it builds (libvgio, libhts, ...) from its own lib/ by absolute
@@ -399,7 +408,7 @@ then
 	 done
 	 mv bin/vg ${binDir}
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/vgteam/vg/releases/download/v1.79.0/vg
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.e4c20055133214bbfddb3c8d0d62ebe80e574dbd -O vg
 	 chmod +x vg
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vg | grep so | wc -l) -eq 0 ]]
 	 then
@@ -413,7 +422,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/panpatch.git
 cd panpatch
-git checkout e9e6cb1cac4b43c20e8c5cc68159cf521a2f0490
+git checkout 30b42433b602f6cbeabf2a160c8fca1dd6de8f54
 git submodule update --init --recursive
 if [[ $STATIC_CHECK -eq 1 ]]
 then
