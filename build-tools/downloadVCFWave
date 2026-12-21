@@ -55,9 +55,9 @@ mkdir -p ${libDir}
 cd ${pangenomeBuildDir}
 git clone --recursive https://github.com/glennhickey/vcflib.git
 cd vcflib
-# fork master (glennhickey/vcflib PRs #3-#5): vcfleftshift, and vcfwave reporting a mismatch at the
-# edge of a block as its own SNP
-git checkout dd86dbadd85dabd115605cdfa40ef8e163b04512
+# fork master (glennhickey/vcflib PRs #3-#9): vcfleftshift, vcfwave reporting a mismatch at the
+# edge of a block as its own SNP, faster vcffixup, vcfleftshift and vcfwave, and a newer WFA2-lib
+git checkout a01380f5089d3289cb82ce5fece90bea7648741b
 mkdir build
 cd build
 # RelWithDebInfo, not Debug: Debug is -g with no -O, which built vcffixup, vcfwave and the
