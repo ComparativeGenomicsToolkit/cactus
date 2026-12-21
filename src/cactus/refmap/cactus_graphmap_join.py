@@ -60,7 +60,7 @@ from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
 from cactus.shared.common import cactus_cpu_count
 from cactus.refmap.panacus import run_panacus
-from cactus.refmap.pangenome_exclusions import path_coverage_job, ref_gaps_job, compute_exclusions_job
+from cactus.refmap.pangenome_exclusions import path_coverage_job, ref_gaps_job, compute_exclusions_sizing_job
 from cactus.refmap.pangenome_exclusions import check_baseline_header, GREF_SAMPLE_PREFIX
 from cactus.progressive.cactus_prepare import human2bytesN
 
@@ -426,6 +426,28 @@ PGREALIGN_REPLACE_MEMORY = (8 * 2**30, 2.5)
 # - join_vg, of the largest vg: vg ids -j peaks at 1.2x of it on the 30-genome graph and 1.46x on
 #   HPRC (45 GiB of 31 GiB).  1.71x
 JOIN_VG_MEMORY = (0, 2.5)
+# - deconstruct: vg deconstruct -a, at 64 threads, from the commands' own peaks.  it used to get
+#   index_mem, which comes from every chromosome's vg together: 760 GiB for each chromosome of HPRC
+#   v2.1, but only 407 GiB for a lone 2,000-haplotype chr20, which one of its deconstructs ran out of
+#   (its retry, with twice that, reached 415 GiB).  the peak tracks the chromosome, at 3.8-3.9x the
+#   graph as loaded at p50 at both scales: 5.0-5.2x the input vg at p50 over the 200 of HPRC v2.1
+#   (oct9 and dec7, where the input vgs are still on disk), 5.43x at most on one over 15 GiB (chr4
+#   of dec7, 129 GiB of 23.8 GiB), and 5.1x on the 2,000-haplotype chr20.  chrM's 2.1 GiB of a 5 MB
+#   vg is the fixed part.  1.46x at worst, and 1.58x on the 2,000-haplotype chr20
+DECONSTRUCT_MEMORY = (4 * 2**30, 8)
+
+# Memory of the jobs that stream VCFs, which grows with neither the graph nor the panel.  the most
+# slurm recorded for each, over the 4,885 of them run on our cluster since 2026-11-01 (HPRC v2.1
+# whole-genome joins through the 2,000-haplotype chr20), and the per-command peaks in the v2.1 logs
+# agree.  they used to be sized from the graph or the VCF, and so asked for up to 426 GiB
+# (vcf_cat), 176 GiB (vcfbub) and 61 GiB (vcfnorm)
+# - vcfbub: 6.2 GiB at most (2,000-haplotype chr20), 4.7 GiB on v2.1.  2.6x
+VCFBUB_MEMORY = 16 * 2**30
+# - vcf_cat, of the chromosomes' VCFs or of vcfwave's chunks: 3.2 GiB at most over 1,783.  2.5x
+VCF_CAT_MEMORY = 8 * 2**30
+# - vcfnorm: 0.5 GiB at most over 1,443, though it is the longest of them (11.9 h on the
+#   2,000-haplotype chr20, mostly in merge_duplicates.py).  8x
+VCFNORM_MEMORY = 4 * 2**30
 
 def vg_memory(size_bytes, memory):
     """ the fixed part of memory, a (fixed bytes, multiple) pair of the constants above, plus its
@@ -1256,10 +1278,12 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         after_job.addFollowOn(root)
         out = defaultdict(list)
         for vg_path, vg_id, input_vg_id in zip(options.vg, source_vg_ids, vg_ids):
+            # one core: the 54 of these run on our cluster since 2026-11-01 asked for 32 or 64 and kept
+            # one busy, through 1.0 h on the 2,000-haplotype chr20
             gref_job = root.addChildJobFn(compute_gref_paths, config, options, vg_path, vg_id, options.reference[0],
                                           disk=input_vg_id.size * 20,
                                           memory=max(2**31, min(vg_memory(input_vg_id.size, COMPUTE_GREF_PATHS_MEMORY), max_mem)),
-                                          cores=options.indexCores,
+                                          cores=1,
                                           walltime=scaled_walltime(COMPUTE_GREF_PATHS_SECS_PER_GB,
                                                                    input_vg_id.size))
             for i, name in enumerate(['vg', 'segs', 'fai']):
@@ -1684,7 +1708,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if workflow_phase in options.vcf:
             for vcf_ref in options.vcfReference:
                 vcf_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, workflow_phase,
-                                                        index_mem, vcf_ref, phase_vg_ids,
+                                                        vg_ids, vcf_ref, phase_vg_ids,
                                                         ref_fasta_job.rv() if ref_fasta_job else None, walltime=cactus_walltime())
                 if ref_fasta_job:
                     ref_fasta_job.addFollowOn(vcf_job)
@@ -1693,7 +1717,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 if options.vcfL is not None:
                     # --vcfL adds a clustered VCF alongside the ones above (see make_vcf)
                     l_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, workflow_phase,
-                                                          index_mem, vcf_ref, phase_vg_ids,
+                                                          vg_ids, vcf_ref, phase_vg_ids,
                                                           ref_fasta_job.rv() if ref_fasta_job else None,
                                                           decon_L=options.vcfL, walltime=cactus_walltime())
                     if ref_fasta_job:
@@ -1707,7 +1731,7 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             if workflow_phase in gref_vcf_types:
                 for decon_L in [None] + ([options.vcfL] if options.vcfL is not None else []):
                     gref_vcf_job = gfa_root_job.addFollowOnJobFn(make_vcf, config, options, workflow_phase,
-                                                                 index_mem, gref_sample, phase_vg_ids,
+                                                                 vg_ids, gref_sample, phase_vg_ids,
                                                                  gref_fasta_job.rv() if gref_fasta_job else None,
                                                                  vcftag=workflow_phase + '.gref', decon_L=decon_L,
                                                                  contig_fai_ids=gref_fai_ids,
@@ -1788,11 +1812,12 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         if workflow_phase in options.snarlStats:
             snarl_stats_ids = []
             for vg_path, vg_id, input_vg_id in zip(options.vg, phase_vg_ids, vg_ids):
-                
+                # one core: vg stats -R kept one busy in each of the 494 of these run on our cluster
+                # since 2026-11-01, which asked for 32 or 64
                 snarl_stats_job = gfa_root_job.addChildJobFn(snarl_stats, options, config, vg_path, vg_id,
                                                              disk=input_vg_id.size * 2,
                                                              memory=cactus_clamp_memory(min(vg_memory(input_vg_id.size, SNARL_STATS_MEMORY), max_mem)),
-                                                             cores=options.indexCores,
+                                                             cores=1,
                                                              walltime=scaled_walltime(SNARL_STATS_SECS_PER_GB,
                                                                                       input_vg_id.size))
                 snarl_stats_ids.append(snarl_stats_job.rv())
@@ -1901,14 +1926,14 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         chrom_names = [os.path.splitext(os.path.basename(p))[0] for p in options.vg]
         # this job streams one chromosome at a time, so its peak memory tracks the largest
         # chromosome rather than the whole panel.  the frequency filter can still fragment a
-        # chromosome into ~10^3 intervals per Mbp of reference, hence the generous multiple.
+        # chromosome into ~10^3 intervals per Mbp of reference, so the memory comes from the coverage
+        # tables themselves, once they exist (see compute_exclusions_sizing_job)
         exclusion_job = excl_root_job.addFollowOnJobFn(
-            compute_exclusions_job, config, options, exclusion_coverage, contig_sizes_id,
-            split_log_id, exclusion_refgap_ids, chrom_names,
-            disk=sum(f.size for f in vg_ids) * 2,
-            memory=cactus_clamp_memory(min(max(2**31, max(f.size for f in vg_ids) * 16), max_mem)),
-            walltime=scaled_walltime(COMPUTE_EXCLUSIONS_SECS_PER_GB, sum(f.size for f in vg_ids),
-                                     io_multiple=0.25))
+            compute_exclusions_sizing_job, config, options, exclusion_coverage, contig_sizes_id,
+            split_log_id, exclusion_refgap_ids, chrom_names, max_mem,
+            sum(f.size for f in vg_ids) * 2,
+            scaled_walltime(COMPUTE_EXCLUSIONS_SECS_PER_GB, sum(f.size for f in vg_ids), io_multiple=0.25),
+            walltime=cactus_walltime())
         exclusion_ids = exclusion_job.rv()
 
     return (output_full_vg_ids, clip_vg_ids, clipped_stats, filter_vg_ids, out_dicts, og_chrom_ids,
@@ -3607,10 +3632,13 @@ def make_xg(job, config, out_name, index_dict, tag='', drop_haplotypes=False):
 
     return { '{}xg'.format(tag) : job.fileStore.writeGlobalFile(xg_path) }
 
-def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, ref_fasta_dict, vcftag=None, decon_L=None,
+def make_vcf(job, config, options, workflow_phase, input_vg_ids, vcf_ref, vg_ids, ref_fasta_dict, vcftag=None, decon_L=None,
              contig_fai_ids=None, gref_fragments=False):
     """ make the raw vcf with deconstruct. optionally add in the bub and wave vcfs too
     this is done in parallel on each chrom .vg graph
+
+    input_vg_ids, one per vg, are the graphs cactus-align wrote, whose sizes size deconstruct's
+    memory as they do every per-chromosome job's (see DECONSTRUCT_MEMORY)
 
     workflow_phase is the graph type (full, clip or filter) of the vgs: the wave VCF is made if it is
     one of the --vcfwave types
@@ -3635,7 +3663,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
     # --indexMemory promises that no job asks for more
     max_mem = options.indexMemory if options.indexMemory else sys.maxsize
     raw_vcf_tbi_ids, bub_vcf_tbi_ids, wave_vcf_tbi_ids = [], [], []
-    for i, (vg_path, vg_id) in enumerate(zip(options.vg, vg_ids)):
+    for i, (vg_path, vg_id, input_vg_id) in enumerate(zip(options.vg, vg_ids, input_vg_ids)):
         deconstruct_job = root_job.addChildJobFn(deconstruct, config, options.outName,
                                                  vcf_ref, vg_id, decon_L,
                                                  tag=os.path.splitext(os.path.basename(vg_path))[0] + '.' + vcftag + '.',
@@ -3643,7 +3671,8 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                                  gref_base=options.reference[0] if gref_fragments else None,
                                                  cores=options.indexCores,
                                                  disk = vg_id.size * 6,
-                                                 memory=index_mem,
+                                                 memory=cactus_clamp_memory(min(vg_memory(input_vg_id.size, DECONSTRUCT_MEMORY),
+                                                                                max_mem)),
                                                  walltime=scaled_walltime(DECONSTRUCT_SECS_PER_GB, vg_id.size))
 
         raw_vcf_id, raw_tbi_id = deconstruct_job.rv(0), deconstruct_job.rv(1)
@@ -3656,7 +3685,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                                           ref_fasta_dict,
                                                           tag=os.path.splitext(os.path.basename(vg_path))[0] + '.' + vcftag + '.',
                                                           disk = vg_id.size * 6,
-                                                          memory=cactus_clamp_memory(min(vg_id.size * 2, max_mem)),
+                                                          memory=cactus_clamp_memory(min(VCFBUB_MEMORY, max_mem)),
                                                           walltime=scaled_walltime(VCFBUB_SECS_PER_GB, vg_id.size,
                                                                                    io_multiple=0.5))
             bub_vcf_id, bub_tbi_id = vcfbub_job.rv(0), vcfbub_job.rv(1)
@@ -3687,7 +3716,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                               fix_ploidies=True,
                                               cores = cat_cores,
                                               disk = sum(f.size for f in vg_ids) * 26,
-                                              memory = cactus_clamp_memory(min(sum(f.size for f in vg_ids), max_mem)),
+                                              memory = cactus_clamp_memory(min(VCF_CAT_MEMORY, max_mem)),
                                               walltime=scaled_walltime(VCF_CAT_SECS_PER_GB,
                                                                        sum(f.size for f in vg_ids),
                                                                        io_multiple=0.125))
@@ -3698,7 +3727,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                                   fix_ploidies=True,
                                                   cores = cat_cores,
                                                   disk = sum(f.size for f in vg_ids) * 26,
-                                                  memory = cactus_clamp_memory(min(sum(f.size for f in vg_ids), max_mem)),
+                                                  memory = cactus_clamp_memory(min(VCF_CAT_MEMORY, max_mem)),
                                                   walltime=scaled_walltime(VCF_CAT_SECS_PER_GB,
                                                                            sum(f.size for f in vg_ids),
                                                                            io_multiple=0.125))
@@ -3709,7 +3738,7 @@ def make_vcf(job, config, options, workflow_phase, index_mem, vcf_ref, vg_ids, r
                                                    fix_ploidies=True,
                                                    cores = cat_cores,
                                                    disk = sum(f.size for f in vg_ids) * 26,
-                                                   memory = cactus_clamp_memory(min(sum(f.size for f in vg_ids), max_mem)),
+                                                   memory = cactus_clamp_memory(min(VCF_CAT_MEMORY, max_mem)),
                                                    walltime=scaled_walltime(VCF_CAT_SECS_PER_GB,
                                                                             sum(f.size for f in vg_ids),
                                                                             io_multiple=0.125))
@@ -4660,7 +4689,7 @@ def chunked_vcfwave(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_alle
     vcfwave_cat_job = root_job.addFollowOnJobFn(vcf_cat, chunk_vcf_tbi_ids, tag, sort=True,
                                                 fix_ploidies=False,
                                                 disk=vcf_id.size * 10,
-                                                memory=cactus_clamp_memory(min(vcf_id.size*5, max_mem)),
+                                                memory=cactus_clamp_memory(min(VCF_CAT_MEMORY, max_mem)),
                                                 walltime=scaled_walltime(VCF_CAT_CHUNK_SECS_PER_GB, vcf_id.size,
                                                                          io_multiple=4))
 
@@ -4672,7 +4701,7 @@ def chunked_vcfwave(job, config, out_name, vcf_ref, vcf_id, tbi_id, max_ref_alle
         norm_job = vcfwave_cat_job.addFollowOnJobFn(vcfnorm, config, vcf_ref, vcfwave_cat_job.rv(0),
                                                     vcfwave_path, vcfwave_cat_job.rv(1), fasta_ref_dict,
                                                     disk=vcf_id.size*12,
-                                                    memory=cactus_clamp_memory(min(vcf_id.size*5, max_mem)),
+                                                    memory=cactus_clamp_memory(min(VCFNORM_MEMORY, max_mem)),
                                                     walltime=scaled_walltime(VCFNORM_WAVE_SECS_PER_GB, vcf_id.size,
                                                                              io_multiple=6))
         return norm_job.rv()
