@@ -755,12 +755,14 @@ int main(int argc, char *argv[]) {
     RecordHolder *rh = NULL;
     if (!skipReferencePhase) {
         // Top-down this constructs the reference sequence
+        stHash *knownCanBreak = stHash_construct(); // which flowers can break adjacencies, from layer to layer
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
             stList *flowerLayer = stList_get(flowerLayers, i);
             st_logInfo("In the %" PRIi64 " layer there are %" PRIi64 " flowers in the flowers hierarchy\n", i,
                        stList_length(flowerLayer));
-            cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params);
+            cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params, knownCanBreak);
         }
+        stHash_destruct(knownCanBreak);
         st_logInfo("Ran cactus make reference, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
 
         // Bottom-up reference coordinates phase
