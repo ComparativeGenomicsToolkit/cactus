@@ -1106,12 +1106,17 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # the mgSplit first pass maps to a graph of the reference alone, where the query anchor does not hold
     # either.  against the CHM13-only graph (3.13 GB), on 10 threads, a whole human haplotype (3.05 GB)
     # peaked at 69.0 GB, where 72x the query asks for 220, and the 0.25 GB of contigs k-mer binning left
-    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query, given a margin here.  8x the graph
-    # already meets the floor above
+    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query.  8x and 20x were asked on that, which
+    # a GRCh38-first 30-haplotype run showed to be too little on 12 threads with the minigraph of PR #2147:
+    # against the GRCh38-only graph (3.11 GB) its two jobs of leftover contigs (about 0.31 and 0.99 GB) peaked
+    # at 40.1 and 52.9 GiB where 29.0 and 41.6 were asked, and both were killed on their first try: ~11.8x
+    # the graph and ~20x the query.  (The same graph on 4 threads with the stock minigraph: 28.9 and 35.7 GiB;
+    # CHM13-first on 12 threads: 28.0 of the 29.2 asked.)  14x and 24x ask 1.18x both peaks, and are above
+    # the floor
     fa_coefficient = 72
     if getattr(options, 'mgSplit', False) and not options.batch:
-        gfa_coefficient = 8
-        fa_coefficient = 20
+        gfa_coefficient = 14
+        fa_coefficient = 24
     def one_genome_memory(fa_size):
         """ the memory of a minigraph_map_one() job, before cactus_clamp_memory() """
         mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
@@ -1489,10 +1494,16 @@ def minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, sc
 # when every genome of the batch is in flight at once.  And it did not grow with the bytes in flight (0 to about
 # 9 GiB per GB), so a higher factor on those would not fit it: 48x for 42x would leave chr22 at 0.91 of its request
 # and add about 22 GB to every chr1 batch.  0.4 GB per core (12.8 GB at 32) asks at least 1.14x every peak of
-# either minigraph at 32 threads (ffdab9c's highest is 0.88 of its request).  Measured at 32 and 16 threads only
+# either minigraph at 32 threads (ffdab9c's highest is 0.88 of its request).  Measured at 32 and 16 threads only.
+# That was on CHM13-first graphs.  A GRCh38-first 30-haplotype run (38 batches of up to 4 GB on 32 cores, minigraph
+# a097761) took more: chrY's 14 genomes (0.60 GB) peaked at 78.0 GiB where 64.0 was asked and were killed on their
+# first try, and the two chr1 batches of 15 genomes (3.75 GB) reached 180.3 and 175.4 GiB of the 187 asked (0.96
+# and 0.93; the CHM13-first run of the same code peaked at 0.88).  Again not in step with the bytes in flight
+# (chrY has the fewest), so the margin per core goes up rather than the 42x: 1.25 GB a core (40 GB at 32) asks
+# 1.14x chrY's peak and 1.18x chr1's
 MINIGRAPH_MAP_BATCH_GFA_MEM = 10
 MINIGRAPH_MAP_BATCH_FA_MEM = 42
-MINIGRAPH_MAP_BATCH_CORE_MEM = int(0.4e9)
+MINIGRAPH_MAP_BATCH_CORE_MEM = int(1.25e9)
 MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
 MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
 MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30

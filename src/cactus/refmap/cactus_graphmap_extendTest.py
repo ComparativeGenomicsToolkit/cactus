@@ -929,13 +929,13 @@ class TestMinigraphMapBatch(unittest.TestCase):
         sizes = [250 * 10**6] * 16 + [10**6]
         memory = [minigraph_map_batch_memory(gfa, sizes, cores) for cores in range(1, 40)]
         self.assertEqual(memory, sorted(memory))
-        # the graph and its index, then the genomes mapped at once: the biggest, one per core, and 0.4 GB a core
-        self.assertEqual(memory[0], 10 * gfa + 42 * 250 * 10**6 + 4 * 10**8)
-        self.assertEqual(memory[15], 10 * gfa + 42 * 16 * 250 * 10**6 + 16 * 4 * 10**8)
+        # the graph and its index, then the genomes mapped at once: the biggest, one per core, and 1.25 GB a core
+        self.assertEqual(memory[0], 10 * gfa + 42 * 250 * 10**6 + 125 * 10**7)
+        self.assertEqual(memory[15], 10 * gfa + 42 * 16 * 250 * 10**6 + 16 * 125 * 10**7)
         # past the batch's genomes, only the cores add
-        self.assertEqual(memory[38] - memory[16], (39 - 17) * 4 * 10**8)
-        # a batch on a 32-core node: 12.8 GB more than the 10x + 42x it asked before
-        self.assertEqual(minigraph_map_batch_memory(gfa, sizes[:15], 32), 10 * gfa + 42 * 15 * 250 * 10**6 + 128 * 10**8)
+        self.assertEqual(memory[38] - memory[16], (39 - 17) * 125 * 10**7)
+        # a batch on a 32-core node: 40 GB more than 10x + 42x
+        self.assertEqual(minigraph_map_batch_memory(gfa, sizes[:15], 32), 10 * gfa + 42 * 15 * 250 * 10**6 + 400 * 10**8)
         # the most cores that fit, 0 for none
         self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, 10**15), 32)
         self.assertEqual(minigraph_map_batch_fit_cores(gfa, sizes, 32, memory[5]), 6)
