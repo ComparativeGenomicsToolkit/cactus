@@ -14,7 +14,7 @@ import timeit
 from cactus.progressive.progressive_decomposition import compute_outgroups, parse_seqfile, get_subtree, get_spanning_subtree, get_event_set, get_alignment_trees
 from cactus.shared.common import setupBinaries, importSingularityImage, cactus_walltime
 from cactus.shared.common import cactusRootPath
-from cactus.shared.configWrapper import ConfigWrapper
+from cactus.shared.configWrapper import ConfigWrapper, HSPZ_LASTZ_CORES
 from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
@@ -60,8 +60,8 @@ def main():
                         "rather than pulling one from quay.io")
     parser.add_argument("--binariesMode", choices=["docker", "local", "singularity"],
                         help="The way to run the Cactus binaries", default=None)
-    parser.add_argument("--gpu", nargs='?', const='all', default=None, help="toggle on GPU-enabled lastz, and specify number of GPUs (all available if no value provided)")
-    parser.add_argument("--lastzCores", type=int, default=None, help="Number of cores for each lastz/segalign job, only relevant when running with --gpu")
+    parser.add_argument("--gpu", nargs='?', const='1', default=None, help="toggle on GPU-enabled lastz, and specify the number of GPUs each GPU job is given: 1 if no value is provided, or all the machine has with 'all' (single machine only)")
+    parser.add_argument("--lastzCores", type=int, default=None, help="Number of cores for each lastz job with --gpu: the job that follows hspZ's ({} by default, or --maxCores if fewer), or each KegAlign job (required on a cluster, all of a single machine's by default)".format(HSPZ_LASTZ_CORES))
     parser.add_argument("--lastzMemory", type=human2bytesN,
                         help="Memory in bytes for each lastz/segalign job (defaults to an estimate based on the input data size). "
                         "Standard suffixes like K, Ki, M, Mi, G or Gi are supported (default=bytes))", default=None)

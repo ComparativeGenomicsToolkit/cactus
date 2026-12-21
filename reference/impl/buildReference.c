@@ -1606,9 +1606,13 @@ stList *getReferenceIntervalsToPreserve(refOrdering *ref, refAdjList *dAL, int64
     return referenceIntervalsToPreserve;
 }
 
+// The values of a canBreakAdjacencies cache (see cactus_make_reference)
+static char canBreakYes, canBreakNo;
+
 bool canBreakAdjacencies(Flower *flower,
                          int64_t minimumNestedBasesToBreakAdjacency,
-                         int64_t maximumChainBasesToBreakAdjacency) {
+                         int64_t maximumChainBasesToBreakAdjacency,
+                         stHash *known) {
     /*
      * The following is the logic for deciding if we can split an adjacency in a given flower
      */
@@ -1616,6 +1620,13 @@ bool canBreakAdjacencies(Flower *flower,
     // Look in parents to decide if nested in large chain
     Group *ancestor_group;
     while((ancestor_group = flower_getParentGroup(flower)) != NULL) {
+        // The loop from here on is the answer for this flower: if it has been worked out already, it is in
+        // known.  Otherwise every flower nested in a big one would count the big one's bases again
+        void *answer = known != NULL ? stHash_search(known, flower) : NULL;
+        if (answer != NULL) {
+            return answer == &canBreakYes;
+        }
+
         // If flower contains more than x bases, regardless of if in large chain, determine we can break
         if(flower_getTotalBaseLength(flower) > minimumNestedBasesToBreakAdjacency) {
             return true;
@@ -1650,12 +1661,12 @@ bool canBreakAdjacencies(Flower *flower,
 ////////////////////////////////////
 ////////////////////////////////////
 
-void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int64_t permutations,
+bool buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int64_t permutations,
         stList *(*matchingAlgorithm)(stList *edges, int64_t nodeNumber), double (*temperature)(double),
         double theta, double phi, int64_t maxWalkForCalculatingZ,
         bool ignoreUnalignedGaps, double wiggle, int64_t numberOfNsForScaffoldGap, int64_t minNumberOfSequencesToSupportAdjacency, bool makeScaffolds,
         int64_t minimumNestedBasesToBreakAdjacency, int64_t maximumChainBasesToBreakAdjacency,
-        OrderingAlgorithm ordering, const MedianSettings *median) {
+        OrderingAlgorithm ordering, const MedianSettings *median, stHash *knownCanBreak) {
     /**
      * @brief Constructs the reference sequence paths for a given flower.
      *
@@ -1711,6 +1722,9 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
      *        adjacency in a nested flower (snarl) to be considered for breaking.
      * @param minimumNestedBasesToBreakAdjacency The minimum number of bases a flower must contain for its
      *        adjacencies to be considered for breaking.
+     * @param knownCanBreak Whether adjacencies could be broken in flowers already done (flower -> canBreakAdjacencies'
+     *        answer), so that an ancestor's is not worked out again; NULL for none.  Read, not written.
+     * @return Whether adjacencies could be broken in this flower, for knownCanBreak.
      * @note Links within chains are considered pre-determined adjacencies and are not part of the ordering problem solved
      *       here. If a flower consists only of one or more complete chains, this function may not create any new
      *       reference intervals, as all adjacencies are already resolved.
@@ -1862,7 +1876,8 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
      */
     // The canBreakAdjacencies function is used to determined if okay to break adjacencies in the given flower
     // the logic is controlled by the number of bases in the flower and if the flower is nested within a large chain
-    bool okay_to_break_adjacencies = canBreakAdjacencies(flower, minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency);
+    bool okay_to_break_adjacencies = canBreakAdjacencies(flower, minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
+                                                         knownCanBreak);
     refAdjList *directDAL = calculateZ(flower, endsToNodes, nodeNumber, 1, 1, countAdapterFn, NULL); //Gets set of adjacencies between stub ends.
     bool nearSupport = joinsAcross(median);
     // With a skip, the joins that a sequence goes across by way of other chains count too (see NEAR_WEIGHT)
@@ -1977,6 +1992,8 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
     reference_destruct(ref);
     stList_destruct(stubTangleEnds);
     stList_destruct(extraStubNodes);
+
+    return okay_to_break_adjacencies;
 }
 
 ////////////////////////////////////
@@ -1986,7 +2003,7 @@ void buildReferenceTopDown(Flower *flower, const char *referenceEventHeader, int
 ////////////////////////////////////
 
 void cactus_make_reference(stList *flowers, char *referenceEventString,
-                           CactusDisk *cactusDisk, CactusParams *params) {
+                           CactusDisk *cactusDisk, CactusParams *params, stHash *knownCanBreak) {
     ///////////////////////////////////////////////////////////////////////////
     // Build the reference
     ///////////////////////////////////////////////////////////////////////////
@@ -2090,6 +2107,9 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
     nameOffsets[flowerNumber] = nameTotal;
     Name nameBase = cactusDisk_reserveNames(cactusDisk, nameTotal);
 
+    // Whether adjacencies could be broken in each flower, which its children's answers start from.  knownCanBreak is
+    // only read while the flowers are being done, and the layer's answers go into it after
+    bool *canBreak = st_malloc(sizeof(bool) * (flowerNumber + 1));
 #pragma omp parallel for schedule(dynamic, 1)
     for(int64_t i=0; i<flowerNumber; i++) {
         Flower *flower = stList_get(flowers, i);
@@ -2097,12 +2117,18 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
         cactusDisk_pushNameInterval(cactusDisk, nameBase + nameOffsets[i], nameOffsets[i+1] - nameOffsets[i]);
         st_randomSeed(flower_getName(flower)); // The reference ordering is randomised: make it the flower's own
         // sequence of random choices, so it does not depend on the thread it runs on
-        buildReferenceTopDown(flower, referenceEventString, permutations, matchingAlgorithm, temperatureFn, theta,
-                              phi, maxWalkForCalculatingZ, ignoreUnalignedGaps, wiggle, numberOfNsForScaffoldGap,
-                              minNumberOfSequencesToSupportAdjacency, makeScaffolds,
-                              minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
-                              ordering, &median);
+        canBreak[i] = buildReferenceTopDown(flower, referenceEventString, permutations, matchingAlgorithm, temperatureFn,
+                                            theta, phi, maxWalkForCalculatingZ, ignoreUnalignedGaps, wiggle,
+                                            numberOfNsForScaffoldGap, minNumberOfSequencesToSupportAdjacency, makeScaffolds,
+                                            minimumNestedBasesToBreakAdjacency, maximumChainBasesToBreakAdjacency,
+                                            ordering, &median, knownCanBreak);
         cactusDisk_popNameInterval(cactusDisk);
     }
+    if (knownCanBreak != NULL) {
+        for (int64_t i = 0; i < flowerNumber; i++) {
+            stHash_insert(knownCanBreak, stList_get(flowers, i), canBreak[i] ? &canBreakYes : &canBreakNo);
+        }
+    }
+    free(canBreak);
     free(nameOffsets);
 }

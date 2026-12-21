@@ -155,7 +155,7 @@ def main(toil_mode=False):
         # no good reason this isn't supported in toil_mode, just time to implement
         parser.add_argument("--includeRoot", action='store_true', help="Root node's sequence is set from input: --includeRoot will be specified for its align and blast jobs")
     
-    parser.add_argument("--gpu", nargs='?', const='all', default=None, help="toggle on GPU-enabled lastz, and specify number of GPUs (all available if no value provided)")
+    parser.add_argument("--gpu", nargs='?', const='1', default=None, help="toggle on GPU-enabled lastz, and specify the number of GPUs each GPU job is given: 1 if no value is provided, or all the machine has with 'all' (single machine only)")
     parser.add_argument('--lastzCores', type=int, help='number of CPUs for GPU-enabled lastz')
     parser.add_argument("--fastga", action="store_true",
                         help="[EXPERIMENTAL] use FastGA instead of lastz")    

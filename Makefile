@@ -64,8 +64,10 @@ static:
 	KT_OPTIONS="--without-lua --enable-static --disable-shared" \
 	${MAKE} all
 
+# mash and hspZ are not static: mash as its release binary is not, and hspZ as no CUDA program can be (it is linked
+# to the NVIDIA driver's libcuda.so.1, and so to the C library)
 check-static: static
-	if [ $(shell ls bin/* | grep -v mash | xargs ldd 2>& 1 | grep "not a dynamic" | wc -l) = $(shell ls bin/* | grep -v mash | wc -l) ] ; then\
+	if [ $(shell ls bin/* | grep -v -e mash -e hspZ | xargs ldd 2>& 1 | grep "not a dynamic" | wc -l) = $(shell ls bin/* | grep -v -e mash -e hspZ | wc -l) ] ; then\
 		echo "ldd verified that all files in bin/ are static";\
 	else\
 		echo "ldd found dynamic linked binary in bin/";\
@@ -103,6 +105,7 @@ testModules = \
     hal/cactus_validateTest.py \
     maf/cactus_phastTest.py \
     paf/pafTest.py \
+    paf/cactus_hspzTest.py \
     preprocessor/cactus_preprocessorTest.py \
     preprocessor/checkPreprocessedSequenceTest.py \
     preprocessor/lastzRepeatMasking/cactus_lastzRepeatMaskTest.py \

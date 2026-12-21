@@ -987,6 +987,36 @@ def write_per_contig_stats(result, contig_path, chrom_path):
                                in_bp, in_frags))
 
 
+# compute_exclusions_job's memory, from what it holds at once: the input contig table whole, and one
+# chromosome's coverage from every phase.  Python takes 4.6 bytes per byte of coverage TSV, read and
+# merged, and 105 per byte of the gzipped contig table, measured on tables shaped like 2,000
+# haplotypes' (1 million rows of each).  the multiples leave 1.7x and 1.9x of that, the latter
+# for real contig names compressing better than those did, and the fixed part is the interpreter
+# and the report's own tallies.  the job used 50 MB at most in the 213 of them run on our cluster
+# since 2026-11-01.  it used to be 16x the largest vg, which asked for 1.3 TB on a 2,000-haplotype
+# chr20 alone, but the coverage holds a row per surviving path fragment, not per byte of graph
+EXCLUSIONS_FIXED_MEMORY = 2 * 2**30
+EXCLUSIONS_MEMORY_PER_COVERAGE_BYTE = 8
+EXCLUSIONS_MEMORY_PER_BASELINE_GZ_BYTE = 200
+
+
+def compute_exclusions_sizing_job(job, config, options, phase_coverage, baseline_id, split_log_id,
+                                  refgap_ids, chrom_names, max_mem, disk, walltime):
+    """ run compute_exclusions_job with the memory its tables call for, which can only be known now
+    that they exist.  returns what it does """
+    chrom_bytes = [0] * len(chrom_names)
+    for results in phase_coverage.values():
+        for i, (file_id, _keys, _frags, _orphans) in enumerate(results):
+            chrom_bytes[i] += file_id.size
+    memory = EXCLUSIONS_FIXED_MEMORY + EXCLUSIONS_MEMORY_PER_COVERAGE_BYTE * max(chrom_bytes, default=0)
+    if baseline_id:
+        memory += EXCLUSIONS_MEMORY_PER_BASELINE_GZ_BYTE * baseline_id.size
+    return job.addChildJobFn(compute_exclusions_job, config, options, phase_coverage, baseline_id,
+                             split_log_id, refgap_ids, chrom_names,
+                             memory=cactus_clamp_memory(min(memory, max_mem)),
+                             disk=disk, walltime=walltime).rv()
+
+
 def compute_exclusions_job(job, config, options, phase_coverage, baseline_id, split_log_id,
                            refgap_ids, chrom_names):
     """ join every phase's coverage against the baseline and write the report.

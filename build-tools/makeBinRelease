@@ -176,6 +176,25 @@ build-tools/downloadPangenomeTools 1
 # download tools for working with MAF
 build-tools/downloadMafTools 1
 
+# hspZ, the default GPU aligner, so that cactus --gpu runs from this release, without Docker.  It cannot be static,
+# as no CUDA program can be: it is linked to the NVIDIA driver's libcuda.so.1, and so to the C library, which is why
+# it comes after make check-static (which leaves it out too).  So it is built in AlmaLinux 8, whose C library, glibc
+# 2.28, is then the oldest it runs with: RHEL 8, Debian 10, Ubuntu 20.04 and later.  build-tools/downloadGpuTools
+# builds it, as for the GPU-enabled Docker image, in a container that has what it needs from the system, as whoever
+# runs this script, so that what it leaves is theirs.  It puts hspZ's license in lib/hspZ/, which goes in the release
+hspzBuilder=cactus-hspz-builder:almalinux8
+docker build -q -t ${hspzBuilder} - <<'EOF'
+FROM almalinux:8
+RUN dnf -q -y install gcc gcc-c++ make git curl python3 xz pkgconf-pkg-config binutils clang clang-devel libffi-devel && dnf clean all
+EOF
+docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $(pwd):$(pwd) -w $(pwd) ${hspzBuilder} build-tools/downloadGpuTools hspz
+# the newest C library it needs is no newer than AlmaLinux 8's
+hspzGlibc=$(objdump -T bin/hspZ | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+test "$(printf '%s\nGLIBC_2.28\n' ${hspzGlibc} | sort -V | tail -1)" = GLIBC_2.28
+# downloadGpuTools gets faToTwoBit too, which cactus-hspz needs; this release leaves it for the user to download,
+# with the other UCSC tools (BIN-INSTALL.md)
+rm -f bin/faToTwoBit
+
 binPackageDir=cactus-bin-${REL_TAG}
 rm -rf ${binPackageDir}
 mkdir ${binPackageDir}
@@ -192,6 +211,12 @@ cp -r submodules/pgrealign/pyproject.toml submodules/pgrealign/README.md submodu
 # todo: probably a better way
 mkdir -p ${binPackageDir}/lib
 rsync -avm --include='*.py' -f 'hide,! */' ./submodules/hal ${binPackageDir}/lib
+# hspZ is under the GPL (version 3), so its license, and where the source it was built from is, go with its binary,
+# as in the GPU-enabled Docker image
+cp -r lib/hspZ ${binPackageDir}/lib/
+test -x ${binPackageDir}/bin/hspZ
+test -f ${binPackageDir}/lib/hspZ/LICENSE
+test -f ${binPackageDir}/lib/hspZ/SOURCE
 # need .git dir for pip install -U ., but don't need everything
 cp -r .git ${binPackageDir}
 rm -rf ${binPackageDir}/.git/modules
