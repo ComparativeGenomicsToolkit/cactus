@@ -3539,6 +3539,70 @@ PANSN_TO_LOCUS_AWK = (r'/^>/ {n = split(substr($0, 2), a, "#"); '
                       r'locus = (n >= 3 ? a[3] : (n == 2 ? a[2] : a[1])); '
                       r'sub(/\[[0-9]+-[0-9]+\]$/, "", locus); print ">" locus; next} {print}')
 
+# the piece of a contig a path is: a vg graph names it with a subrange, [START-END], and a GBZ names a
+# reference path's piece by its offset alone, [START] (the one at offset 0 has neither)
+PATH_PIECE_RE = re.compile(r'^(.*)\[(\d+)(?:-\d+)?\]$')
+
+def path_locus(path_name):
+    """ the locus of a path name, as PANSN_TO_LOCUS_AWK gives it, and the offset of the piece of it the
+    path is """
+    match = PATH_PIECE_RE.match(path_name)
+    base, offset = (match.group(1), int(match.group(2))) if match else (path_name, 0)
+    toks = base.split('#')
+    return toks[min(len(toks), 3) - 1], offset
+
+def reference_fasta(graph_path, vcf_ref, fa_path, bgzip_threads=None, job_memory=None):
+    """ write the contigs of vcf_ref in graph_path (a vg or a GBZ) to fa_path (bgzipped if bgzip_threads
+    is given), named as vg deconstruct -C names them.  a contig that is in pieces is put back together,
+    each piece at its offset and N between them, so that a site's position in the VCF is its position in
+    the FASTA.  only the first reference is never cut: another is in pieces wherever the full phase cut
+    an edge it uses (fullStubbify, --delEdgeFilter), and in the clip graph also wherever clipping took
+    some of it out """
+    bgzip_cmd = [['bgzip', '--threads', str(bgzip_threads)]] if bgzip_threads else []
+    offsets = {}
+    for path_name in cactus_call(parameters=['vg', 'paths', '-x', graph_path, '-L', '-S', vcf_ref],
+                                 check_output=True, job_memory=job_memory).split('\n'):
+        if path_name.strip():
+            locus, offset = path_locus(path_name.strip())
+            offsets.setdefault(locus, []).append(offset)
+    in_pieces = set(locus for locus, locus_offsets in offsets.items() if locus_offsets != [0])
+    if not in_pieces:
+        cactus_call(parameters=[['vg', 'paths', '-x', graph_path, '-S', vcf_ref, '-F'],
+                                ['awk', PANSN_TO_LOCUS_AWK]] + bgzip_cmd,
+                    outfile=fa_path, job_memory=job_memory)
+        return
+    RealtimeLogger.info('Putting {} contig(s) of {} back together from the pieces {} has them in: {}'.format(
+        len(in_pieces), vcf_ref, os.path.basename(graph_path), ', '.join(sorted(in_pieces)[:10])))
+    pieces_path = fa_path + '.pieces'
+    cactus_call(parameters=['vg', 'paths', '-x', graph_path, '-S', vcf_ref, '-F'], outfile=pieces_path,
+                job_memory=job_memory)
+    # the contigs that are whole go straight through, the pieces of the others wait for the end
+    pieces = {}
+    plain_path = fa_path + '.plain' if bgzip_cmd else fa_path
+    with open(pieces_path, 'r') as pieces_file, open(plain_path, 'w') as fa_file:
+        locus = None
+        for line in pieces_file:
+            if line.startswith('>'):
+                locus, offset = path_locus(line[1:].split()[0])
+                if locus in in_pieces:
+                    pieces.setdefault(locus, []).append((offset, []))
+                else:
+                    fa_file.write('>{}\n'.format(locus))
+            elif locus in in_pieces:
+                pieces[locus][-1][1].append(line.strip())
+            else:
+                fa_file.write(line)
+        for locus, locus_pieces in pieces.items():
+            locus_pieces = [(offset, ''.join(seq_lines)) for offset, seq_lines in locus_pieces]
+            seq = bytearray(b'N' * max(offset + len(piece) for offset, piece in locus_pieces))
+            for offset, piece in locus_pieces:
+                seq[offset:offset + len(piece)] = piece.encode()
+            fa_file.write('>{}\n{}\n'.format(locus, seq.decode()))
+    os.remove(pieces_path)
+    if bgzip_cmd:
+        cactus_call(parameters=bgzip_cmd[0] + ['-c', plain_path], outfile=fa_path)
+        os.remove(plain_path)
+
 def check_fasta_headers(fa_path, vcf_ref):
     """ fail here, before anything expensive, if the headers are not bare contig names
 
@@ -3571,11 +3635,8 @@ def extract_gbz_fasta(job, options, index_dict, tag):
 
     out_dict = {}
     for vcf_ref in options.vcfReference:
-        fa_ref_path = os.path.join(work_dir, vcf_ref + '.fa.gz')            
-        cactus_call(parameters=[['vg', 'paths', '-x', gbz_path, '-S', vcf_ref, '-F'],
-                                ['awk', PANSN_TO_LOCUS_AWK],
-                                ['bgzip', '--threads', str(job.cores)]],
-                    outfile=fa_ref_path)
+        fa_ref_path = os.path.join(work_dir, vcf_ref + '.fa.gz')
+        reference_fasta(gbz_path, vcf_ref, fa_ref_path, bgzip_threads=job.cores, job_memory=job.memory)
         check_fasta_headers(fa_ref_path, vcf_ref)
         out_dict[vcf_ref] = job.fileStore.writeGlobalFile(fa_ref_path)
 
@@ -3601,9 +3662,7 @@ def extract_vg_fasta(job, options, vg_ids, vcf_ref=None, gref_fragments=False):
         if gref_fragments:
             gref_fragments_fasta(vg_path, vcf_ref, chrom_fa_path)
         else:
-            cactus_call(parameters=[['vg', 'paths', '-x', vg_path, '-S', vcf_ref, '-F'],
-                                    ['awk', PANSN_TO_LOCUS_AWK]],
-                        outfile=chrom_fa_path)
+            reference_fasta(vg_path, vcf_ref, chrom_fa_path, job_memory=job.memory)
         chrom_fa_paths.append(chrom_fa_path)
 
     catFiles(chrom_fa_paths, fa_ref_path + '.tmp')
