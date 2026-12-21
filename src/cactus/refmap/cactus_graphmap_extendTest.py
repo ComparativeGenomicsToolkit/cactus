@@ -696,8 +696,11 @@ class TestDelFilterWarnings(unittest.TestCase):
                      'contig JBKABW010000009.1 of NA18967#1 (142,631,419 bp)', 'jump across it at query 2229030-2239856',
                      'query 724828-2229030 of that contig, 1,366,170 matched bases',
                      'delFilterThreshold (777,935) and delFilterMaxRemove (1,000,000)',
-                     'one snarl spanning at least chr9:5097-77819143', 'clipped graph is normally unaffected',
-                     'scaffolding error', 'split it at the junction', 'drops out of the clipped graph']:
+                     'The join stays in the graph', 'one snarl spanning at least chr9:5097-77819143',
+                     'so does the clipped graph unless clipping removes the junction',
+                     'scaffolding error', 'split it at the junction',
+                     'cactus-graphmap-join --delEdgeFilter N, for an N below 77,793,519', 'keeping every base',
+                     'Raising delFilterMaxRemove above 1,366,170', 'drops out of the clipped graph']:
             self.assertIn(text, warning)
         # the support and size thresholds are the config's
         self.assertEqual(len(delfilter_warnings(rows, 10000000, 6, 0.01, 1000000)), 2)

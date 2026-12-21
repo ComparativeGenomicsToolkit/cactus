@@ -2479,17 +2479,20 @@ def delfilter_warnings(rows, min_size, min_support, filter_threshold=None, max_r
             'delFilter left in a {:.2f} Mb ({:,} bp) deletion of {} that only {} input contig{} '
             '(delFilterMinSupport is {}): contig {}{} ({:,} bp), whose mappings jump across it at {}. '
             'Undoing it means removing the mappings of {} of that contig, {:,} matched bases, {}. '
-            'The full (unclipped) graph gets one snarl spanning at least {}; the clipped graph is normally '
-            'unaffected, as clipping cuts the junction. This is usually an assembly or scaffolding error in '
-            'that contig, otherwise a genuine large rearrangement: inspect the contig at {}. To keep the snarl '
-            'out of the full graph, fix the contig in the input: split it at the junction, or drop the '
-            'misplaced piece. Raising delFilterMaxRemove above {:,} also removes the snarl, but leaves {} of '
-            'the contig unaligned, so it drops out of the clipped graph.'.format(
+            'This is usually an assembly or scaffolding error in that contig, otherwise a genuine large '
+            'rearrangement: inspect the contig at {}. The join stays in the graph: the full (unclipped) graph '
+            'gets one snarl spanning at least {}, and so does the clipped graph unless clipping removes the '
+            'junction. To keep the snarl out, fix the contig in the input (split it at the junction, or drop '
+            'the misplaced piece), or give cactus-pangenome or cactus-graphmap-join --delEdgeFilter N, for an N '
+            'below {:,}: that cuts every edge spanning more than N bp of the reference, this join among them, '
+            'in the full graph and so in the clipped one, keeping every base. Raising delFilterMaxRemove above '
+            '{:,} also removes the snarl, but leaves {} of the contig unaligned, so it drops out of the clipped '
+            'graph.'.format(
                 row['size'] / 1e6, row['size'], interval, row['support'],
                 ' asserts' if row['support'] == 1 else 's assert', min_support,
                 contig, ' of {}'.format(genome) if genome else '', row['query_len'], junction,
                 drop, row['drop_matches'], budgets,
-                interval, junction, row['drop_matches'], drop))
+                junction, interval, row['size'], row['drop_matches'], drop))
     return warnings
 
 def read_delfilter_warnings(log_path):
