@@ -2250,8 +2250,9 @@ def pgrealign_options(config, name):
 
 def pgrealign_realign_reserve(packages_size):
     """ the memory of a pgrealign_realign job that is not its regions': realign's own, which holds every
-    package (about 16 times the compressed file, as python objects) and each result as it is made """
-    return max(2**31, 16 * packages_size)
+    package (about 9 times the compressed file, as python objects; extract writes it at gzip level 1,
+    which compresses these packages about 3.2 times) and each result as it is made """
+    return max(2**31, 9 * packages_size)
 
 def pgrealign_realign_budget(memory, reserve):
     """ the GB that the regions pgrealign realign aligns at once may fill (its --max-memory) in a job of
