@@ -459,17 +459,15 @@ condaBinary() {
 }
 
 # The Mac builds of gfaffix, vcfbub and panacus come from bioconda too.  They link only system
-# libraries.  vcfbub is 0.1.2 there, because bioconda has no 0.1.1 for Apple Silicon.  0.1.2 only
-# changes Cargo dependency pins (its src/main.rs and bundled htslib are the same), so it filters
-# exactly like the Linux 0.1.1 static release.
+# libraries.
 if [[ $isMac -eq 1 && "$(uname -m)" == "arm64" ]]
 then
 	 gfaffixMacPkg=osx-arm64/gfaffix-0.2.2-hfc06a8d_0.conda
-	 vcfbubMacPkg=osx-arm64/vcfbub-0.1.2-h56ff5df_1.tar.bz2
+	 vcfbubMacPkg=osx-arm64/vcfbub-0.1.3-hfc06a8d_0.conda
 	 panacusMacPkg=osx-arm64/panacus-0.5.2-h1a4e967_0.conda
 else
 	 gfaffixMacPkg=osx-64/gfaffix-0.2.2-h87b00fb_0.conda
-	 vcfbubMacPkg=osx-64/vcfbub-0.1.2-h489dadc_1.tar.bz2
+	 vcfbubMacPkg=osx-64/vcfbub-0.1.3-h87b00fb_0.conda
 	 panacusMacPkg=osx-64/panacus-0.5.2-h518e4cb_0.conda
 fi
 
@@ -496,7 +494,7 @@ if [[ $isMac -eq 1 ]]
 then
 	 condaBinary https://conda.anaconda.org/bioconda/${vcfbubMacPkg} vcfbub
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/pangenome/vcfbub/releases/download/v0.1.1/vcfbub
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/pangenome/vcfbub/releases/download/v0.1.3/vcfbub
 	 chmod +x vcfbub
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vcfbub | grep so | wc -l) -eq 0 ]]
 	 then
