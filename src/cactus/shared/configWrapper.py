@@ -20,6 +20,12 @@ from toil.lib.accelerators import count_nvidia_gpus
 from toil import physicalMemory
 from toil.statsAndLogging import logger
 
+# The cores of each of hspZ's lastz jobs (cactus-hspz --segmentsIn) when --lastzCores is not given.  A job runs a
+# lastz a core, and each lastz holds a bin of each genome, 8.5 GiB on salamanders: a job of 16 cores asked for 138 GiB,
+# for hours, and waited long for a place on a busy cluster.  Its seeds are dealt out to more jobs of fewer cores
+# instead (<blast hspzBatchSize>), which fit where bigger ones do not, and lose less to a failure
+HSPZ_LASTZ_CORES = 4
+
 class ConfigWrapper:
     defaultOutgroupStrategy = 'none'
     defaultDoSelf = 'false'
@@ -347,7 +353,28 @@ class ConfigWrapper:
             options.lastzMemory = None            
         lastz_cores = options.lastzCores if options.lastzCores else None
 
-        if getOptionalAttrib(findRequiredNode(self.xmlRoot, 'blast'), 'gpu', typeFn=int, default=0) or fastga:
+        blast_node = findRequiredNode(self.xmlRoot, 'blast')
+        gpu = getOptionalAttrib(blast_node, 'gpu', typeFn=int, default=0)
+        # hspZ's jobs take the cores they are given, so without --lastzCores its lastz jobs get HSPZ_LASTZ_CORES, up
+        # to what there is; and hspZ's own job hspzCpu, up to what there is and to --lastzCores if that is given.  The
+        # rules below, for KegAlign and FastGA, still give the cores of the lastz repeat masker, which runs KegAlign
+        # with a GPU
+        hspz_cores = None
+        if gpu and not fastga:
+            from cactus.paf.local_alignment import get_gpu_aligner
+            if get_gpu_aligner(self.xmlRoot) == 'hspz':
+                there = [lastz_cores] if lastz_cores else []
+                max_cores = getattr(options, 'maxCores', None)
+                if max_cores is not None and max_cores < 2**20:
+                    there.append(max_cores)
+                if options.batchSystem.lower() in ['single_machine', 'singlemachine']:
+                    there.append(cactus_cpu_count())
+                if not lastz_cores:
+                    hspz_cores = min([HSPZ_LASTZ_CORES] + there)
+                if 'hspzCpu' in blast_node.attrib:
+                    blast_node.attrib['hspzCpu'] = str(min([int(blast_node.attrib['hspzCpu'])] + there))
+
+        if gpu or fastga:
             if not lastz_cores:
                 # segalign still can't contorl the number of cores it uses (!).  So we give all available on
                 # single machine.
@@ -364,15 +391,15 @@ class ConfigWrapper:
                 else:
                     if fastga:
                         raise RuntimeError('--lastzCores must be used with FastGA on non-singlemachine batch systems')
-                    else:
-                        raise RuntimeError('--lastzCores must be used with --gpu on non-singlemachine batch systems')
+                    elif not hspz_cores:
+                        raise RuntimeError('--lastzCores must be used with --gpu and KegAlign (gpuAligner="kegalign") on non-singlemachine batch systems')
 
         if fastga and lastz_cores > 8:
             logger.warning("You specified --lastzCores {} with --fastga but FastGA should only be used with at most 8 cores so it will probably crash".format(lastz_cores))
             
         # override blast cores and memory if specified
-        if lastz_cores:
-            findRequiredNode(self.xmlRoot, "blast").attrib["cpu"] = str(lastz_cores)
+        if hspz_cores or lastz_cores:
+            findRequiredNode(self.xmlRoot, "blast").attrib["cpu"] = str(hspz_cores or lastz_cores)
         if options.lastzMemory:
             findRequiredNode(self.xmlRoot, "blast").attrib["lastz_memory"] = str(options.lastzMemory)
 

@@ -1122,8 +1122,11 @@ def dockerCommand(tool=None,
     if gpus:
         if 'SLURM_JOB_GPUS' in os.environ:
             # this allows slurm to identify which gpus are free
-            base_docker_call += ['--gpus', '"device={}"'.format(os.environ['SLURM_JOB_GPUS'])]            
-        else:                    
+            base_docker_call += ['--gpus', '"device={}"'.format(os.environ['SLURM_JOB_GPUS'])]
+        elif os.environ.get('CUDA_VISIBLE_DEVICES'):
+            # the GPUs Toil gave the job, on a single machine: "--gpus N" would be the first N, whichever jobs had them
+            base_docker_call += ['--gpus', '"device={}"'.format(os.environ['CUDA_VISIBLE_DEVICES'])]
+        else:
             base_docker_call += ['--gpus', str(gpus)]
     if cpus:
         base_docker_call += ['--cpus', str(cpus)]

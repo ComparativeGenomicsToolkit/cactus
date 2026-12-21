@@ -19,8 +19,9 @@
 # The binary runs wherever the C library is not older than the one it was built with, and needs nothing else
 # but an NVIDIA driver (550 or later) and a GPU of the architecture it is built for or a later one: HSPZ_ARCH,
 # sm_75 by default (Turing: T4, RTX 20xx).  Dockerfile.kegalign builds the hspZ of the Docker image with this
-# script.  hspZ's license (the GPL, version 3) and a note of the source it was built from go into lib/hspZ/, for
-# whoever passes the binary on, as the Docker image does.
+# script, and build-tools/makeBinRelease that of the binary release, in AlmaLinux 8 so that it runs with glibc
+# 2.28.  hspZ's license (the GPL, version 3) and a note of the source it was built from go into lib/hspZ/, for
+# whoever passes the binary on, as the Docker image and the binary release do.
 #
 # KegAlign (build-tools/KegAlign.commit) is built as Dockerfile.kegalign builds it: in the conda environment
 # that its own script sets up (downloaded), with the CUDA compiler of an installed CUDA toolkit: nvcc, in the
