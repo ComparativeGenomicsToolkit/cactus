@@ -629,7 +629,7 @@ def graphmap_join_options(parser):
     parser.add_argument("--hdf5Codec", choices=["deflate", "lz4", "zstd", "none"], default=None,
                         help="HDF5 compression codec for HAL output (overrides config XML, default=deflate)")
 
-    parser.add_argument("--delEdgeFilter", type=int, default=None, help = "Cut edges that span more than Nbp on the first reference genome (vg clip -D), such as the join a misassembled contig makes between two distant parts of a chromosome. Applied when making the full graph, and removes no sequence: each path that used a cut edge is split there. The clip and filter graphs are made from the full graph, so they lack those edges too. 0 disables. [default from config: delEdgeFilter in <graphmap_join>, 0]")
+    parser.add_argument("--delEdgeFilter", type=int, default=None, help = "Cut long joins on the first reference genome (vg clip -D): where a path steps between two places N bp or more apart on it, such as the join a misassembled contig makes between two distant parts of a chromosome. By default, only joins that a single haplotype makes are cut, and only those with 500 kb or more of their span under no join that 3 or more make. Applied when making the full graph, and removes no sequence: one edge is cut per join, and each path that used it is split there. No reference's path is split. The clip and filter graphs are made from the full graph, so they lack those edges too. 0 disables. [default from config: delEdgeFilter in <graphmap_join>, 0]")
 
     parser.add_argument("--gref", nargs='?', const='full', default=None, choices=['full', 'clip', 'filter'],
                         help="[EXPERIMENTAL] Add graph reference (gref) paths, which vg paths -u makes to cover the "
@@ -2117,9 +2117,13 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     if phase == 'full':
         cmd.append(['vg', 'ids', '-s', '-'])
 
-    # Deletion-edge filter (--delEdgeFilter, <graphmap_join delEdgeFilter>, off by default): cut every edge
-    # that spans more than delEdgeFilter bp of the first reference, such as the join a misassembled contig
-    # makes between two distant parts of a chromosome, which otherwise makes one snarl as big as that span.
+    # Deletion-edge filter (--delEdgeFilter, <graphmap_join delEdgeFilter>, off by default): vg clip -D finds
+    # the joins, where a path steps between two anchors delEdgeFilter bp or more apart on the first
+    # reference, such as the join a misassembled contig makes between two distant parts of a chromosome,
+    # which otherwise makes one snarl as big as that span.  It cuts those its support rule picks (by
+    # default, joins that a single haplotype makes, with 500 kb or more of their span under no join that
+    # 3 or more make), one edge each, and repeats on the cut graph until it picks none.  It never cuts an
+    # edge a reference path walks, and --protect-prefix keeps the other references' paths whole too.
     # It runs here, in the full phase, without -m and with no -d 1 after it, so it removes no sequence: a
     # path that used a cut edge is split there into pieces named as subranges, and the exclusion report
     # merges pieces that abut, so it counts nothing as lost.  (A piece of graph that only cut edges joined
@@ -2127,24 +2131,22 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     # graph, so its graphs lack the cut edges too, and its -sS and final -d 1 take off what a cut left
     # dangling or on its own.  It used to run in the clip phase, after -sS and with -m minFilterFragment,
     # and the -s after it kept every reference's nodes.  So the clip graph now keeps the pieces next to a
-    # cut that are shorter than minFilterFragment, but loses another reference's sequence that a cut left
-    # dangling, as -sS only keeps the first's, and -D can pick other edges around a junction in the full
-    # graph than in the clipped one.  -D is not run again in the clip phase: clipping only removes nodes
-    # and edges, which can only shrink the spans -D measures.
+    # cut that are shorter than minFilterFragment, and -D can pick other edges around a junction in the
+    # full graph than in the clipped one.  -D is not run again in the clip phase, though clipping can
+    # remove joins that supported one it left, so a second run could pick more.
     # It goes after -Sk, which cuts the edges off the outer sides of the reference ends: otherwise sequence
     # joined to the outside of an end looks like it spans to the end of the chromosome, and -D can cut an
     # ordinary insertion's edge instead.  And after vg ids -s, so that the nodes keep the ids they have
     # without it: sorting the graph with the edges cut would number them differently
     del_edge_filter = getOptionalAttrib(join_xml_node, "delEdgeFilter", typeFn=int, default=0)
     if phase == 'full' and options.reference and del_edge_filter > 0:
-        # the default context also applies to configs from before clipContext existed (and to 0): without
-        # -c, vg clip searches as many steps as the -D length, which is far too slow on a whole chromosome
-        clip_context = getOptionalAttrib(join_xml_node, "clipContext", typeFn=int, default=1000)
-        if clip_context <= 0:
-            clip_context = 1000
-        cmd.append(['vg', 'clip', '-', '-D', str(del_edge_filter), '-P', options.reference[0],
-                    '-c', str(clip_context)])
-        
+        # a reference here is a vg sample, and its paths are SAMPLE#HAP#CONTIG: the '#' keeps a sample whose
+        # name only begins with a reference's (GRCh38x for GRCh38) from being protected with it
+        protect_opts = []
+        for ref in options.reference[1:]:
+            protect_opts += ['--protect-prefix', ref + '#']
+        cmd.append(['vg', 'clip', '-', '-D', str(del_edge_filter), '-P', options.reference[0]] + protect_opts)
+
     clip_stderr = cactus_call(parameters=cmd, outfile=clipped_path, job_memory=job.memory,
                               returnStdErr=True)
 

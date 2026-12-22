@@ -2484,8 +2484,9 @@ def delfilter_warnings(rows, min_size, min_support, filter_threshold=None, max_r
             'gets one snarl spanning at least {}, and so does the clipped graph unless clipping removes the '
             'junction. To keep the snarl out, fix the contig in the input (split it at the junction, or drop '
             'the misplaced piece), or give cactus-pangenome or cactus-graphmap-join --delEdgeFilter N, for an N '
-            'below {:,}: that cuts every edge spanning more than N bp of the reference, this join among them, '
-            'in the full graph and so in the clipped one, keeping every base. Raising delFilterMaxRemove above '
+            'below {:,}: that cuts the joins of N bp or more of the reference that a single haplotype makes (by '
+            'default), as a misjoin in one contig is, in the full graph and so in the clipped one, '
+            'keeping every base. Raising delFilterMaxRemove above '
             '{:,} also removes the snarl, but leaves {} of the contig unaligned, so it drops out of the clipped '
             'graph.'.format(
                 row['size'] / 1e6, row['size'], interval, row['support'],
