@@ -284,8 +284,11 @@ def graph_map(options):
 
         export_graphmap_output(options, config_node, input_map, output_dict, toil)
 
-def export_graphmap_output(options, config_node, input_map, output_dict, toil):
+def export_graphmap_output(options, config_node, input_map, output_dict, toil, warning_url=None):
+    """ warning_url: where the deletion filter's warnings go, if it has any (export_delfilter_warnings()).
+    By default, beside the PAF, or in the --batch directory """
     graph_event = getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName", default="_MINIGRAPH_")
+    filter_log_ids = []
     if options.batch:
         chrom_file_path = os.path.join(options.outputPAF, 'chromfile.gm.txt')
         if chrom_file_path.startswith('s3://'):
@@ -313,6 +316,7 @@ def export_graphmap_output(options, config_node, input_map, output_dict, toil):
         if paf_was_filtered:
             toil.exportFile(unfiltered_paf_id, makeURL(paf_path + ".unfiltered.gz"))
             toil.exportFile(paf_filter_log, makeURL(paf_path + ".filter.log"))
+        filter_log_ids.append(paf_filter_log)
         if junctions_id:
             toil.exportFile(junctions_id, makeURL(paf_path + ".junctions.tsv"))
         if separate_log_id:
@@ -345,6 +349,11 @@ def export_graphmap_output(options, config_node, input_map, output_dict, toil):
         chromfile.close()
         if chrom_file_path.startswith('s3://'):
             write_s3(chrom_file_temp_path, chrom_file_path)
+
+    if warning_url is None:
+        warning_url = os.path.join(options.outputPAF, 'delFilter.WARNING') if options.batch else \
+            options.outputPAF + '.delFilter.WARNING'
+    export_delfilter_warnings(toil, filter_log_ids, warning_url)
 
 def minigraph_batch_workflow(job, options, config, input_dict, graph_event, sanitize, pansn_gfa_input=True, in_gaf_id=None,
                              scores_id_map=None):
@@ -2409,8 +2418,132 @@ def filter_paf_end_pins(job, paf_id, paf_size, config, reference, seq_id_map):
                                                             END_PIN_SCAN_SECS_PER_GB * seq_size) / 1e9,
                                                       io_bytes=2 * paf_size + seq_size)).rv()
 
+# filter-paf-deletions reports every implied deletion it leaves in the PAF on stderr, whatever -v says: a
+# line of this prefix, then these columns, tab-separated (its help says what they are).  A build older than
+# that prints none, and then there is simply nothing to warn about
+DELFILTER_LEFT_IN_PREFIX = '[filter-paf-deletions] deletion left in'
+DELFILTER_LEFT_IN_COLUMNS = ['query', 'query_len', 'junction_start', 'junction_end', 'drop_start', 'drop_end',
+                             'drop_matches', 'ref_path', 'ref_start', 'ref_end', 'size', 'support']
+# filter_paf_deletions() writes its warnings at the head of its log, a line each behind this, for
+# export_delfilter_warnings() to collect
+DELFILTER_WARNING_PREFIX = '[cactus-graphmap] WARNING: '
+
+def parse_delfilter_left_in(lines):
+    """ the deletions filter-paf-deletions left in its PAF, from the lines of its stderr: a dict each, keyed
+    by DELFILTER_LEFT_IN_COLUMNS, the numbers as ints.  Everything else on stderr is ignored """
+    rows = []
+    for line in lines:
+        toks = line.rstrip('\n').split('\t')
+        if toks[0] != DELFILTER_LEFT_IN_PREFIX or len(toks) < 1 + len(DELFILTER_LEFT_IN_COLUMNS):
+            continue
+        row = dict(zip(DELFILTER_LEFT_IN_COLUMNS, toks[1:]))
+        try:
+            for col in DELFILTER_LEFT_IN_COLUMNS:
+                if col not in ('query', 'ref_path'):
+                    row[col] = int(row[col])
+        except ValueError:
+            # a warning is not worth failing the run over
+            continue
+        rows.append(row)
+    return rows
+
+def _genome_and_contig(name):
+    """ ('NA18967#1', 'JBKABW010000009.1') for the id=NA18967#1|JBKABW010000009.1 cactus-graphmap names
+    sequences with, (None, name) for anything else """
+    if name.startswith('id=') and '|' in name:
+        genome, contig = name[3:].split('|', 1)
+        return genome, contig
+    return None, name
+
+def delfilter_warnings(rows, min_size, min_support, filter_threshold=None, max_remove=None):
+    """ a warning for each deletion of rows (parse_delfilter_left_in()) of min_size bp or more that fewer
+    than min_support contigs assert, one line of text each.  filter_threshold and max_remove are the -m and -M
+    filter-paf-deletions ran with (None where it was not given them), for the budgets the warning quotes """
+    warnings = []
+    for row in rows:
+        if row['size'] < min_size or row['support'] >= min_support:
+            continue
+        genome, contig = _genome_and_contig(row['query'])
+        ref_genome, ref_contig = _genome_and_contig(row['ref_path'])
+        interval = '{}:{}-{}{}'.format(ref_contig, row['ref_start'], row['ref_end'],
+                                       ' ({})'.format(ref_genome) if ref_genome else '')
+        junction = 'query {}-{}'.format(row['junction_start'], row['junction_end'])
+        drop = 'query {}-{}'.format(row['drop_start'], row['drop_end'])
+        # -m is a fraction of the deletion's size, 1 unless given
+        ratio_budget = int((filter_threshold if filter_threshold else 1.0) * row['size'])
+        if max_remove is not None and max_remove >= 0:
+            budgets = 'more than delFilterThreshold ({:,}) and delFilterMaxRemove ({:,}) allow'.format(ratio_budget, max_remove)
+        else:
+            budgets = 'more than delFilterThreshold ({:,}) allows, and delFilterMaxRemove is off'.format(ratio_budget)
+        warnings.append(
+            'delFilter left in a {:.2f} Mb ({:,} bp) deletion of {} that only {} input contig{} '
+            '(delFilterMinSupport is {}): contig {}{} ({:,} bp), whose mappings jump across it at {}. '
+            'Undoing it means removing the mappings of {} of that contig, {:,} matched bases, {}. '
+            'This is usually an assembly or scaffolding error in that contig, otherwise a genuine large '
+            'rearrangement: inspect the contig at {}. The join stays in the graph: the full (unclipped) graph '
+            'gets one snarl spanning at least {}, and so does the clipped graph unless clipping removes the '
+            'junction. To keep the snarl out, fix the contig in the input (split it at the junction, or drop '
+            'the misplaced piece), or give cactus-pangenome or cactus-graphmap-join --delEdgeFilter N, for an N '
+            'below {:,}: that cuts the joins of N bp or more of the reference that a single haplotype makes (by '
+            'default), as a misjoin in one contig is, in the full graph and so in the clipped one, '
+            'keeping every base. Raising delFilterMaxRemove above '
+            '{:,} also removes the snarl, but leaves {} of the contig unaligned, so it drops out of the clipped '
+            'graph.'.format(
+                row['size'] / 1e6, row['size'], interval, row['support'],
+                ' asserts' if row['support'] == 1 else 's assert', min_support,
+                contig, ' of {}'.format(genome) if genome else '', row['query_len'], junction,
+                drop, row['drop_matches'], budgets,
+                junction, interval, row['size'], row['drop_matches'], drop))
+    return warnings
+
+def read_delfilter_warnings(log_path):
+    """ the warnings filter_paf_deletions() wrote at the head of its log """
+    warnings = []
+    with open(log_path, 'r') as log_file:
+        for line in log_file:
+            if not line.startswith(DELFILTER_WARNING_PREFIX):
+                break
+            warnings.append(line[len(DELFILTER_WARNING_PREFIX):].rstrip('\n'))
+    return warnings
+
+def export_delfilter_warnings(toil, filter_log_ids, warning_url):
+    """ gather the warnings at the head of filter_paf_deletions()'s logs (filter_log_ids: None for a PAF it
+    did not run on) into one file at warning_url, written only if there are any, and return them.  toil is
+    the Toil object (the cactus-graphmap leader) or a job's file store (cactus-pangenome) """
+    in_job = hasattr(toil, 'readGlobalFile')
+    warnings = []
+    for log_id in filter_log_ids:
+        if not log_id:
+            continue
+        if in_job:
+            warnings += read_delfilter_warnings(toil.readGlobalFile(log_id))
+        else:
+            log_path = getTempFile()
+            toil.exportFile(log_id, makeURL(log_path))
+            warnings += read_delfilter_warnings(log_path)
+            os.remove(log_path)
+    if not warnings:
+        return warnings
+    warning_path = toil.getLocalTempFile() if in_job else getTempFile()
+    with open(warning_path, 'w') as warning_file:
+        warning_file.write('cactus-graphmap finished, but its deletion filter (<graphmap delFilter>) left in the '
+                           'implied deletion(s) below. Each is at least delFilter bp, yet fewer than '
+                           'delFilterMinSupport input contigs assert it, so it is more likely an error in the one '
+                           'contig than a real deletion. Nothing failed. The *.paf.filter.log files have the detail.\n\n')
+        for warning in warnings:
+            warning_file.write('* ' + warning + '\n\n')
+    if in_job:
+        toil.exportFile(toil.writeGlobalFile(warning_path), makeURL(warning_url))
+        RealtimeLogger.warning('{} large deletion(s) left in the mappings, written to {}'.format(len(warnings), warning_url))
+    else:
+        toil.exportFile(toil.importFile(makeURL(warning_path)), makeURL(warning_url))
+        os.remove(warning_path)
+        logger.warning('{} large deletion(s) left in the mappings, written to {}'.format(len(warnings), warning_url))
+    return warnings
+
 def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, filter_query_size_threshold, max_remove=None, min_support=None):
-    """ run filter-paf-deletions on a paf to break out giant-snarl-making edges """
+    """ run filter-paf-deletions on a paf to break out giant-snarl-making edges.  The deletions it has to
+    leave in that delfilter_warnings() picks out are logged, and written at the head of the log """
     work_dir = job.fileStore.getLocalTempDir()
     paf_path = os.path.join(work_dir, 'mg.paf')
     gfa_path = os.path.join(work_dir, 'mg.gfa')
@@ -2438,9 +2571,17 @@ def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, fi
         if min_support is not None:
             filter_paf_cmd += ['-S', str(min_support)]
     filter_stdout, filter_stderr = cactus_call(parameters=filter_paf_cmd, check_output=True, returnStdErr=True, job_memory=job.memory)
+    filter_stderr = filter_stderr or ''
+    # the big deletions it had to leave in, said out loud: here, and at the head of the log, where the
+    # export finds them for the file it writes (export_delfilter_warnings)
+    warnings = delfilter_warnings(parse_delfilter_left_in(filter_stderr.splitlines()), max_deletion,
+                                  min_support if min_support is not None else 2, filter_threshold, max_remove)
+    for warning in warnings:
+        RealtimeLogger.warning(warning)
     with open(filter_log_path, 'w') as filter_log_file:
-        for line in filter_stderr:
-            filter_log_file.write(line)            
+        for warning in warnings:
+            filter_log_file.write(DELFILTER_WARNING_PREFIX + warning + '\n')
+        filter_log_file.write(filter_stderr)
     with open(filter_paf_path, 'w') as filter_paf_file:
         for line in filter_stdout:
             filter_paf_file.write(line)

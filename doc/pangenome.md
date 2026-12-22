@@ -334,8 +334,8 @@ The individual parts of the pipeline can be run independently using the followin
 `cactus-pangenome` (options also available in `cactus-graphmap-join`) normalizes, clips and filters the graph in addition to producing some useful indexes.  It can produce up to three graphs (now in a single invocation) in addition to the direct minigraph output, and a variety of indexes for any combination of them. The different graphs can be distinguished by their filenames.  Suppose the tool as run with `--outName yeast`, then you may have these files in the output:
 
 * `yeast.sv.gfa.gz`: This graph is output by `minigraph`, then zipped by `rgfa-zip` unless `zipAlleles="0"` (see [above](#zipping-alleles-onto-the-reference-zipalleles); the graph as `minigraph` built it is beside it as `yeast.sv.unzipped.gfa.gz`).  It contains SVs only, and doesn't have embedded paths for the input sequences.
-* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. A few edges are cut at the ends of the (first) reference's paths so that each ends in a tip, as `--haplo full` needs, which splits the haplotypes that crossed them (toggled by `fullStubbify` in `<graphmap_join>`). It and its indexes will have `.full` in their filenames. 
-* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed, along with up to 50kb of the tangled fringe around each (`--clipFlank`), as are edges that span more than 10Mb of the reference (`--delEdgeFilter`). "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
+* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. A few edges are cut at the ends of the (first) reference's paths so that each ends in a tip, as `--haplo full` needs, which splits the haplotypes that crossed them (toggled by `fullStubbify` in `<graphmap_join>`). With `--delEdgeFilter N`, long joins are cut too (`vg clip -D`): places where a path steps between two points `N` bp or more apart on the (first) reference, if only one haplotype makes them and 500 kb or more of their span is under no join that 3 or more make (vg's defaults). One edge is cut per join, again splitting the paths that used it without removing any sequence, and no path of any `--reference` is split: a contig misassembled across two distant parts of a chromosome otherwise makes one snarl the size of that span, here and in the graphs clipped from this one unless clipping removes the junction. It is off by default, as a large real rearrangement that few haplotypes carry loses its junction edge the same way, and the clip graph also drops any sequence a cut leaves dangling, as it does other stubs; `--delEdgeFilter 10000000` matches the mapping step's `delFilter`, and `--delEdgeFilter 1000000` is the value tested on HPRC-scale CHM13 graphs, where it took the top-level snarls of 1 Mb or more from 66 to 53, and their summed span from 493 to 339 Mb. It and its indexes will have `.full` in their filenames. 
+* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed, along with up to 50kb of the tangled fringe around each (`--clipFlank`). "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
 * `yeast.d2.gfa.gz`: This `filter` graph is made by removing nodes covered by fewer than 2 haplotypes (this value can be changed using the `--filter` option) from the `clip` graph. **Note** in newer versions of vg, you can usually get away without allele frequency filtering by way of haplotype sampling (using the `--haplo` option (without `--giraffe`)) to make an index for this). 
 
 The `clip` graph is a subgraph of the `full` graph and the `filter` graph is a subgraph of the `clip` graph. Put another way, any node in the `filter` graph exists with the exact same ID and sequence in the `clip` graph, etc. 
@@ -605,10 +605,11 @@ Further reading:
 #### Statistics and Clipping Reports
 
 Every run writes a `<outName>.stats/` directory describing what went into the graph and what did
-not, plus two files at the top level:
+not, plus these files at the top level:
 
 ```
 <outName>.WARNING                    only exists if something looks wrong -- see below
+<outName>.delFilter.WARNING          only exists if a big deletion was left in the mappings -- see below
 <outName>.input-contig-sizes.tsv.gz  input contig lengths, as cactus saw them
 <outName>.stats/
     clipped-by-genome.tsv               one row per input genome and reason
@@ -665,8 +666,9 @@ chrI        SK1     1        228861    228861   1           214802   1          
 
 `_frags` is how many contiguous pieces the sequence is broken into in that graph, so the example
 above shows clipping removing 14,059 bp while leaving one piece, then the frequency filter removing
-another 23,057 and shattering it into 869. A `ref_chrom` of `_NONE_` means the contig reached no
-chromosome graph at all.
+another 23,057 and shattering it into 869. Paths that abut, as where only an edge was cut (by
+`fullStubbify`, `--delEdgeFilter` or `clipInversionMin`), make one piece, and lose no sequence.
+A `ref_chrom` of `_NONE_` means the contig reached no chromosome graph at all.
 
 `clipped-by-input-contig.tsv.gz` is the same thing one level down, one row per input contig. It is
 most useful for fragmented assemblies, where a genome contributes many contigs to one reference
@@ -717,6 +719,19 @@ It deliberately stays quiet on losses that are uniform across the panel, since t
 run was configured rather than a problem: dropping whole chromosomes with `--refContigs` and removing
 rare alleles with `--filter` both do that. Each note is a heuristic, so check it against your data --
 a genuinely rearranged assembly will trip the first one, correctly.
+
+##### `<outName>.delFilter.WARNING`
+
+Written by the mapping step when its deletion filter (`delFilter` in `<graphmap>`) leaves in an
+implied deletion of at least `delFilter` bp that fewer than `delFilterMinSupport` input contigs
+assert. It is usually a misjoin in that one contig, and the join stays in the graph: one snarl
+spanning the whole interval in the full graph, and in the clipped graph unless clipping removes the
+junction. `--delEdgeFilter N` (on `cactus-pangenome` or `cactus-graphmap-join`) cuts such joins of
+`N` bp or more that a single haplotype makes (by default) in the full graph, keeping every
+base, and so in the graphs clipped from it. Each note names the contig, the query position to
+inspect, the reference interval, and what to do. The same notes are
+in the log, and `cactus-graphmap` run on its own writes them beside its PAF, as
+`<PAF>.delFilter.WARNING` (`delFilter.WARNING` in its output directory with `--batch`).
 
 ##### Running `cactus-graphmap-join` on its own
 
