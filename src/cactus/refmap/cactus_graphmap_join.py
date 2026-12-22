@@ -600,7 +600,7 @@ def graphmap_join_options(parser):
                         "still written, with clustered copies of the raw and vcfbub ones (including "
                         "--gref's, but not --vcfwave's) beside them, named with an L<NN> tag where NN "
                         "is the value times 100 (e.g. 0.95 -> .L95.vcf.gz)")
-    parser.add_argument("--snarlStats", nargs='*', help = "Write a list of snarl statistics for the graph type(s). Valid types are 'full', 'clip' and 'filter'. If no type specified, 'clip' will be used ('full' used if clipping disabled). Multipe types can be provided separated by space")
+    parser.add_argument("--snarlStats", action="store_true", help = "Write a table of snarl statistics (vg stats -R) for every graph type that is output. A type is output when any output option (--gfa, --gbz, --vcf, --giraffe, --chrom-vg, --odgi etc.) is applied to it, so for example \"--gbz full clip --snarlStats\" writes one table for the full graph and one for the clip graph")
     parser.add_argument("--panacus", nargs='*', default=None, help = "Run panacus (pangenome coverage/growth statistics with a native interactive-HTML plot) on the GFA of the given graph type(s). Valid types are 'full', 'clip' and 'filter'. If no type specified, 'clip' will be used ('full' used if clipping disabled). Multiple types can be provided separated by space. Please cite panacus (https://github.com/codialab/panacus) if you use these outputs")
 
     parser.add_argument("--giraffe", nargs='*', default=None, help = "Generate Giraffe (.dist, .shortread.withzip.min, .shortread.zipcodes) indexes for the given graph type(s). Valid types are 'full', 'clip' and 'filter'. If not type specified, 'filter' will be used (will fall back to 'clip' than full if filtering, clipping disabled, respectively). Multiple types can be provided seperated by a space. NOTE: do not use this option if you want to use haplotype sampling. Use --haplo instead.")
@@ -937,17 +937,6 @@ def graphmap_join_validate_options(options):
     else:
         options.vcfwave = []
 
-    if options.snarlStats == []:
-        options.snarlStats = ['clip'] if options.clip else ['full']
-    options.snarlStats = list(set(options.snarlStats)) if options.snarlStats else []    
-    for snarl_stats in options.snarlStats:
-        if snarl_stats not in ['clip', 'filter', 'full']:
-            raise RuntimeError('Unrecognized value for --snarlStats: {}. Must be one of {{clip, filter, full}}'.format(snarl_stats))
-        if snarl_stats == 'clip' and not options.clip:
-            raise RuntimeError('--snarlStats cannot be set to clip since clipping is disabled')
-        if snarl_stats == 'filter' and not options.filter:
-            raise RuntimeError('--snarlStats cannot be set to filter since filtering is disabled')
-
     if options.panacus == []:
         options.panacus = ['clip'] if options.clip else ['full']
     options.panacus = list(set(options.panacus)) if options.panacus else []
@@ -1037,11 +1026,18 @@ def graphmap_join_validate_options(options):
                            'allele merging that -L does), so the .wave.vcf.gz will be unclustered.')
 
     # Prevent some useless compute due to default param combos
-    if options.clip and 'clip' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus\
-       and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
+    output_types = options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + \
+        options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus
+    if options.clip and 'clip' not in output_types and 'filter' not in output_types:
         options.clip = None
-    if options.filter and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
+    if options.filter and 'filter' not in output_types:
         options.filter = None
+
+    # --snarlStats is a flag: a table for every graph type that is output.  it used to take graph types, a bare
+    # flag meaning clip, and was not counted above: "--gbz full --snarlStats" made no clip graph, so it wrote no
+    # table at all, without a word.  from here on options.snarlStats is the list of those types
+    options.snarlStats = [t for t in ['full', 'clip', 'filter'] if t in output_types] if options.snarlStats else []
+
     # a --gref type whose graphs are not made, as nothing is asked of them or of those after them,
     # has nothing to add the gref paths to
     if options.gref and not options.bypass and \
@@ -5134,19 +5130,21 @@ def merge_snarl_stats(job, vg_paths, snarl_stats_ids, tag):
         local_paths.append(os.path.basename(vg_path))
 
     merged_stats_path = os.path.join(work_dir, 'merge{}snarl-stats.tsv.gz'.format(tag))
-    # get the header
-    cactus_call(parameters=['head', '-1', local_paths[0]], outfile=merged_stats_path, work_dir=work_dir)
+    # the header: each chromosome's table starts with the same one, and the merged table gets it once, on top
+    # (it used to be overwritten by the rows, each chromosome's copy of it sorted in among them)
+    header_path = os.path.join(work_dir, 'merge{}snarl-stats.header.tsv'.format(tag))
+    cactus_call(parameters=['head', '-1', local_paths[0]], outfile=header_path, work_dir=work_dir)
 
     # sort by interval size
     os.makedirs(os.path.join(work_dir, 'sorttmp'))
-    cactus_call(parameters=[['cat'] + local_paths,
-                            ['grep', '-v', '^#'],
-                            ['awk', '{print $3-$2 \"\\t\" $0}'],
+    body_path = os.path.join(work_dir, 'merge{}snarl-stats.body.tsv'.format(tag))
+    cactus_call(parameters=[['awk', 'FNR > 1 && !/^#/ {print $3-$2 \"\\t\" $0}'] + local_paths,
                             ['sort', '-k1', '-r', '-n', '-T', os.path.join(work_dir, 'sorttmp')],
-                            ['cut', '-f2-'],
-                            ['bgzip']],
-                outfile=merged_stats_path,
+                            ['cut', '-f2-']],
+                outfile=body_path,
                 work_dir=work_dir)
+    cactus_call(parameters=[['cat', os.path.basename(header_path), os.path.basename(body_path)], ['bgzip']],
+                outfile=merged_stats_path, work_dir=work_dir)
 
     return { '{}snarl-stats.tsv.gz'.format(tag) : job.fileStore.writeGlobalFile(merged_stats_path) }
 
