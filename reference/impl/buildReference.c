@@ -716,14 +716,13 @@ typedef enum {
  * first made; the pairs ordering has them all off.
  */
 typedef struct _MedianSettings {
-    double endWeight; // chromosome ends (medianProblem_setEndWeight), or 0 for off
     int64_t nearSkip; // joins by way of other chains (see NEAR_WEIGHT): the most bases of them, or 0 for off
     bool nearCopies; // and chains a genome has more than once don't count
     int64_t span; // joins straight across chains of other genomes (see addSpannedSupport): the most bases, or -1
     double outgroupWeight; // the outgroups weighed against the ingroups (see getEventWeighting2), or 0 for off
 } MedianSettings;
 
-static const MedianSettings MEDIAN_SETTINGS_OFF = { 0.0, 0, 0, -1, 0.0 };
+static const MedianSettings MEDIAN_SETTINGS_OFF = { 0, 0, -1, 0.0 };
 
 static bool joinsAcross(const MedianSettings *median) {
     /*
@@ -731,12 +730,6 @@ static bool joinsAcross(const MedianSettings *median) {
      */
     return median->nearSkip > 0 || median->nearCopies || median->span >= 0;
 }
-
-/*
- * A sequence shorter than this is not taken for a chromosome, whose ends count (caf's minLengthForChromosome, by
- * default)
- */
-#define CHROMOSOME_MIN_LENGTH 1000000
 
 static Cap *getOtherStubCap(Cap *cap) {
     /*
@@ -754,33 +747,6 @@ static Cap *getOtherStubCap(Cap *cap) {
     return NULL;
 }
 
-static void getWholeOfSequence(Sequence *sequence, int64_t *wholeLength, int64_t *offset) {
-    /*
-     * A piece of an outgroup is a sequence named name|length of the whole|offset of the piece.
-     */
-    *wholeLength = sequence_getLength(sequence);
-    *offset = 0;
-    const char *header = sequence_getHeader(sequence);
-    const char *last = header == NULL ? NULL : strrchr(header, '|');
-    if (last == NULL || last == header) {
-        return;
-    }
-    const char *previous = last - 1;
-    while (previous > header && *previous != '|') {
-        previous--;
-    }
-    if (*previous != '|' || previous + 1 == last || last[1] == '\0') {
-        return;
-    }
-    for (const char *c = previous + 1; *c != '\0'; c++) {
-        if (c != last && (*c < '0' || *c > '9')) {
-            return;
-        }
-    }
-    *wholeLength = atoll(previous + 1);
-    *offset = atoll(last + 1);
-}
-
 static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, stHash *eventWeighting,
         const MedianSettings *median, refOrdering *ref) {
     /*
@@ -788,8 +754,6 @@ static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t n
      * weighted breakpoint median of the flower's sequences (see medianReference.h).
      */
     MedianProblem *problem = medianProblem_construct(nodeNumber);
-    double endWeight = median->endWeight;
-    medianProblem_setEndWeight(problem, endWeight);
     bool near = median->nearSkip > 0 || median->nearCopies;
     medianProblem_setNear(problem, median->nearSkip, median->nearCopies, NEAR_WEIGHT);
     stHash *eventsToGenomes = stHash_construct2(NULL, (void (*)(void *)) stIntTuple_destruct);
@@ -828,54 +792,7 @@ static void makeReferenceByMedian(Flower *flower, stHash *endsToNodes, int64_t n
                                 medianProblem_setNodeSize(problem, llabs(ends[i]), calculateZP2(cap2, endsToNodes));
                             }
                         }
-                        /*
-                         * With chromosome ends: a stub where a piece of a sequence was cut (an outgroup's, trimmed to
-                         * what aligns) is not somewhere its chromosome ends, and going to it is not an adjacency that
-                         * the order should keep.  The sequence is taken to start, or to stop, at the node before.
-                         */
-                        int64_t firstItem = 0, itemNumber = length;
-                        if (endWeight > 0.0) {
-                            Sequence *sequence = cap_getSequence(cap);
-                            int64_t wholeLength, offset;
-                            getWholeOfSequence(sequence, &wholeLength, &offset);
-                            Cap *lastCap = getOtherStubCap(cap);
-                            if (stList_get(caps, length - 1) == lastCap && offset + sequence_getLength(sequence) < wholeLength
-                                    && cap_getCoordinate(lastCap) == sequence_getStart(sequence) + sequence_getLength(sequence)) {
-                                itemNumber--;
-                            }
-                            if (itemNumber > 0 && stList_get(caps, 0) == cap && offset > 0
-                                    && cap_getCoordinate(cap) == sequence_getStart(sequence) - 1) {
-                                firstItem = 1;
-                                itemNumber--;
-                            }
-                        }
-                        if (itemNumber > 0) {
-                            medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends + firstItem, leaving + firstItem, itemNumber);
-                        }
-                        if (endWeight > 0.0) {
-                            /*
-                             * Where a chromosome itself starts or ends (not where a sequence comes into the flower from
-                             * the one it is nested in, or where a piece of an outgroup was cut), the node end it is
-                             * beside: the first the sequence enters, or the last it leaves, the stub aside if that is
-                             * a node.  A sequence that starts or ends inside a node is beside no node end.  (With near
-                             * adjacencies the node ends that come next are found from these: medianProblem_setNear.)
-                             */
-                            Sequence *sequence = cap_getSequence(cap);
-                            int64_t wholeLength, offset;
-                            getWholeOfSequence(sequence, &wholeLength, &offset);
-                            if (wholeLength >= CHROMOSOME_MIN_LENGTH) {
-                                Cap *lastCap = getOtherStubCap(cap);
-                                int64_t i = stList_get(caps, 0) == cap ? 1 : 0;
-                                if (cap_getCoordinate(cap) == sequence_getStart(sequence) - 1 && offset == 0 && i < length && !leaving[i]) {
-                                    medianProblem_addEnd(problem, stIntTuple_get(genome, 0), ends[i]);
-                                }
-                                int64_t j = stList_get(caps, length - 1) == lastCap ? length - 2 : length - 1;
-                                if (cap_getCoordinate(lastCap) == sequence_getStart(sequence) + sequence_getLength(sequence)
-                                        && offset + sequence_getLength(sequence) >= wholeLength && j >= 0 && leaving[j]) {
-                                    medianProblem_addEnd(problem, stIntTuple_get(genome, 0), ends[j]);
-                                }
-                            }
-                        }
+                        medianProblem_addThread(problem, stIntTuple_get(genome, 0), ends, leaving, length);
                         free(ends);
                         free(leaving);
                     }
@@ -2052,9 +1969,6 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
     }
     // The median ordering's settings: off unless the config has them
     MedianSettings median = MEDIAN_SETTINGS_OFF;
-    if (cactusParams_has(params, 2, "reference", "endWeight")) {
-        median.endWeight = cactusParams_get_float(params, 2, "reference", "endWeight");
-    }
     if (cactusParams_has(params, 2, "reference", "nearSkip")) {
         median.nearSkip = cactusParams_get_int(params, 2, "reference", "nearSkip");
     }

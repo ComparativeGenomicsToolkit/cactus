@@ -250,8 +250,9 @@
 	<!-- maxAdjacencyComponentSizeRatio TODO -->
 	<!-- minLengthForChromosome: a sequence shorter than this never has its ends attached (taken for a chromosome's) -->
 	<!-- proportionOfUnalignedBasesForNewChromosome: a sequence of minLengthForChromosome or more has its ends attached if more
-	     than this share of it is not aligned to a sequence whose ends are.  0: every one has, so that each chromosome's ends reach
-	     the reference phase (<reference endWeight> goes by them).  Pangenome mode uses 0.95. -->
+	     than this share of it is not aligned to a sequence whose ends are.  0: every one has.  The median ordering's settings
+	     below were tested with 0: on busco5's placental-marsupial ancestor, 0.95 gave fewer contigs and 10% more joins that AGORA
+	     contradicts.  Pangenome mode uses 0.95. -->
 	<!-- maximumMedianSequenceLengthBetweenLinkedEnds TODO-->
 	<!-- removeRecoverableChains TODO-->
 	<!-- maxRecoverableChainsIterations TODO-->
@@ -523,8 +524,6 @@
 	<!-- The median ordering's settings (with ordering="pairs" they are all off).  With all of them off, the median order of a
 	     flower is made from the sequences that pass from one chain directly to another, in that flower alone, and the outgroups
 	     weigh what their distance gives them.
-	     endWeight: a chromosome end counts as a genome's adjacency to the end of the order, for this share of an adjacency to
-	     another chain (0.5: the breakpoint distance of genomes with several chromosomes).  0: chromosome ends do not count.
 	     nearSkip: two chains that a sequence goes between by way of other chains, of no more than this many bases in all, count
 	     for half an adjacency, and the join is kept (and in the flowers nested in it).  It is what keeps a chain's neighbours
 	     together where the order has put a small repeat of it somewhere else.  0: off.
@@ -554,7 +553,6 @@
 		maximumChainBasesToBreakAdjacency="5000"
 		makeScaffolds="1"
 		ordering="median"
-		endWeight="0.5"
 		nearSkip="1000"
 		nearCopies="1"
 		span="1000"
