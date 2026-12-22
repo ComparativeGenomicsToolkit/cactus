@@ -930,12 +930,19 @@ def filter_paf_unalign_resources(paf_bytes, rehome_bytes=None, rehome_cores=1):
     On the chr1 of a 464-haplotype human run (a 2.7 GB PAF, a 0.8 GB gzipped graph and 28 GB of gzipped
     FASTA), the rehome step took 3 to 5 minutes and 4.9 GB of memory on 8 threads; on the whole-genome
     PAF of a 30-genome human run (1.3 GB, with 91 GB of FASTA), the job took 4.6 minutes and 3.7 GB on
-    12, so the 8 GiB floor holds either """
+    12.  With GRCh38 as the first reference it takes more: that whole-genome job re-homes 5,393 stretches
+    (89.5 Mb) against 1,122 (11.0 Mb), its minimap2 alone took 7.7 and 8.3 GiB on 12 threads in two runs
+    (3.7 with CHM13), and the job was killed at the 8 GiB it used to ask in both, peaking at 9.9 and
+    11.2 GiB on its retry.  The per-chromosome jobs of --mgSplit, whose graphs hold the whole reference,
+    came within 0.1 GiB of 8 in minimap2 alone.  So it asks for the PAF, 8 GiB for paf-unalign's
+    reference contigs and minimap2's index of one of them, and 0.75 GiB per thread: minimap2 took 0.16 to
+    0.37 GiB more per thread on 12 threads than on 4 for the same stretches.  That is at least 1.6 times
+    every peak sacct measured in those 30-genome runs, on 4 and 12 threads """
     rehome = rehome_bytes is not None
     rehome_bytes = rehome_bytes or 0
     return dict(cores=rehome_cores if rehome else 1,
                 disk=max(4 * paf_bytes + rehome_bytes, 2**31),
-                memory=cactus_clamp_memory(max(paf_bytes, 2**33 if rehome else 2**32)),
+                memory=cactus_clamp_memory(paf_bytes + 2**33 + rehome_cores * 3 * 2**28 if rehome else max(paf_bytes, 2**32)),
                 walltime=cactus_walltime((PAF_UNALIGN_REHOME_SECS if rehome else 60) + PAF_UNALIGN_SECS_PER_GB * paf_bytes / 1e9,
                                          io_bytes=4 * paf_bytes + rehome_bytes))
 
