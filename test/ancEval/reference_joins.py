@@ -2,7 +2,7 @@
 """
 What each genome makes of each join in a reconstructed ancestor, from the reference phase's own view of them.
 
-  CACTUS_REFERENCE_DUMP=FILE cactus-align ...          (PROTOTYPE: a debugging dump of cactus_consolidated)
+  CACTUS_REFERENCE_DUMP=FILE cactus-align ...          (a debugging dump of cactus_consolidated's reference phase)
   reference_joins.py FILE ANCESTOR CHILD,CHILD [--min-size 100000] [--locate GENOME] [--list OUT.tsv]
 
 The dump has, for every flower, each sequence as the chain ends ("nodes") it passes, and the order the reference phase

@@ -12,10 +12,13 @@ downstream_analyses/ancestral_reconstructions/AGORA/):
   AGORA_DIR/modernGenomes/<species>.list.gz       chromosome, chromosome.genbank, chromosome.refseq, start, end,
                                                   strand, TSS, ancestral_gene_name, refseq_symbol
 
-DIR is what synteny_cost.py reads: for each SPECIES=GENOME, a living species of AGORA's whose assembly is the genome
-GENOME of the HAL, it must have GENOME.sizes and GENOME.HAL_ANCESTOR.psl (halSynteny, the leaf the query), and
-HAL_ANCESTOR.sizes.  Each gene is put where the synteny block that covers most of it puts it in the HAL's ancestor,
-which makes that ancestor an order of genes too: its contigs, each the genes on it in order.
+DIR must have, for each SPECIES=GENOME (a living species of AGORA's whose assembly is the genome GENOME of the HAL),
+GENOME.sizes and GENOME.HAL_ANCESTOR.psl, and HAL_ANCESTOR.sizes.  The PSL places the leaf on the ancestor: either
+AGORA's genes lifted over (agora_genes_bed.py, then halLiftover --outPSL, which takes minutes; see README.md) or
+synteny blocks (halSynteny, the leaf the query, as synteny_cost.py reads them, which takes hours).  Each gene is put
+where the PSL block that covers most of it puts it in the HAL's ancestor, which makes that ancestor an order of genes
+too: its contigs, each the genes on it in order.  With several species, a gene goes where the first one that places
+it puts it, so give every leaf below the ancestor to place as many genes as can be.
 
 Two orders are compared on the genes both have, by their adjacencies: two genes next to each other on a contig (or
 block), whichever way round.  An adjacency of one order is, in the other: there too (shared); not there, but both

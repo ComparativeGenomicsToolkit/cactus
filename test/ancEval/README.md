@@ -31,6 +31,13 @@ a rearrangement cactus puts on the wrong branch is one missed and one made up.
 The root has no outgroup, so a rearrangement between its two children can only be put on a branch by chance: expect
 its errors there.
 
+A change to the ancestors also changes the leaves' alignment a little. `leaf_accuracy.sh` measures it as cactus's
+evolver test does (mafComparator against the truth, both ways), and prints precision and recall:
+
+```
+test/ancEval/leaf_accuracy.sh mammals.hal cactusTestData/evolver/mammals/loci1/all.maf mammals.leaf
+```
+
 ## Without a truth
 
 ```
@@ -68,6 +75,25 @@ evolver mammals it finds the same direction of change as the true ancestors do, 
 
 At the distance of human and mouse it is not to be relied on for whose a change is: blocks of 1 Mb merge breakpoints
 that are not the same one, so a leaf is taken to be rearranged against the outgroup where it is not.
+
+### Against AGORA
+
+[AGORA](https://github.com/DyogenIBENS/Agora) reconstructs each ancestor of a species tree as an order of marker
+genes, a gene a megabase or so. The VGP's run covers several hundred vertebrates (genomeark,
+`downstream_analyses/ancestral_reconstructions/AGORA/`). `agora_cost.py` puts AGORA's genes on a HAL ancestor through
+the leaves below it and compares the two gene orders by their adjacencies. An adjacency of the HAL's that AGORA
+contradicts (one of its genes has other neighbours in AGORA's ancestor) is a wrong join, or a place where the two
+reconstructions disagree: AGORA is not the truth. Each leaf below the ancestor that AGORA has, as SPECIES=GENOME:
+
+```
+halStats --chromSizes ANC genomes.hal > DIR/ANC.sizes
+halStats --chromSizes GENOME genomes.hal > DIR/GENOME.sizes
+test/ancEval/agora_genes_bed.py AGORA/modernGenomes/SPECIES.list.gz DIR/GENOME.sizes > DIR/GENOME.genes.bed
+halLiftover --outPSL genomes.hal GENOME DIR/GENOME.genes.bed ANC DIR/GENOME.ANC.psl
+test/ancEval/agora_cost.py AGORA AGORA_ANCESTOR=ANC DIR SPECIES=GENOME ... --json ANC.json
+```
+
+AGORA_ANCESTOR is AGORA's name for the same ancestor: the last common ancestor of the species in its tree.
 
 ## From the reference phase's own view
 
