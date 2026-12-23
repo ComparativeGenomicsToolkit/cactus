@@ -2113,10 +2113,6 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         if phase == 'full' and getOptionalAttrib(join_xml_node, "fullStubbify", typeFn=bool, default=True):
             cmd.append(['vg', 'clip', '-Sk', '-', '-P', options.reference[0]])
 
-    # and we sort by id on the first go-around
-    if phase == 'full':
-        cmd.append(['vg', 'ids', '-s', '-'])
-
     # Deletion-edge filter (--delEdgeFilter, <graphmap_join delEdgeFilter>, off by default): vg clip -D finds
     # the joins, where a path steps between two anchors delEdgeFilter bp or more apart on the first
     # reference, such as the join a misassembled contig makes between two distant parts of a chromosome,
@@ -2136,8 +2132,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     # remove joins that supported one it left, so a second run could pick more.
     # It goes after -Sk, which cuts the edges off the outer sides of the reference ends: otherwise sequence
     # joined to the outside of an end looks like it spans to the end of the chromosome, and -D can cut an
-    # ordinary insertion's edge instead.  And after vg ids -s, so that the nodes keep the ids they have
-    # without it: sorting the graph with the edges cut would number them differently
+    # ordinary insertion's edge instead.  And before vg ids -s, so that the ids are sorted on the graph as
+    # it is written, with the edges cut (so they differ from the ids of a graph made without the filter)
     del_edge_filter = getOptionalAttrib(join_xml_node, "delEdgeFilter", typeFn=int, default=0)
     if phase == 'full' and options.reference and del_edge_filter > 0:
         # a reference here is a vg sample, and its paths are SAMPLE#HAP#CONTIG: the '#' keeps a sample whose
@@ -2146,6 +2142,10 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         for ref in options.reference[1:]:
             protect_opts += ['--protect-prefix', ref + '#']
         cmd.append(['vg', 'clip', '-', '-D', str(del_edge_filter), '-P', options.reference[0]] + protect_opts)
+
+    # and we sort by id on the first go-around
+    if phase == 'full':
+        cmd.append(['vg', 'ids', '-s', '-'])
 
     clip_stderr = cactus_call(parameters=cmd, outfile=clipped_path, job_memory=job.memory,
                               returnStdErr=True)
