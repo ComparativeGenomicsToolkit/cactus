@@ -88,6 +88,9 @@
 	<!-- pafTrimIdentity See paffy trim trimIdentity param-->
 	<!-- minPrimaryChainScore Keep as primary alignments only those with a primary chain score greater than this threshold -->
 	<!-- trimOutgroupFlanking: The amount of flanking sequence to leave on the ends of the trimmed outgroup fragments.
+	   20 kb (was 2 kb) lets an outgroup reach from one aligned piece to the next more often, so it can weigh in on the
+	   ancestor's order. On busco5 and primates5 this gave fewer joins that AGORA contradicts at most ancestors, for
+	   4-13% more cactus_consolidated memory (no trimming: 10-24%).
 	   NB: this value should be larger than the 'splitIndelsLongerThanThis' value in the realign arguments -->
 	<!-- trimFlanking: The length of flanking sequence to attach to the trimmed ingroup sequences -->
 	<!-- trimMinSize: The minimum size of uncovered regions (*before* adding flanking sequence) to output from the
@@ -143,7 +146,7 @@
 		   trimOutgroups="1"
 		   trimMinSize="100"
 		   trimFlanking="100"
-		   trimOutgroupFlanking="2000"
+		   trimOutgroupFlanking="20000"
 		   outputSecondaryAlignments="0"
 		   dechunkBatchSize="333"
 		   pickIngroupPrimaryAlignmentsSeparatelyToOutgroups="1"
