@@ -394,7 +394,7 @@ then
 	 # itself and chooses its own flags.
 	 git clone --recursive https://github.com/vgteam/vg.git
 	 cd vg
-	 git checkout 1ec5667dff736dffd84261dcb21a232c3bce03b7
+	 git checkout 2cea75b9f1e1c3e944c0985ce9189c4c31b801a4
 	 git submodule update --init --recursive
 	 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS make -j ${numcpu}
 	 # vg links some of the libraries it builds (libvgio, libhts, ...) from its own lib/ by absolute
@@ -420,7 +420,7 @@ then
 	 done
 	 mv bin/vg ${binDir}
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.1ec5667dff736dffd84261dcb21a232c3bce03b7 -O vg
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.2cea75b9f1e1c3e944c0985ce9189c4c31b801a4 -O vg
 	 chmod +x vg
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vg | grep so | wc -l) -eq 0 ]]
 	 then
