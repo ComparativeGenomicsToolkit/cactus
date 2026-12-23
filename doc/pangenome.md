@@ -8,6 +8,7 @@ Please cite the [Minigraph-Cactus paper](https://doi.org/10.1038/s41587-023-0179
 
 * [Pangenome Data](#pangenome-data)
 * [Quick-Start](#quick-start)
+* [Recommended Command](#recommended-command)
 * [Introduction](#introduction)
 * [Interface](#interface)
 * [VCF Output](#vcf-output)
@@ -70,6 +71,34 @@ ls -hs primates-pg/primates-pg.d2.*
 
 By default, `--giraffe` will produce frequency filtered indexes, with a default minimum coverage of 2 (hence the `.d2`). This means only nodes covered by two haplotypes will appear in the index. This helps `vg giraffe` performance considerably (though a version of Giraffe that no longer needs it is under development). The dataset here is too small for this to be useful.  To index the clipped but unfiltered graph, use `--giraffe clip` or use `--giraffe full` to index the full, unclipped graph. See more detailed explanations below. 
 
+
+## Recommended Command
+
+This is the command we currently recommend for a human pangenome on a Slurm cluster. It is kept up to date as the pipeline changes, so where it differs from an older example further down this page, use this one.
+
+```
+cactus-pangenome ./js ./test/bigeval/suites/hprc30.seqfile --outDir hprc30 --outName hprc30 \
+    --reference CHM13 GRCh38 \
+    --mgSplit --pgrealign --delEdgeFilter 1000000 \
+    --gbz --haplo --vcf --vcfwave --snarlStats \
+    --batchSystem slurm --batchLogsDir batch-logs --retryCount 5 \
+    --consCores 32 --mgCores 12 --mapCores 12 --indexCores 32 --vcfwaveCores 18
+```
+
+The seqfile is the 30-haplotype set Cactus is tested on: CHM13, GRCh38 and both haplotypes of 14 HPRC samples. Put your own seqfile and `--reference` in their place.
+
+| Options | Why |
+|---|---|
+| `--reference CHM13 GRCh38` | The first sample is the reference of the graph and of the VCF. The others are kept whole as reference paths too. See [Multiple Reference Samples](#multiple-reference-samples). |
+| `--mgSplit` | Builds and maps the minigraph one chromosome at a time. It is faster on large inputs and handles regions that are homologous to several chromosomes better. See [Running Minigraph on Chromosomes Independently](#running-minigraph-on-chromosomes-independently). |
+| `--pgrealign` | Realigns tandem repeats in each chromosome graph. See [Realigning Tandem Repeats](#realigning-tandem-repeats---pgrealign). |
+| `--delEdgeFilter 1000000` | Cuts joins of 1 Mb or more that a single haplotype makes, which are usually misassemblies and otherwise leave one giant snarl each. Only edges are cut: the full graph keeps every base. See [Output](#output). |
+| `--gbz --haplo --vcf --vcfwave --snarlStats` | The outputs: a GBZ graph, the haplotype sampling indexes for `vg giraffe`, VCFs with and without vcfwave normalization, and a table of snarl sizes. See [Output](#output) and [VCF Output](#vcf-output). |
+| `--batchSystem slurm --batchLogsDir batch-logs` | Runs each job through Slurm, from the head node, with extra Slurm logging in a scratch directory. See [Running on Clusters or Cloud](#running-on-clusters-or-cloud). |
+| `--retryCount 5` | A failed job is tried up to 5 more times. One that ran out of memory or time is retried with twice as much, which is on by default. |
+| `--consCores`, `--mgCores`, `--mapCores`, `--indexCores`, `--vcfwaveCores` | The cores each kind of job asks for. Set them to fit your nodes. See [Pipeline](#pipeline). |
+
+On this input, without `--pgrealign`, the command used about 415 core-hours, and its largest job peaked at about 145 GiB of memory.
 
 ## Introduction
 
