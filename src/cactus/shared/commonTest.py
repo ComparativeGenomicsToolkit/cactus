@@ -1,7 +1,9 @@
 import os
+import sys
 import shutil
 import gzip
 import unittest
+from unittest import mock
 from base64 import b64encode
 
 from sonLib.bioio import TestStatus
@@ -10,7 +12,7 @@ from sonLib.bioio import getTempDirectory
 from sonLib.bioio import system
 from toil.job import Job
 from toil.common import Toil
-from cactus.shared.common import cactus_call, ChildTreeJob
+from cactus.shared.common import cactus_call, ChildTreeJob, cactus_override_toil_options
 from cactus.shared.common import makeURL, normalize_pangenome_name, split_pangenome_name, resolve_pangenome_name, pangenome_file_name
 from cactus.shared.common import pangenome_seqfile_name
 from cactus.progressive.seqFile import SeqFile
@@ -18,7 +20,7 @@ from cactus.refmap.cactus_minigraph import check_sample_names
 from cactus.refmap.cactus_graphmap_join import graphmap_join_resolve_references, join_same_ref_records
 from toil.jobStores.fileJobStore import FileJobStore
 from urllib.parse import urlparse
-from argparse import Namespace
+from argparse import Namespace, ArgumentParser
 
 class TestCase(unittest.TestCase):
     def setUp(self):
@@ -267,6 +269,33 @@ class TestPangenomeNames(unittest.TestCase):
         # in bypass mode, only the first reference can have a VCF
         with self.assertRaises(RuntimeError):
             resolve(['CHM13', 'GRCh38'], ['GRCh38'], bypass=True)
+
+class TestToilOptionDefaults(unittest.TestCase):
+    """ The defaults cactus_override_toil_options gives Toil's options, and only when they were not given """
+    def overridden(self, argv):
+        parser = ArgumentParser()
+        Job.Runner.addToilOptions(parser)
+        options = parser.parse_args(argv)
+        options.binariesMode = 'local'
+        # it sets the CACTUS_* environment variables, which other tests read
+        with mock.patch.object(sys, 'argv', ['cactus'] + argv), mock.patch.dict(os.environ):
+            cactus_override_toil_options(options)
+        return options
+
+    def testRetryCount(self):
+        # Toil's own default, 1, parses the same as "--retryCount 1"
+        self.assertEqual(self.overridden(['js', '--batchSystem', 'slurm']).retryCount, 5)
+        self.assertEqual(self.overridden(['js', '--batchSystem', 'slurm', '--retryCount', '1']).retryCount, 1)
+        self.assertEqual(self.overridden(['js', '--batchSystem', 'slurm', '--retryCount=0']).retryCount, 0)
+        self.assertEqual(self.overridden(['js', '--batchSystem', 'single_machine']).retryCount, 1)
+
+    def testDoubleMemAndTime(self):
+        options = self.overridden(['js', '--batchSystem', 'slurm'])
+        self.assertTrue(options.doubleMem)
+        self.assertTrue(options.doubleTime)
+        options = self.overridden(['js', '--batchSystem', 'slurm', '--doubleMem', 'false', '--doubleTime=false'])
+        self.assertFalse(options.doubleMem)
+        self.assertFalse(options.doubleTime)
 
 class TestVcfJoin(unittest.TestCase):
     def setUp(self):
