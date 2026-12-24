@@ -1736,7 +1736,7 @@ class TestCase(unittest.TestCase):
         f3_path = os.path.join(self.tempDir, 'format3.hal')
         subprocess.check_call(['hal', 'convert', halPath, f3_path], shell=False)
 
-        # raw is hal maf --joinGap 0: exactly hal2maf's columns
+        # raw is hal maf --joinGap 0 --breakFrac 0: exactly hal2maf's columns, its blocks cut as hal2maf's are
         f3_bed_file = os.path.join(self.tempDir, 'ranges-bed.f3.maf')
         subprocess.check_call(['cactus-hal2maf', self._job_store('h2m-f3'), f3_path, f3_bed_file, '--refGenome', 'simHuman_chr6',
                                '--bedRanges', ranges_bed_input, '--outType', 'raw', '--binariesMode', binariesMode], shell=False)
@@ -1772,6 +1772,11 @@ class TestCase(unittest.TestCase):
             self.assertGreaterEqual(os.path.getsize(path), 5000)
             self.assertGreaterEqual(os.path.getsize(path + '.tai'), 50)
             self.assertGreaterEqual(os.path.getsize(path + '.cov.tsv'), 50)
+        # single (hal maf --singleCopy): no genome twice in a block
+        single_maf = subprocess.check_output(['taffy', 'view', '-m', '-i', os.path.join(self.tempDir, 'format3.single.taf.gz')]).decode()
+        for block in single_maf.split('\na')[1:]:
+            genomes = [line.split()[1].split('.')[0] for line in block.split('\n') if line.startswith('s')]
+            self.assertEqual(len(genomes), len(set(genomes)))
 
         # cactus-phast on the format 3 HAL and its MAF
         TestCase._phast_smoke_done = False

@@ -64,7 +64,7 @@ def main():
 
     # newer output type selection option
     parser.add_argument("--outType", nargs='+', default=['norm'], choices=["raw", "norm", "single", "single-ref", "consensus"],
-                        help="Select which kind of postprocessing to apply to the hal2maf output. Multiple selections allowed. raw: return hal2maf output as-is; norm: run taffy normalization to merge adjacent blocks where possible; single: heuristically choose single, most similar homolog for each species for each (normalized) block using mafDuplicateFilter; single-ref: like single but only filter duplicates of the reference genome (keeping the true reference / first row), leaving all other species untouched; consensus:  squish all duplicate rows for each (normalized) block into a single conensus row using maf_stream (not available on a HAL format 3 alignment). [default=norm]")
+                        help="Select which kind of postprocessing to apply to the hal2maf output. Multiple selections allowed. raw: return hal2maf output as-is; norm: run taffy normalization to merge adjacent blocks where possible; single: heuristically choose single, most similar homolog for each species for each (normalized) block using mafDuplicateFilter (on a HAL format 3 alignment, hal maf --singleCopy instead keeps each genome's copy most syntenic with the reference); single-ref: like single but only filter duplicates of the reference genome (keeping the true reference / first row), leaving all other species untouched; consensus:  squish all duplicate rows for each (normalized) block into a single conensus row using maf_stream (not available on a HAL format 3 alignment). [default=norm]")
     # new dupe-handler option
 
     # toggle taffy indexing
@@ -732,9 +732,9 @@ def hal2maf_batch(job, hal_id, batch_chunks, genome_list, options, config):
 HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME = 0.1
 HAL3_MAF_MEMORY_BASE = 2 * 1024**3
 HAL3_MAF_MEMORY_PER_THREAD = 1024**3
-# plain MAF is about 1.4 bytes per (reference base x genome) on dense trees; it sizes the serial
-# filter (mafDuplicateFilter) and TAF conversions that follow hal maf
-HAL3_MAF_BYTES_PER_BASE_PER_GENOME = 1.4
+# hal maf --singleCopy (outType single) chains each genome's pieces against the reference to pick
+# its copy: about 1.8 times the CPU of the same export without it
+HAL3_MAF_SINGLE_COPY_COST = 1.8
 
 def hal3_check_options(options, warn=True):
     """ the options a HAL format 3 export cannot honour (hal maf has no equivalent): refuse them;
@@ -759,25 +759,22 @@ def hal3_check_options(options, warn=True):
                        'threads, with no chunks or batches'.format(', '.join(ignored)))
 
 def hal3_maf_walltime(ref_mb, genome_list, options):
-    """ estimated seconds for hal3_maf: each hal maf run spread over the job's cores, then the
-    serial filters and conversions of their output """
+    """ estimated seconds for hal3_maf: one hal maf run per output type, each spread over the job's
+    cores (nothing runs after them) """
     n_genomes = max(1, len(genome_list))
-    runs = len(set('norm' if t == 'single' else t for t in options.outType))
-    secs = HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME * ref_mb * n_genomes * runs / max(1, options.batchCores or 1)
-    maf_bytes = HAL3_MAF_BYTES_PER_BASE_PER_GENOME * ref_mb * 1e6 * n_genomes
-    for out_type in options.outType:
-        if out_type == 'single':
-            secs += 2 * taffy_walltime_secs(maf_bytes)
-    return secs
+    runs = sum(HAL3_MAF_SINGLE_COPY_COST if t == 'single' else 1 for t in set(options.outType))
+    return HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME * ref_mb * n_genomes * runs / max(1, options.batchCores or 1)
 
 def hal3_maf(job, hal_id, intervals, genome_list, options, config):
     """ HAL format 3: make every output type with hal maf, over all the intervals at once on the
-    job's cores.  raw is hal maf --joinGap 0 (hal2maf's columns); norm is hal maf's own joining
-    (taffy norm's, with --maximumGapLength as --joinGap and --maximumBlockLengthToMerge as
-    --minBlockLen); single-ref is --refSingleCopy; single filters the norm output as the HDF5
-    path does (without taffy norm's -d, which needs the HAL).  consensus is refused by
-    hal3_check_options.  hal maf writes TAF and BGZF itself; filtered output is converted with
-    taffy view """
+    job's cores, one run per type.  raw is hal maf --joinGap 0 --breakFrac 0 (hal2maf's columns
+    and block cuts); norm is hal maf's own joining (taffy norm's, with --maximumGapLength as
+    --joinGap and --maximumBlockLengthToMerge as --minBlockLen); single-ref is norm with
+    --refSingleCopy; single is norm with --singleCopy, which keeps one copy of each genome, the
+    one most syntenic with the reference, in place of the HDF5 path's mafDuplicateFilter.  Its
+    output must not be normalized again: taffy norm would merge its blocks and put a genome in a
+    block twice.  consensus is refused by hal3_check_options.  hal maf writes TAF and BGZF
+    itself """
     work_dir = job.fileStore.getLocalTempDir()
     hal_path = os.path.join(work_dir, os.path.basename(options.halFile.replace(' ', '.')))
     RealtimeLogger.info("Reading HAL file from job store to {}".format(hal_path))
@@ -816,35 +813,21 @@ def hal3_maf(job, hal_id, intervals, genome_list, options, config):
         cmd[3] = out_path
         cactus_call(parameters=cmd + extra, job_memory=job.memory)
 
-    # single needs maftools' alphanumeric genome names
-    sed_script_paths = get_sed_rename_scripts(work_dir, genome_list)
-
     out_dict = {}
-    norm_maf_path = None
     for out_type in options.outType:
         out_path = os.path.join(work_dir, 'out.{}{}'.format(out_type, ext))
         if out_type == 'raw':
-            run_hal_maf(out_path, ['--joinGap', '0'])
+            # a block is cut wherever a row breaks, as hal2maf cuts them: otherwise a genome whose
+            # row breaks at an insertion gets a second row in the block, which the
+            # mafDuplicateFilter -k that cactus-phast and cactus-maf2bigmaf run would drop
+            run_hal_maf(out_path, ['--joinGap', '0', '--breakFrac', '0'])
         elif out_type == 'norm':
             run_hal_maf(out_path, norm_opts)
         elif out_type == 'single-ref':
             run_hal_maf(out_path, norm_opts + ['--refSingleCopy'])
         else:
             assert out_type == 'single'
-            if norm_maf_path is None:
-                norm_maf_path = os.path.join(work_dir, 'norm.for-filters.maf')
-                run_hal_maf(norm_maf_path, norm_opts)
-            cmd = [['cat', norm_maf_path]]
-            if sed_script_paths:
-                cmd.append(['sed', '-f', sed_script_paths[0]])
-            cmd.append(['mafDuplicateFilter', '-m', '-', '-k'])
-            if sed_script_paths:
-                cmd.append(['sed', '-f', sed_script_paths[1]])
-            if taf:
-                cmd.append(['taffy', 'view', '-u'] + (['-c'] if gz else []))
-            elif gz:
-                cmd.append(['bgzip'])
-            cactus_call(parameters=cmd, outfile=out_path, job_memory=job.memory)
+            run_hal_maf(out_path, norm_opts + ['--singleCopy'])
         out_dict[out_type] = job.fileStore.writeGlobalFile(out_path)
     return out_dict
 
