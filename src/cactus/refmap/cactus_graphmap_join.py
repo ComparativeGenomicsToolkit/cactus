@@ -313,6 +313,14 @@ MAKE_HAPLO_INDEX_SECS_PER_GB = {'full' : 90, 'clip' : 35}
 # vgs, the same for every phase.  this is about 20% over the full graph
 INDEX_MEMORY_PER_SNARLS_BYTE = 640
 
+# make_haplo_index on the full graph needs more than that, for vg haplotypes: on two builds of HPRC v2.1
+# with --mgSplit and --pgrealign (466 haplotypes, 64 cores, full snarls files of 602 and 601 MB) it was
+# killed within minutes at the 358Gi that 640 gives, then ran in twice that, reaching 518.1Gi on the
+# first (924 bytes per byte; vg index -j took 267-278Gi there).  on the clip graphs of both (267 MB of
+# snarls) vg index -j was the larger, at 113-117Gi, with vg haplotypes at 63-65Gi, so those keep the
+# rate above.  1100 is about 20% over the full graph
+HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE = {'full' : 1100, 'clip' : INDEX_MEMORY_PER_SNARLS_BYTE}
+
 # odgi_squeeze: no logged run asked for a whole-genome --odgi.  squeeze concatenates graphs that
 # are already built, so it belongs at the odgi sort end of the measured odgi work (286-707 s per
 # chromosome) rather than the odgi build end (4.2-9.8 ks); staging every .og dominates either way
@@ -1764,10 +1772,13 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             prec_job = giraffe_job if giraffe_job else gfa_merge_job
             # sized like the giraffe job above.  vg haplotypes saturates like vg minimizer: 31.8Gi on
             # a 6-genome GRCh38 graph and 73.8Gi on all of HPRC, so 1.5x index_mem, capped at 128Gi
+            # (that was a clip graph: on a big full graph it needs more than vg index -j does, see
+            # HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE)
             haplo_job = prec_job.addFollowOnJobFn(make_haplo_index, options, config, current_out_dict,
                                                   giraffe_job.rv() if giraffe_job else None,
                                                   tag=workflow_phase + '.',
                                                   sizing=dict(index_mem=index_mem, index_mem_factor=1.5,
+                                                              per_snarls_byte=HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE[workflow_phase],
                                                               disk=sum(f.size for f in vg_ids) * 16,
                                                               walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB[workflow_phase],
                                                                                        sum(f.size for f in vg_ids),
@@ -4874,13 +4885,13 @@ def index_job_memory(options, sizing, index_dict, tag):
     the larger of index_mem_factor * index_mem, capped at 128Gi, which covers vg minimizer and vg
     haplotypes on a small graph without reserving a terabyte on a big panel, and
     INDEX_MEMORY_PER_SNARLS_BYTE times the size of the graph's snarls file, which covers vg index -j on a
-    big graph """
+    big graph (sizing's per_snarls_byte, when it has one, is used in place of that rate) """
     if options.indexMemory:
         return sizing['index_mem']
     memory = min(int(sizing['index_mem'] * sizing['index_mem_factor']), 128 * 2**30)
     snarls_id = index_dict.get('{}snarls'.format(tag))
     if snarls_id:
-        memory = max(memory, snarls_id.size * INDEX_MEMORY_PER_SNARLS_BYTE)
+        memory = max(memory, snarls_id.size * sizing.get('per_snarls_byte', INDEX_MEMORY_PER_SNARLS_BYTE))
     return cactus_clamp_memory(memory)
 
 def make_giraffe_indexes(job, options, config, index_dict, short_read, long_read, tag='', sizing=None):
