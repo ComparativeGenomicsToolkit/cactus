@@ -224,18 +224,24 @@ def cactus_slurm_max_walltime(options):
         return None
     return int(max_time)
 
+def toil_option_given(name):
+    """ Whether the option (ex --retryCount) is on the command line.  Toil's options all have defaults, so a
+    parsed value cannot tell Toil's default from the same value given on purpose. """
+    return any(arg == name or arg.startswith(name + '=') for arg in sys.argv[1:])
+
 def cactus_override_toil_options(options):
     """  Mess with some toil options to create useful defaults. """
-    if options.retryCount is None and options.batchSystem.lower() not in ['single_machine', 'singleMachine']:
-        # If the user didn't specify a retryCount value, make it 5
-        # instead of Toil's default (1).
+    # --retryCount 5 unless the user gave one, instead of Toil's default (1), on any batch system but
+    # single_machine.  Toil's default parses the same as an explicit "--retryCount 1" (it is 1, not None), so
+    # look at the command line for the option itself.
+    if options.batchSystem.lower() not in ['single_machine', 'singleMachine'] and not toil_option_given('--retryCount'):
         options.retryCount = 5
 
     # --doubleMem on unless the user said otherwise: most of cactus's memory requests are
     # estimates, and a retry at twice the memory turns a wrong one into a slower run rather than
     # a failed one.  Toil's default is False, which is indistinguishable after parsing from an
     # explicit "--doubleMem false", so look at the command line for the flag itself.
-    if not any(arg == '--doubleMem' or arg.startswith('--doubleMem=') for arg in sys.argv[1:]):
+    if not toil_option_given('--doubleMem'):
         options.doubleMem = True
 
     # --doubleTime likewise, and for the same reason: every job's walltime is an estimate too, and
@@ -243,8 +249,7 @@ def cactus_override_toil_options(options):
     # run.  It has to be decided here, before the walltime ceiling below, which keeps room in the
     # longest partition for exactly that retry.  hasattr because only Toil newer than 9.5.0 has
     # the option (see toil-requirement.txt).
-    if hasattr(options, 'doubleTime') and \
-       not any(arg == '--doubleTime' or arg.startswith('--doubleTime=') for arg in sys.argv[1:]):
+    if hasattr(options, 'doubleTime') and not toil_option_given('--doubleTime'):
         options.doubleTime = True
 
     if 'CACTUS_INSIDE_CONTAINER' in os.environ and str(os.environ['CACTUS_INSIDE_CONTAINER']) == '1':
