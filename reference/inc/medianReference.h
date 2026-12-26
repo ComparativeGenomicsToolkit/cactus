@@ -66,6 +66,23 @@ void medianProblem_addThread(MedianProblem *problem, int64_t genome, const int64
 void medianProblem_addInterval(MedianProblem *problem, int64_t firstTerm, int64_t lastTerm);
 
 /*
+ * Chromosome ends.  With an end weight above zero, a genome also scores for each node end
+ * that a chromosome of it ends beside (medianProblem_addEnd) and that the order has at the end of an
+ * interval, next to a stub, whichever stub that is: its weight times the end weight.  At a half this
+ * is the breakpoint distance of genomes with several chromosomes, in which a chromosome end the two
+ * genomes share counts for half of an adjacency they share; an order then joins two nodes that one
+ * genome has together only if the genomes whose chromosomes end at the two node ends do not outweigh
+ * it.  A sequence that passes from a node end to a stub and does not end there (the stub is where it
+ * leaves the problem) scores as before, for that stub alone.  Zero, the default: ends do not count.
+ */
+void medianProblem_setEndWeight(MedianProblem *problem, double endWeight);
+
+/*
+ * A chromosome of the genome ends beside this node end.  Ignored if the node is a stub.
+ */
+void medianProblem_addEnd(MedianProblem *problem, int64_t genome, int64_t end);
+
+/*
  * Near adjacencies.  With a skip above zero, a genome also scores for a pair of nodes that the
  * order has next to one another and that a sequence of it goes between by way of other nodes: chains of no
  * more than skip bases in all (going by medianProblem_setNodeSize), which the order then has somewhere else.
@@ -80,6 +97,9 @@ void medianProblem_addInterval(MedianProblem *problem, int64_t firstTerm, int64_
  * size: the order has it once, so every other copy the genome has is one it can be read without (as when two
  * genomes with duplicated genes are compared by an exemplar of each gene).  This is what joins the two sides
  * of the second copy of a large duplication.
+ *
+ * A genome's chromosome ends (medianProblem_addEnd) are then also taken to lie beside the node ends that the
+ * chromosome reaches by way of such chains.
  */
 void medianProblem_setNear(MedianProblem *problem, int64_t skip, bool copies, double nearWeight);
 

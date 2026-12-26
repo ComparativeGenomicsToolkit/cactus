@@ -87,6 +87,12 @@ struct _MedianProblem {
     double score;
     bool solved;
     int64_t exactLimit;
+    // Chromosome ends
+    double endWeight;
+    int64_t *endList; // genome and node end, of each
+    int64_t endNumber, endCapacity;
+    uint64_t *endsAt; // made by solve: a bit for each genome and node end, NULL if ends do not count
+    bool *hasEnds; // of each genome
     // Near adjacencies
     bool near, nearCopies;
     int64_t nearSkip;
@@ -109,6 +115,13 @@ struct _MedianProblem {
  * The most nodes a sequence is followed through for a near adjacency
  */
 #define MAX_NEAR_NODES 50
+
+/*
+ * What a genome scores, as a share of its weight, for a chromosome end of it lying beside the very
+ * stub its sequence ends at, over what it scores for the end lying beside any stub: so that, of
+ * orders that are otherwise as good, the one with each chromosome between its own stubs is taken
+ */
+#define OWN_STUB_BONUS 1e-6
 
 MedianProblem *medianProblem_construct(int64_t nodeNumber) {
     MedianProblem *p = st_calloc(1, sizeof(MedianProblem));
@@ -133,6 +146,9 @@ void medianProblem_destruct(MedianProblem *p) {
     free(p->order);
     free(p->positions);
     free(p->intervalOf);
+    free(p->endList);
+    free(p->endsAt);
+    free(p->hasEnds);
     free(p->copied);
     free(p->outgroups);
     free(p->outgroupIndex);
@@ -141,11 +157,26 @@ void medianProblem_destruct(MedianProblem *p) {
     free(p);
 }
 
+void medianProblem_setEndWeight(MedianProblem *p, double endWeight) {
+    p->endWeight = endWeight;
+}
+
 void medianProblem_setNear(MedianProblem *p, int64_t skip, bool copies, double nearWeight) {
     p->nearSkip = skip > 0 ? skip : 0;
     p->nearCopies = copies;
     p->nearWeight = nearWeight;
     p->near = nearWeight > 0.0 && (skip > 0 || copies);
+}
+
+void medianProblem_addEnd(MedianProblem *p, int64_t genome, int64_t end) {
+    assert(genome >= 0 && genome < p->genomeNumber);
+    assert(end != 0 && llabs(end) <= p->nodeNumber);
+    if (p->endNumber == p->endCapacity) {
+        p->endCapacity = 2 * p->endCapacity + 16;
+        p->endList = st_realloc(p->endList, sizeof(int64_t) * 2 * p->endCapacity);
+    }
+    p->endList[2 * p->endNumber] = genome;
+    p->endList[2 * p->endNumber++ + 1] = end;
 }
 
 void medianProblem_setNodeSize(MedianProblem *p, int64_t node, int64_t size) {
@@ -294,6 +325,11 @@ static bool nearlyAdjacent(MedianProblem *p, int64_t genome, int64_t end1, int64
     return 0;
 }
 
+static inline bool hasEnd(MedianProblem *p, int64_t genome, int64_t end) {
+    int64_t i = genome * (2 * p->nodeNumber + 1) + end + p->nodeNumber;
+    return (p->endsAt[i >> 6] >> (i & 63)) & 1;
+}
+
 static inline double weightAt(MedianProblem *p, int64_t genome, int64_t node1, int64_t node2) {
     /*
      * What the genome weighs at a pair of nodes: an outgroup, its share of one vote among the outgroups
@@ -310,6 +346,14 @@ static double junction(MedianProblem *p, int64_t genome, int64_t term1, int64_t 
     /*
      * What a genome scores for term2 coming after term1, with none of its nodes between.
      */
+    if (p->endsAt != NULL) {
+        bool stub1 = p->kinds[llabs(term1)] != CHAIN, stub2 = p->kinds[llabs(term2)] != CHAIN;
+        // A node end beside a stub: an end of the order.  A chromosome of the genome ends there too?
+        if (stub1 != stub2 && hasEnd(p, genome, stub1 ? term2 : -term1)) {
+            return weightAt(p, genome, llabs(term1), llabs(term2))
+                    * (p->endWeight + (adjacent(p, genome, -term1, term2) ? OWN_STUB_BONUS : 0.0));
+        }
+    }
     if (adjacent(p, genome, -term1, term2)) {
         return weightAt(p, genome, llabs(term1), llabs(term2));
     }
@@ -1118,6 +1162,9 @@ static void searchOrders(MedianProblem *p) {
             if (goesOn[genome]) {
                 s.potential[node] += p->weights[genome];
                 goesOn[genome] = 0;
+            } else if (p->endsAt != NULL && (p->kinds[node] == CHAIN ? hasEnd(p, genome, node) || hasEnd(p, genome, -node) : p->hasEnds[genome])) {
+                // Or its chromosome end: the node's, beside the stub before it, or whichever a last stub comes beside
+                s.potential[node] += p->weights[genome] * (p->endWeight + OWN_STUB_BONUS);
             }
         }
     }
@@ -1241,6 +1288,55 @@ void medianProblem_solve(MedianProblem *p) {
             }
         }
         free(itemCounts);
+    }
+
+    // Chromosome ends: every genome is then taken to have every stub, so that an end of the order is one for each
+    if (p->endWeight > 0.0 && p->endNumber > 0) {
+        p->endsAt = st_calloc((p->genomeNumber * (2 * n + 1)) / 64 + 1, sizeof(uint64_t));
+        p->hasEnds = st_calloc(p->genomeNumber + 1, sizeof(bool));
+        bool any = 0;
+        for (int64_t i = 0; i < p->endNumber; i++) {
+            int64_t genome = p->endList[2 * i], end = p->endList[2 * i + 1];
+            if (p->kinds[llabs(end)] == CHAIN) {
+                int64_t k = genome * (2 * n + 1) + end + n;
+                p->endsAt[k >> 6] |= ((uint64_t) 1) << (k & 63);
+                p->hasEnds[genome] = 1;
+                any = 1;
+                if (p->near) {
+                    /*
+                     * And the node ends the chromosome comes to next, by way of chains that near adjacencies
+                     * pass over: from each place a sequence of the genome starts or stops at this end (nothing
+                     * beyond it but a stub).  The items are still linked as their sequences go.
+                     */
+                    for (int64_t j = p->endItemStarts[end + n]; j < p->endItemStarts[end + n + 1]; j++) {
+                        Item *item = &p->items[p->endItems[j]];
+                        int64_t beyond = item->leaving ? item->next : item->previous;
+                        if (item->genome != genome || (beyond >= 0 && p->kinds[llabs(p->items[beyond].end)] == CHAIN)) {
+                            continue;
+                        }
+                        int64_t l = p->endItems[j], passed = 0;
+                        for (int64_t steps = 0; steps < MAX_NEAR_NODES && (l = passNode(p, l, &passed)) >= 0
+                                && passed <= p->nearSkip; steps++) {
+                            int64_t m = genome * (2 * n + 1) + p->items[l].end + n;
+                            p->endsAt[m >> 6] |= ((uint64_t) 1) << (m & 63);
+                        }
+                    }
+                }
+            }
+        }
+        if (!any) {
+            free(p->endsAt);
+            p->endsAt = NULL;
+        } else {
+            for (int64_t node = 1; node <= n; node++) {
+                if (p->kinds[node] != CHAIN) {
+                    for (int64_t genome = 0; genome < p->genomeNumber; genome++) {
+                        int64_t k = genome * (n + 1) + node;
+                        p->present[k >> 6] |= ((uint64_t) 1) << (k & 63);
+                    }
+                }
+            }
+        }
     }
 
     // The genomes that have each node

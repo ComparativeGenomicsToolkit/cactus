@@ -299,6 +299,7 @@ static void testMedianReference_small(CuTest *testCase) {
         for (int64_t i = 0; i < 2; i++) {
             problems[i] = medianProblem_construct(nodeNumber);
             medianProblem_addInterval(problems[i], -firstStub, lastStub);
+            medianProblem_setEndWeight(problems[i], test % 3 == 0 ? 0.5 : 0.0); // Chromosome ends count, in a third
             if (test % 4 == 1) { // And near adjacencies, in a quarter
                 medianProblem_setNear(problems[i], 2000, test % 8 == 1, 0.5);
             }
@@ -333,12 +334,23 @@ static void testMedianReference_small(CuTest *testCase) {
                 addWalk(problems[1], genome, chainNumber, walk, walkLength, 0);
             } else if (walkLength > 1) { // In two pieces, neither reaching a stub
                 int64_t cut = st_randomInt(1, walkLength + 1);
+                bool chromosomes = st_random() < 0.5; // The pieces are whole chromosomes
                 for (int64_t i = 0; i < 2; i++) {
                     if (cut > 1) {
                         addWalk(problems[i], genome, chainNumber, walk + 1, cut - 1, 0);
                     }
                     if (cut < walkLength) {
                         addWalk(problems[i], genome, chainNumber, walk + cut, walkLength - cut, 0);
+                    }
+                    if (chromosomes) {
+                        if (cut > 1) {
+                            medianProblem_addEnd(problems[i], genome, walk[1]);
+                            medianProblem_addEnd(problems[i], genome, -walk[cut - 1]);
+                        }
+                        if (cut < walkLength) {
+                            medianProblem_addEnd(problems[i], genome, walk[cut]);
+                            medianProblem_addEnd(problems[i], genome, -walk[walkLength - 1]);
+                        }
                     }
                 }
             }
@@ -366,6 +378,58 @@ static void testMedianReference_small(CuTest *testCase) {
     st_logInfo("Median reference small test: %" PRIi64 " of %" PRIi64 " problems not solved without trying every order\n",
             shortNumber, testNumber);
     CuAssertTrue(testCase, shortNumber * 10 <= testNumber);
+}
+
+/*
+ * Chromosome ends.  Two nodes that the first genome has together in one chromosome, and the second
+ * has as a chromosome each: a fusion in the one or a fission in the other.  A third genome, further
+ * off, with no stubs of its own in the problem, decides: the order follows whichever of the two it
+ * has the nodes like, and without it the weightier of the two.
+ */
+static void testMedianReference_chromosomeEnds(CuTest *testCase) {
+    for (int64_t third = 0; third < 3; third++) { // None; with the nodes apart; with them together
+        MedianProblem *problem = medianProblem_construct(8);
+        medianProblem_setEndWeight(problem, 0.5);
+        medianProblem_addInterval(problem, -3, 4);
+        medianProblem_addInterval(problem, -5, 6);
+        medianProblem_addInterval(problem, -7, 8);
+        int64_t together = medianProblem_addGenome(problem, 1.0);
+        int64_t apart = medianProblem_addGenome(problem, 0.99);
+        int64_t togetherWalk[] = { 3, 1, 2, 4 }, apartWalk1[] = { 5, 1, 6 }, apartWalk2[] = { 7, 2, 8 };
+        addWalk(problem, together, 2, togetherWalk, 4, 0);
+        medianProblem_addEnd(problem, together, 1);
+        medianProblem_addEnd(problem, together, -2);
+        addWalk(problem, apart, 2, apartWalk1, 3, 0);
+        addWalk(problem, apart, 2, apartWalk2, 3, 0);
+        for (int64_t end = -2; end <= 2; end++) {
+            if (end != 0) {
+                medianProblem_addEnd(problem, apart, end);
+            }
+        }
+        if (third > 0) {
+            int64_t genome = medianProblem_addGenome(problem, 0.5);
+            int64_t walk[] = { 1, 2 };
+            if (third == 1) {
+                addWalk(problem, genome, 2, walk, 1, 0);
+                addWalk(problem, genome, 2, walk + 1, 1, 0);
+                medianProblem_addEnd(problem, genome, -1);
+                medianProblem_addEnd(problem, genome, 2);
+            } else {
+                addWalk(problem, genome, 2, walk, 2, 0);
+            }
+            medianProblem_addEnd(problem, genome, 1);
+            medianProblem_addEnd(problem, genome, -2);
+        }
+        medianProblem_solve(problem);
+        int64_t expectedTogether[] = { -3, 1, 2, 4, -5, 6, -7, 8 }, expectedApart[] = { -3, 4, -5, 1, 6, -7, 2, 8 };
+        checkOrder(testCase, problem, 8, third == 1 ? expectedApart : expectedTogether);
+        // Together: 2 for the first genome (two ends and the join), half of 0.99 twice for the second, and for
+        // the third half of 0.5 twice, with its own 0.5 for the join when it has it.  Apart: 1, 1.98, and 1.
+        double expectedScores[] = { 2.99, 3.98, 3.99 };
+        CuAssertDblEquals(testCase, expectedScores[third], medianProblem_getScore(problem), 1e-4);
+        CuAssertDblEquals(testCase, medianProblem_getScore(problem), medianProblem_score(problem, medianProblem_getOrder(problem)), 1e-9);
+        medianProblem_destruct(problem);
+    }
 }
 
 /*
@@ -414,6 +478,7 @@ static void testMedianReference_near(CuTest *testCase) {
 
 CuSuite *medianReferenceTestSuite(void) {
     CuSuite *suite = CuSuiteNew();
+    SUITE_ADD_TEST(suite, testMedianReference_chromosomeEnds);
     SUITE_ADD_TEST(suite, testMedianReference_near);
     SUITE_ADD_TEST(suite, testMedianReference_outgroupDecides);
     SUITE_ADD_TEST(suite, testMedianReference_outgroupsShare);
