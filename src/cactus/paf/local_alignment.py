@@ -1061,14 +1061,16 @@ def chain_alignments_splitting_ingroups_and_outgroups(job, ingroup_alignment_fil
         pair_secondary_files = []
         for i in pair_order:
             pair_size = ingroup_alignment_files[i].size
+            # sized as the ingroup chaining below
             pair_secondary_files.append(job.addChildJobFn(chain_alignments, [ingroup_alignment_files[i]],
                                                           [ingroup_alignment_names[i]], reference_event_name, params,
                                                           total_sequence_size=total_sequence_size,
                                                           delete_inputs=False,
-                                                          disk=6 * pair_size,
+                                                          disk=4 * pair_size,
+                                                          cores=chain_inverting_cores(pair_size, chain_split_min_size),
                                                           memory=cactus_clamp_memory(2 * min(pair_size,
                                                                                              chain_split_min_size)),
-                                                          walltime=cactus_walltime(200 * pair_size / 1e9,
+                                                          walltime=cactus_walltime(140 * pair_size / 1e9,
                                                                                    io_bytes=4 * pair_size)).rv())
         return job.addFollowOnJobFn(chain_alignments_splitting_ingroups_and_outgroups,
                                     ingroup_alignment_files, ingroup_alignment_names,
@@ -1081,15 +1083,20 @@ def chain_alignments_splitting_ingroups_and_outgroups(job, ingroup_alignment_fil
     chained_ingroup_alignments = job.addChildJobFn(chain_alignments, ingroup_alignment_files,
                                                    ingroup_alignment_names, reference_event_name, params,
                                                    total_sequence_size=total_sequence_size,
-                                                   disk=6 * ingroup_size,
+                                                   # the concatenated pafs, the split of them and their
+                                                   # inverses (2x), and room for the inputs in the cache
+                                                   # as they download (the pair chaining keeps them)
+                                                   disk=4 * ingroup_size,
+                                                   cores=chain_inverting_cores(ingroup_size, chain_split_min_size),
                                                    memory=cactus_clamp_memory(2 * min(ingroup_size,
                                                                                       chain_split_min_size)),
-                                                   # concat every input paf, paffy invert it (65 s/GB
-                                                   # of paf at p99 in the 577-way blast logs) and
-                                                   # paffy split_file the result (~69 s/GB, taken
-                                                   # from the measured paffy filter, which is the
-                                                   # closest thing to it we have timings for)
-                                                   walltime=cactus_walltime(200 * ingroup_size / 1e9,
+                                                   # concat every input paf and paffy split_file it
+                                                   # (~69 s/GB, taken from the measured paffy filter,
+                                                   # which is the closest thing to it we have timings
+                                                   # for), then paffy invert it (65 s/GB of paf at p99
+                                                   # in the 577-way blast logs) on the second core,
+                                                   # with split_file splitting the inverses as they come
+                                                   walltime=cactus_walltime(140 * ingroup_size / 1e9,
                                                                             io_bytes=4 * ingroup_size)).rv()
 
     # Separately pick the primary of the outgroups to the ingroups. By setting include_inverted_alignments=False
@@ -1208,6 +1215,15 @@ def chain_memory(paf_path):
                                CHAIN_MEM_PER_QUERY_BASE * paf_query_bases(paf_path))
 
 
+def chain_inverting_cores(paf_size, chain_split_min_size):
+    """ Cores for a chain_alignments job with include_inverted_alignments on paf_size bytes of input.  One that is
+    split (it is bigger than chainSplitMinSize) runs paffy invert and paffy split_file at once, so give it a second
+    core where there is one: Toil refuses a job that asks for more than --maxCores """
+    if paf_size <= chain_split_min_size:
+        return 1
+    return min(2, int(os.environ.get('CACTUS_MAX_CORES', 2)))
+
+
 def chain_alignments(job, alignment_files, alignment_names, reference_event_name, params,
                      include_inverted_alignments=True, total_sequence_size=0, delete_inputs=True):
     """Merge all input PAFs, split by query contig, run the full chain/tile/trim/filter
@@ -1220,15 +1236,25 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
 
     concat_global_files(job, alignment_files, merged_path, delete=delete_inputs)
 
-    if include_inverted_alignments:
-        inv_path = os.path.join(work_dir, 'merged_copy.paf')
-        shutil.copyfile(merged_path, inv_path)
-        cactus_call(parameters=['paffy', 'invert', '--inputFile', inv_path], outfile=merged_path, outappend=True,
-                    job_memory=job.memory)
-        os.remove(inv_path) # Clean up to reduce disk space on large jobs
+    chain_split_min_size = int(params.find("blast").attrib.get("chainSplitMinSize", "1000000000"))
+
+    # The alignments are followed by their inverses, in the same order:
+    #   paffy invert --inputFile merged.paf | cat merged.paf -
+    # which reads the merged paf twice and writes neither half again.  It used to be copied, for invert to read while
+    # its output was appended to the original, and split_file then read both back: in a run of five salamander
+    # genomes (660 GB of ingroup paf, on one core) the concat and the copy took 1.9 h, the invert 2.25 h and the
+    # split_file of the 1.3 TB result 2.0 h.
+    if include_inverted_alignments and os.path.getsize(merged_path) <= chain_split_min_size:
+        # The inverses may take the total over chainSplitMinSize, which decides whether it is split, so write it
+        # out to see: it is at most twice that.  A bigger input is over it whatever the inverses add, and is
+        # streamed into split_file below
+        merged_with_inverted_path = os.path.join(work_dir, 'merged_with_inverted.paf')
+        cactus_call(parameters=[['paffy', 'invert', '--inputFile', merged_path], ['cat', merged_path, '-']],
+                    outfile=merged_with_inverted_path, job_memory=job.memory)
+        os.replace(merged_with_inverted_path, merged_path)
+        include_inverted_alignments = False
 
     merged_size = os.path.getsize(merged_path)
-    chain_split_min_size = int(params.find("blast").attrib.get("chainSplitMinSize", "1000000000"))
 
     if merged_size <= chain_split_min_size:
         # Small input: run the full pipeline in a single job, no split overhead
@@ -1244,18 +1270,29 @@ def chain_alignments(job, alignment_files, alignment_names, reference_event_name
     # Large input: split by query contig and run per-contig jobs in parallel
     contig_group_size = int(params.find("blast").attrib.get("chainContigGroupSize", "10000000"))
     split_prefix = os.path.join(work_dir, 'split_')
-    cactus_call(parameters=['paffy', 'split_file', '--inputFile', merged_path,
-                            '--query', '--prefix', split_prefix, '--minLength', str(contig_group_size),
-                            '--logLevel', getLogLevelString()],
-                job_memory=job.memory)
+    split_cmd = ['paffy', 'split_file', '--query', '--prefix', split_prefix, '--minLength', str(contig_group_size),
+                 '--logLevel', getLogLevelString()]
+    if include_inverted_alignments:
+        # split_file reads the alignments then their inverses from the pipe, the same records in the same order as
+        # from a file holding both, so the split files are the same.  Neither half is written out, and paffy invert
+        # (82 MB/s of paf in the run above, the slower of the two) runs while split_file (185 MB/s) splits its
+        # output, rather than before it: the job asks for a second core when this is the path it will take
+        cactus_call(parameters=[['paffy', 'invert', '--inputFile', merged_path], ['cat', merged_path, '-'], split_cmd],
+                    job_memory=job.memory)
+    else:
+        cactus_call(parameters=split_cmd + ['--inputFile', merged_path], job_memory=job.memory)
+    os.remove(merged_path)
 
     # glob's order is the directory's, which differs between filesystems and so between runs: sort, so the merged
     # output (and everything cactus_consolidated does with it) comes out the same.  The names are the contigs', or
     # small_<i> for the files grouping small contigs, and which contig goes in which file depends only on the input
     split_paths = sorted(glob.glob(split_prefix + '*.paf'))
     processed_rvs = []
+    # what the merged paf would have been, inverses included where they were only streamed
+    merged_size = 0
     for split_path in split_paths:
         split_size = os.path.getsize(split_path)
+        merged_size += split_size
         split_memory = chain_memory(split_path)
         split_file_id = job.fileStore.writeGlobalFile(split_path)
         processed_rvs.append(
