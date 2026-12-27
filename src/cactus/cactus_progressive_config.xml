@@ -527,7 +527,8 @@
 	     another chain (0.5: the breakpoint distance of genomes with several chromosomes).  0: chromosome ends do not count.
 	     nearSkip: two chains that a sequence goes between by way of other chains, of no more than this many bases in all, count
 	     for half an adjacency, and the join is kept (and in the flowers nested in it).  It is what keeps a chain's neighbours
-	     together where the order has put a small repeat of it somewhere else.  0: off.
+	     together where the order has put a small repeat of it somewhere else.  0: off.  (500, not 1000: 1000 kept more wrong joins on
+	     busco5 and evolver mammals, for no more contiguity.)
 	     nearCopies: as nearSkip, the chains a genome passes more than once not counting towards it, whatever their size (1: on).
 	     span: a join that a sequence goes straight across is kept, where the order has between its two ends only other genomes'
 	     chains, of no more than this many bases in all.  -1: off.
@@ -555,7 +556,7 @@
 		makeScaffolds="1"
 		ordering="median"
 		endWeight="0.5"
-		nearSkip="1000"
+		nearSkip="500"
 		nearCopies="1"
 		span="1000"
 		outgroupWeight="1.2"
