@@ -658,14 +658,22 @@ class TestCase(unittest.TestCase):
             self.assertEqual(get_hspz_lastz_memory(None, 32, human, mouse), 32 * gib)
 
     def test_hspz_memory(self):
-        """ hspZ's job has 6 bytes a base of the pair: it had 4.3 at the most on 16 whole-genome pairs """
+        """ hspZ's job has 24 GiB and 2.5 bytes a base of the pair: small pairs used up to 3.5 bytes a base, salamanders
+        no more than 1.45, and the most of any for its size was 30.6 GiB on 10.4 Gbp """
         from collections import namedtuple
         from cactus.paf.local_alignment import get_hspz_memory
         Genome = namedtuple('Genome', 'size')
         gib = 2**30
         with unittest.mock.patch.dict(os.environ, {'CACTUS_MAX_MEMORY': str(2**50), 'CACTUS_DEFAULT_MEMORY': str(gib)}):
-            self.assertEqual(get_hspz_memory(Genome(3130929248), Genome(2755506813)), 6 * (3130929248 + 2755506813))
-            self.assertEqual(get_hspz_memory(Genome(600000), Genome(600000)), 2 * gib)
+            self.assertEqual(get_hspz_memory(Genome(3130929248), Genome(2755506813)),
+                             24 * gib + int(2.5 * (3130929248 + 2755506813)))
+            self.assertEqual(get_hspz_memory(Genome(600000), Genome(600000)), 24 * gib + 3000000)
+            # what the pairs measured used, with a margin: birds (2.07 Gbp, 6.7 GiB), the 10.4 Gbp pair (30.6 GiB) and
+            # axolotl against a newt (52.8 Gbp, 69.1 GiB)
+            for size, used in ((2.07e9, 6.7 * gib), (10.43e9, 30.6 * gib), (52.81e9, 69.1 * gib)):
+                self.assertGreater(get_hspz_memory(Genome(size / 2), Genome(size / 2)), 1.5 * used)
+            # and about half of what 6 bytes a base gave the salamanders
+            self.assertLess(get_hspz_memory(Genome(29.41e9), Genome(23.40e9)), 0.55 * 6 * 52.81e9)
 
     def test_chunk_size(self):
         """ hspZ takes whole genomes, which KegAlign cannot: each aligner's chunk size, and what depends on it """

@@ -105,9 +105,15 @@ def get_lastz_walltime(distance, params, chunk_a, chunk_b):
         if gpu:
             # with a GPU the table is for a pair of full bigChunkSize chunks, and hspZ's chunks can be bigger
             # (hspzChunkSize): a pair of those takes what the pairs of bigChunkSize chunks they would have been cut
-            # into would, which past bigChunkSize grows with the product of the two sizes.  The hspZ jobs of a
-            # busco5 run (16 whole-genome pairs of 1.3 to 6.8 Gbp, every one of them in the default class) took 140
-            # s for each Gbp of one genome times Gbp of the other at the most, human and mouse 1,177 s
+            # into would, which past bigChunkSize grows with the product of the two sizes.  hspZ's time does too: on
+            # nine pairs with a salamander (of 20 to 29 Gbp, against another or against a genome of 3.8 to 5.4 Gbp, in
+            # the default class) it took 13 to 62 s for each Gbp of one genome times Gbp of the other, but 41 to 660 s
+            # for each Gbp of the pair.  The table makes that product 119 s, 1.9 times the most any of them took, but
+            # the classes are not in the same proportions for hspZ as for lastz: two newts of 24.5 and 23.4 Gbp
+            # in class one took 5,744 s, 10 s a Gbp times Gbp, where the table makes it 9.7, so the product cannot come
+            # down for the default class without coming down for that one.  By the sum alone, they would have been
+            # asked for 3,490 s.  The pairs of busco5 and birds7 (1.1 to 6.8 Gbp, below bigChunkSize) took at most
+            # 0.71 of the estimate
             scale = max(scale, chunk_a.size * chunk_b.size / chunk_size**2)
         base *= scale
     return base
@@ -128,14 +134,21 @@ def get_lastz_params(genome_A, genome_B, distance, params):
     return lastz_params
 
 
-# Memory for hspZ, for each byte of the pair of genomes it is given.  In a busco5 run (human, mouse, opossum, chicken,
-# gar: 16 whole-genome pairs of 1.3 to 6.8 Gbp) it had 4.3 at the most, by Slurm's samples, 19.7 GB on human and mouse
-HSPZ_MEMORY_PER_BASE = 6
+# Memory for hspZ's job, for each byte of the pair of genomes it is given, on top of HSPZ_MEMORY_OVERHEAD.  What it
+# uses is not in proportion to the pair, by Slurm's samples: up to 3.5 bytes a base on the pairs of birds7 (1.1 to 2.8
+# Gbp, 8.1 GiB at most), 1.8 to 3.2 on those of busco5 (1.3 to 6.8 Gbp, 11.4 GiB at most), but 1.2 to 1.45 on the
+# pairs with a salamander (24 to 53 Gbp, 69.1 GiB at most, axolotl and a newt).  Bytes a base alone have to be well
+# above the small pairs' 3.5, and the 6 they were gave salamanders 4.1 to 5.1 times what they used.  One pair between,
+# a caecilian and an ancestor of newts (10.4 Gbp), used 30.6 GiB, 3.15 bytes a base: it is the closest to its request,
+# at 1.58 times what it used, where the salamanders have 2.1 to 2.8 times, and the smaller pairs 3.2 or more.  Each
+# GPU beyond the first (--gpu N) added about 1.5 GiB on human and mouse, which the overhead covers
+HSPZ_MEMORY_PER_BASE = 2.5
+HSPZ_MEMORY_OVERHEAD = 24 * 2**30
 
 
 def get_hspz_memory(genome_A, genome_B):
     """ The memory of hspZ's job (run_hspz), which has cactus-hspz make 2bit files of the pair and run hspZ on them """
-    return cactus_clamp_memory(max(2**31, HSPZ_MEMORY_PER_BASE * (genome_A.size + genome_B.size)))
+    return cactus_clamp_memory(HSPZ_MEMORY_OVERHEAD + HSPZ_MEMORY_PER_BASE * (genome_A.size + genome_B.size))
 
 
 # Memory for each lastz of the job that runs one a core on hspZ's segments (cactus-hspz --segmentsIn), and at most
@@ -834,6 +847,10 @@ def make_chunked_alignments(job, event_a, genome_a, event_b, genome_b, distance,
             else:
                 memory = max(200000000, 15*(chunk_a.size+chunk_b.size))
             disk = max(4*(chunk_a.size+chunk_b.size), memory)
+            if mappingFn is run_hspz:
+                # hspZ's job holds the pair as FASTA and as 2bit, and the segment files and bins it leaves: 5 bytes
+                # a base of the pair on two newts (46 Gbp, with 160.8 GB of segment files), more than 4 or its memory
+                disk = max(disk, 6*(chunk_a.size+chunk_b.size))
             if mappingFn is run_lastz and gpu and not lastz_memory:
                 # KegAlign, which has a lastz on each of the job's cores at once
                 memory = get_kegalign_memory(memory, cores, chunk_a, chunk_b)
