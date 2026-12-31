@@ -51,20 +51,26 @@ def main():
 
     parser.add_argument("halFile", help = "HAL file to convert to MAF")
     parser.add_argument("outputMAF", help = "Output MAF (will be gzipped if ends in .gz). Suffix with .taf or .taf.gz if you want TAF output")
-    parser.add_argument("--batchSize", type=int, help = "Number of chunks for each hal2maf batch", default=None)
-    parser.add_argument("--batchCount", type=int, help = "Number of hal2maf batches [default 1 unless --batchSize set]", default=None)
+    parser.add_argument("--batchSize", type=int, help = "Number of chunks for each hal2maf batch (ignored on a HAL format 3 alignment, which is not cut into chunks)", default=None)
+    parser.add_argument("--batchCount", type=int, help = "Number of hal2maf batches [default 1 unless --batchSize set]. On a HAL format 3 alignment: number of hal maf jobs for each --outType, each given whole reference sequences (or --bedRanges / --start intervals), so there are never more than there are of those", default=None)
     parser.add_argument("--batchCores", type=int, help = "Number of cores for each hal2maf batch.")
     parser.add_argument("--batchMemory", type=human2bytesN,
                         help="Memory in bytes for each hal2maf batch (defaults to an estimate based on the input data size). "
                         "Standard suffixes like K, Ki, M, Mi, G or Gi are supported (default=bytes))", default=None)
-    parser.add_argument("--chunkSize", type=int, help = "Size of chunks to operate on [default=100000].", default=100000)
+    parser.add_argument("--chunkSize", type=int, help = "Size of chunks to operate on [default=100000] (ignored on a HAL format 3 alignment, which is not cut into chunks).", default=100000)
     parser.add_argument("--batchParallelHal2maf", type=int, help = "Number of hal2maf commands to be executed in parallel in batch. Use to throttle down number of concurrent jobs to save memory. [default=batchCores]", default=None)
     parser.add_argument("--batchParallelTaf", type=int, help = "Number of taf normalization command chains to be executed in parallel in batch. Use to throttle down number of concurrent jobs to save memory. [default=batchCores]", default=None)    
     parser.add_argument("--onlyOrthologs", action="store_true", help = "Run hal2maf with --onlyOrthologs option which attempts to  keep only duplications that are also separate in ancestor")
 
     # newer output type selection option
     parser.add_argument("--outType", nargs='+', default=['norm'], choices=["raw", "norm", "single", "single-ref", "consensus"],
-                        help="Select which kind of postprocessing to apply to the hal2maf output. Multiple selections allowed. raw: return hal2maf output as-is; norm: run taffy normalization to merge adjacent blocks where possible; single: heuristically choose single, most similar homolog for each species for each (normalized) block using mafDuplicateFilter (on a HAL format 3 alignment, hal maf --singleCopy instead keeps each genome's copy most syntenic with the reference); single-ref: like single but only filter duplicates of the reference genome (keeping the true reference / first row), leaving all other species untouched; consensus:  squish all duplicate rows for each (normalized) block into a single conensus row using maf_stream (not available on a HAL format 3 alignment). [default=norm]")
+                        help="Which MAFs to write. Multiple selections allowed: with several, each but norm has its type added to the name of the output, before the extension. "
+                        "raw: only the columns with a reference base, in small blocks as hal2maf cuts them (no insertions relative to the reference). "
+                        "norm: the full alignment on the reference: insertions of up to --maximumGapLength bases are added to the raw columns, and adjacent blocks merged where possible (by taffy norm, or on a HAL format 3 alignment by hal maf itself). A genome can have several rows in a block. "
+                        "single: norm with no more than one row per genome in a block. On HDF5, mafDuplicateFilter chooses the row most similar to the others, block by block. On HAL format 3, hal maf --singleCopy keeps each genome's copy most syntenic with the reference (do not run taffy norm on its output, which would put genomes in a block twice). "
+                        "single-ref: norm with no more than one row for the reference genome in a block, and any number for the others. "
+                        "consensus: norm with all the rows of a genome in a block made into one consensus row by maf_stream (not available on HAL format 3). "
+                        "For cactus-phast and cactus-maf2bigmaf, use single (or raw) from a HAL format 3 alignment. [default=norm]")
     # new dupe-handler option
 
     # toggle taffy indexing
@@ -72,7 +78,7 @@ def main():
     
     # pass through a subset of hal2maf options
     parser.add_argument("--refGenome", required=True,
-                        help="name of reference genome (root if empty)",
+                        help="name of reference genome (can be an ancestor)",
                         default=None)
     parser.add_argument("--refSequence",
                         help="subset to this contig in reference genome (multiple allowed) [default=all]",
@@ -107,19 +113,21 @@ def main():
     
     # pass through taffy norm options
     parser.add_argument("--maximumBlockLengthToMerge",
-                        help="Only merge together any two adjacent blocks if one or both is less than this many bases long, [default: see taffy norm -h]",
+                        help="Only merge together any two adjacent blocks if one or both is less than this many bases long, [default: see taffy norm -h]. "
+                        "On a HAL format 3 alignment this is hal maf --minBlockLen, which is off by default: blocks are merged whatever their length. "
+                        "0 is refused there, as it would not merge the least but the most: use --outType raw for blocks that are not merged",
                         type=int,
                         default=None)
     parser.add_argument("--maximumGapLength",
-                         help="Only merge together two adjacent blocks if the total number of unaligned bases between the blocks is less than this many bases, [default: see taffy norm -h]",
+                         help="Only merge together two adjacent blocks if the total number of unaligned bases between the blocks is less than this many bases, [default: see taffy norm -h]. On a HAL format 3 alignment this is hal maf --joinGap",
                          type=int,
                          default=None)
     parser.add_argument("--fractionSharedRows",
-                        help="The fraction of rows between two blocks that need to be shared for a merge, [default: see taffy norm -h]",
+                        help="The fraction of rows between two blocks that need to be shared for a merge, [default: see taffy norm -h] (not available on a HAL format 3 alignment)",
                         type=float,
                         default=None)
     parser.add_argument("--filterGapCausingDupes",
-                        help="Turn on (experimental) taffy norm -d filter that removes duplications that would induce gaps > maximumGapLength [default=Off, except when producing --outType single]",
+                        help="Turn on (experimental) taffy norm -d filter that removes duplications that would induce gaps > maximumGapLength [default=Off, except when producing --outType single] (not available on a HAL format 3 alignment)",
                         action="store_true")
 
     # coverage options
@@ -173,11 +181,11 @@ def main():
     if options.bedRanges and not options.bedRanges.endswith('.bed'):
         raise RuntimeError('file passed to --bedRanges must end with .bed')
 
-    # HAL format 3 is exported by hal maf, one job per output type with no chunks or batches.  A
+    # HAL format 3 is exported by hal maf, in --batchCount jobs per output type with no chunks.  A
     # remote HAL's format is only known once it is read, in hal2maf_ranges, which checks again
     check_hal_importable(options.halFile)
     if os.path.isfile(options.halFile) and is_hal_format3(options.halFile):
-        hal3_check_options(options)
+        hal3_check_options(options, logger)
 
     if options.coverageSexChroms or options.coverageGapThresholds:
         logger.warning('Toggling --coverage on because --coverageSexChroms and/or --coverageGapThresholds was set')
@@ -272,10 +280,10 @@ def hal2maf_workflow(job, hal_id, bed_id, options, config):
     hal2maf_ranges_job = job.addChildJobFn(hal2maf_ranges, hal_id, bed_id, options, cores=1, disk=hal_id.size,
                                            walltime=cactus_walltime(300, io_bytes=hal_id.size))
     chunks, genome_list = hal2maf_ranges_job.rv(0), hal2maf_ranges_job.rv(1)
-    # HAL format 3, and the intervals that hal maf exports in place of the chunks
-    format3, intervals = hal2maf_ranges_job.rv(2), hal2maf_ranges_job.rv(3)
+    # HAL format 3, the intervals that hal maf exports in place of the chunks, and how many genomes have rows
+    format3, intervals, n_row_genomes = (hal2maf_ranges_job.rv(i) for i in (2, 3, 4))
     hal2maf_all_job = hal2maf_ranges_job.addFollowOnJobFn(hal2maf_all, hal_id, chunks, genome_list, options, config,
-                                                          format3, intervals, walltime=cactus_walltime())
+                                                          format3, intervals, n_row_genomes, walltime=cactus_walltime())
     hal2maf_merge_job = hal2maf_all_job.addFollowOnJobFn(hal2maf_merge_all, hal2maf_all_job.rv(), options, genome_list,
                                                          format3, disk=hal_id.size, walltime=cactus_walltime())
     hal2maf_ranges_job.addFollowOn(hal2maf_merge_job)
@@ -294,7 +302,8 @@ def hal2maf_ranges(job, hal_id, bed_id, options):
 
     format3 = is_hal_format3(hal_path)
     if format3:
-        hal3_check_options(options, warn=False)
+        # main() has warned of the options that are ignored, unless the HAL is a URL
+        hal3_check_options(options, RealtimeLogger if '://' in options.halFile else None)
     res = cactus_call(parameters=hal_stats_command(hal_path) + [hal_path, '--sequenceStats', options.refGenome],
                       check_output=True)
     ref_sequence_lengths = {}
@@ -365,19 +374,36 @@ def hal2maf_ranges(job, hal_id, bed_id, options):
     genome_list = sorted(list(genome_ranks.keys()),
                          key = lambda genome : abs(genome_ranks[genome] - genome_ranks[options.refGenome]))
     assert genome_list[0] == options.refGenome
-    return chunks, genome_list, format3, raw_intervals
+    # the genomes that the options leave rows for
+    row_root = mc_tree.getNodeId(options.rootGenome) if options.rootGenome else None
+    row_genomes = {mc_tree.getName(node) for node in mc_tree.preOrderTraversal(row_root)
+                   if mc_tree.isLeaf(node) or not options.noAncestors}
+    if options.targetGenomes:
+        row_genomes &= set(options.targetGenomes.split(','))
+    return chunks, genome_list, format3, raw_intervals, len(row_genomes | {options.refGenome})
 
-def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False, intervals=None):
-    """ make a job for each batch of chunks (HAL format 3: one hal maf job for all the intervals) """
+def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False, intervals=None, n_row_genomes=None):
+    """ make a job for each batch of chunks (HAL format 3: for each batch of intervals and output type) """
     if format3:
-        ref_mb = sum(end - start for _, start, end in intervals) / 1e6
-        return [job.addChildJobFn(hal3_maf, hal_id, intervals, genome_list, options, config,
-                                  cores=options.batchCores,
-                                  memory=options.batchMemory if options.batchMemory else
-                                  cactus_clamp_memory(HAL3_MAF_MEMORY_BASE + HAL3_MAF_MEMORY_PER_THREAD * options.batchCores),
-                                  disk=math.ceil(2.5 * hal_id.size),
-                                  walltime=cactus_walltime(hal3_maf_walltime(ref_mb, genome_list, options),
-                                                           io_bytes=hal_id.size)).rv()]
+        # a job per output type as well as per batch: each has its own walltime and disk, and one that
+        # fails is run again without the others
+        batches = hal3_batches(intervals, options.batchCount)
+        RealtimeLogger.info('Exporting {} interval(s) of {} with hal maf in {} batch(es), each a job per output type'.format(
+            len(intervals), options.refGenome, len(batches)))
+        # hal2maf_merge joins several batches as MAF (and makes the TAF, if asked)
+        as_maf = len(batches) > 1
+        batch_results = []
+        for batch in batches:
+            out_bytes = hal3_maf_output_bytes(batch, n_row_genomes, options, as_maf)
+            batch_results.append({out_type : job.addChildJobFn(
+                hal3_maf, hal_id, batch, genome_list, options, config, out_type, as_maf,
+                cores=options.batchCores,
+                memory=options.batchMemory if options.batchMemory else
+                cactus_clamp_memory(HAL3_MAF_MEMORY_BASE + HAL3_MAF_MEMORY_PER_THREAD * options.batchCores),
+                disk=hal_id.size + out_bytes,
+                walltime=cactus_walltime(hal3_maf_walltime(batch, genome_list, options, out_type),
+                                         io_bytes=hal_id.size + out_bytes)).rv() for out_type in options.outType})
+        return batch_results
     num_batches = options.batchCount
     if not num_batches:
         # default to 1 unless batch_size is set
@@ -724,57 +750,100 @@ def hal2maf_batch(job, hal_id, batch_chunks, genome_list, options, config):
         
     return out_dict            
 
-# HAL format 3: hal maf exports every interval in one job, on --batchCores threads, in place of the
-# chunks, batches and GNU parallel of hal2maf + taffy norm (its output is the same for any number of
-# threads).  Measured: 0.044 (apes) to 0.055 (evolver) core-seconds per reference Mb per genome,
-# and 0.2-0.6 GB at 1-4 threads on 14-57 genomes, ~0.5 GB more a thread on a whole fish
-# chromosome.  Not yet fitted on the 577-way: the constants below leave about 2x room.
-HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME = 0.1
+# HAL format 3: hal maf exports whole intervals on a job's --batchCores threads, in place of the chunks
+# and GNU parallel of hal2maf + taffy norm (its output is the same for any number of threads).  The
+# numbers below are from windows of 0.5 to 5 Mb of evolver, apes (15 genomes, ancestors included), ten
+# mammals (23) and fish (57), at 3 threads, the times on a busy machine (give or take a third).  Beyond
+# that they are guesses: no alignment of hundreds of genomes has been measured.
+# Core-seconds per reference Mb per genome of the alignment: from 0.006 (a fish that little aligns to) to
+# 0.27 (raw, compressed, on evolver).  Few came over this, and cactus_walltime() allows for more
+HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME = 0.2
+# Up to 1.2 GB was used; a whole fish chromosome took ~0.5 GB more for each thread
 HAL3_MAF_MEMORY_BASE = 2 * 1024**3
 HAL3_MAF_MEMORY_PER_THREAD = 1024**3
 # hal maf --singleCopy (outType single) chains each genome's pieces against the reference to pick
-# its copy: about 1.8 times the CPU of the same export without it
+# its copy: up to 2.8 times the CPU of the same export without it (1.4 in the middle)
 HAL3_MAF_SINGLE_COPY_COST = 1.8
+# and to do it reads up to 200 kb on either side of each interval, however short that is: 1 (apes) to
+# 4 (mammals) ms per interval per genome on top.  Whole sequences have nothing on either side, so this
+# is too much for them, but little next to the rest unless they are very short
+HAL3_MAF_SINGLE_COPY_SECS_PER_INTERVAL_PER_GENOME = 0.004
+# Bytes of output per reference base per genome that has rows, for the job's disk (the size of the HAL
+# says nothing of it): just over the most measured, 2.87, 0.56, 3.60 and 0.53, all on evolver (raw for
+# MAF, norm for TAF).  Most are half of that or less.  Not made any safer, as Toil refuses to run a job
+# that asks for more disk than there is, but only warns of one that uses more than it asked for
+HAL3_MAF_BYTES_PER_BASE_PER_GENOME = {'.maf': 3, '.maf.gz': 0.6, '.taf': 4, '.taf.gz': 0.6}
 
-def hal3_check_options(options, warn=True):
+def hal3_batches(intervals, batch_count):
+    """ the intervals, in order, in at most batch_count runs of about as many bases each.  hal maf
+    exports each interval by itself, so the batches' MAFs one after the other hold the blocks of
+    one export of them all.  A run is only cut between intervals: an interval is never split,
+    which would lose the insertions at the cut and could change --singleCopy's choice there """
+    batch_count = max(1, min(batch_count or 1, len(intervals)))
+    target = sum(end - start for _, start, end in intervals) / batch_count
+    batches, size = [[]], 0
+    for interval in intervals:
+        length = interval[2] - interval[1]
+        if batches[-1] and len(batches) < batch_count and size + length / 2 > target * len(batches):
+            batches.append([])
+        batches[-1].append(interval)
+        size += length
+    return batches
+
+def hal3_maf_ext(options, as_maf=False):
+    """ extension of what hal maf writes: the output's, or .maf[.gz] for a batch to be merged """
+    gz = '.gz' if options.outputMAF.endswith('.gz') else ''
+    return ('.maf' if as_maf or options.outputMAF.endswith(('.maf', '.maf.gz')) else '.taf') + gz
+
+def hal3_maf_output_bytes(intervals, n_row_genomes, options, as_maf=False):
+    """ estimated size of one output type of these intervals """
+    ref_bases = sum(end - start for _, start, end in intervals)
+    return 2**20 + math.ceil(HAL3_MAF_BYTES_PER_BASE_PER_GENOME[hal3_maf_ext(options, as_maf)] * ref_bases * n_row_genomes)
+
+def hal3_check_options(options, log=None):
     """ the options a HAL format 3 export cannot honour (hal maf has no equivalent): refuse them;
-    and with warn, before main() fills in the batch defaults, say those it has no use for (it
-    neither chunks nor batches) are ignored """
-    for opt, name in [(options.fractionSharedRows, '--fractionSharedRows'),
+    and, given a log to say it in, warn that those it has no use for (it does not chunk) are ignored """
+    for opt, name in [(options.fractionSharedRows is not None, '--fractionSharedRows'),
                       (options.filterGapCausingDupes, '--filterGapCausingDupes')]:
         if opt:
             raise RuntimeError('{} is not supported on a HAL format 3 alignment, which is exported by hal maf '
                                '(it has no equivalent)'.format(name))
+    if options.maximumBlockLengthToMerge == 0:
+        # taffy norm -m 0 merges nothing, but hal maf --minBlockLen 0 is its default, no lower limit
+        raise RuntimeError('--maximumBlockLengthToMerge 0 is not supported on a HAL format 3 alignment, where it would '
+                           'merge blocks of any length: use --outType raw for blocks that are not merged')
     if 'consensus' in options.outType:
         raise RuntimeError('--outType consensus is not supported on a HAL format 3 alignment: use single, single-ref '
                            'or norm')
-    if not warn:
-        return
-    ignored = [name for opt, name in [(options.batchSize, '--batchSize'), (options.batchCount, '--batchCount'),
-                                      (options.batchParallelHal2maf, '--batchParallelHal2maf'),
-                                      (options.batchParallelTaf, '--batchParallelTaf'),
+    # --batchParallel* are set to --batchCores by main() when not given
+    ignored = [name for opt, name in [(options.batchSize, '--batchSize'),
+                                      (options.batchParallelHal2maf not in (None, options.batchCores), '--batchParallelHal2maf'),
+                                      (options.batchParallelTaf not in (None, options.batchCores), '--batchParallelTaf'),
                                       (options.chunkSize != 100000, '--chunkSize')] if opt]
-    if ignored:
-        logger.warning('Ignoring {} on a HAL format 3 alignment: hal maf exports it in one job on --batchCores '
-                       'threads, with no chunks or batches'.format(', '.join(ignored)))
+    if log and ignored:
+        log.warning('Ignoring {} on a HAL format 3 alignment: hal maf exports whole reference sequences (or the '
+                    'intervals given) on --batchCores threads, in --batchCount jobs per output type'.format(', '.join(ignored)))
 
-def hal3_maf_walltime(ref_mb, genome_list, options):
-    """ estimated seconds for hal3_maf: one hal maf run per output type, each spread over the job's
-    cores (nothing runs after them) """
+def hal3_maf_walltime(intervals, genome_list, options, out_type):
+    """ estimated seconds for hal3_maf: one hal maf run, of one output type, spread over the job's
+    cores (nothing runs after it) """
     n_genomes = max(1, len(genome_list))
-    runs = sum(HAL3_MAF_SINGLE_COPY_COST if t == 'single' else 1 for t in set(options.outType))
-    return HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME * ref_mb * n_genomes * runs / max(1, options.batchCores or 1)
+    ref_mb = sum(end - start for _, start, end in intervals) / 1e6
+    core_secs = HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME * ref_mb * n_genomes
+    if out_type == 'single':
+        core_secs = (core_secs * HAL3_MAF_SINGLE_COPY_COST +
+                     HAL3_MAF_SINGLE_COPY_SECS_PER_INTERVAL_PER_GENOME * len(intervals) * n_genomes)
+    return core_secs / max(1, options.batchCores or 1)
 
-def hal3_maf(job, hal_id, intervals, genome_list, options, config):
-    """ HAL format 3: make every output type with hal maf, over all the intervals at once on the
-    job's cores, one run per type.  raw is hal maf --joinGap 0 --breakFrac 0 (hal2maf's columns
-    and block cuts); norm is hal maf's own joining (taffy norm's, with --maximumGapLength as
-    --joinGap and --maximumBlockLengthToMerge as --minBlockLen); single-ref is norm with
-    --refSingleCopy; single is norm with --singleCopy, which keeps one copy of each genome, the
-    one most syntenic with the reference, in place of the HDF5 path's mafDuplicateFilter.  Its
-    output must not be normalized again: taffy norm would merge its blocks and put a genome in a
-    block twice.  consensus is refused by hal3_check_options.  hal maf writes TAF and BGZF
-    itself """
+def hal3_maf(job, hal_id, intervals, genome_list, options, config, out_type, as_maf=False):
+    """ HAL format 3: make one output type of these intervals with hal maf, on the job's cores.
+    raw is hal maf --joinGap 0 --breakFrac 0 (hal2maf's columns and block cuts); norm is hal maf's
+    own joining (taffy norm's, with --maximumGapLength as --joinGap and
+    --maximumBlockLengthToMerge as --minBlockLen); single-ref is norm with --refSingleCopy; single
+    is norm with --singleCopy, which keeps one copy of each genome, the one most syntenic with the
+    reference, in place of the HDF5 path's mafDuplicateFilter.  Its output must not be normalized
+    again: taffy norm would merge its blocks and put a genome in a block twice.  consensus is
+    refused by hal3_check_options.  hal maf writes TAF and BGZF itself """
     work_dir = job.fileStore.getLocalTempDir()
     hal_path = os.path.join(work_dir, os.path.basename(options.halFile.replace(' ', '.')))
     RealtimeLogger.info("Reading HAL file from job store to {}".format(hal_path))
@@ -783,12 +852,9 @@ def hal3_maf(job, hal_id, intervals, genome_list, options, config):
     with open(bed_path, 'w') as bed_file:
         for seq, start, end in intervals:
             bed_file.write('{}\t{}\t{}\n'.format(seq, start, end))
+    out_path = os.path.join(work_dir, 'out.{}{}'.format(out_type, hal3_maf_ext(options, as_maf)))
 
-    gz = options.outputMAF.endswith('.gz')
-    taf = options.outputMAF.endswith(('.taf', '.taf.gz'))
-    ext = ('.taf' if taf else '.maf') + ('.gz' if gz else '')
-
-    hal_maf = ['hal', 'maf', hal_path, None, '--refGenome', options.refGenome, '--refTargets', bed_path,
+    hal_maf = ['hal', 'maf', hal_path, out_path, '--refGenome', options.refGenome, '--refTargets', bed_path,
                '--threads', str(int(job.cores))]
     if options.rootGenome:
         hal_maf += ['--rootGenome', options.rootGenome]
@@ -802,34 +868,19 @@ def hal3_maf(job, hal_id, intervals, genome_list, options, config):
     graph_event = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "assemblyName", default="_MINIGRAPH_")
     if graph_event in genome_list:
         hal_maf += ['--excludeGenomes', graph_event]
-    norm_opts = []
-    if options.maximumGapLength is not None:
-        norm_opts += ['--joinGap', str(options.maximumGapLength)]
-    if options.maximumBlockLengthToMerge is not None:
-        norm_opts += ['--minBlockLen', str(options.maximumBlockLengthToMerge)]
-
-    def run_hal_maf(out_path, extra):
-        cmd = list(hal_maf)
-        cmd[3] = out_path
-        cactus_call(parameters=cmd + extra, job_memory=job.memory)
-
-    out_dict = {}
-    for out_type in options.outType:
-        out_path = os.path.join(work_dir, 'out.{}{}'.format(out_type, ext))
-        if out_type == 'raw':
-            # a block is cut wherever a row breaks, as hal2maf cuts them: otherwise a genome whose
-            # row breaks at an insertion gets a second row in the block, which the
-            # mafDuplicateFilter -k that cactus-phast and cactus-maf2bigmaf run would drop
-            run_hal_maf(out_path, ['--joinGap', '0', '--breakFrac', '0'])
-        elif out_type == 'norm':
-            run_hal_maf(out_path, norm_opts)
-        elif out_type == 'single-ref':
-            run_hal_maf(out_path, norm_opts + ['--refSingleCopy'])
-        else:
-            assert out_type == 'single'
-            run_hal_maf(out_path, norm_opts + ['--singleCopy'])
-        out_dict[out_type] = job.fileStore.writeGlobalFile(out_path)
-    return out_dict
+    if out_type == 'raw':
+        # a block is cut wherever a row breaks, as hal2maf cuts them: otherwise a genome whose
+        # row breaks at an insertion gets a second row in the block, which the
+        # mafDuplicateFilter -k that cactus-phast and cactus-maf2bigmaf run would drop
+        hal_maf += ['--joinGap', '0', '--breakFrac', '0']
+    else:
+        if options.maximumGapLength is not None:
+            hal_maf += ['--joinGap', str(options.maximumGapLength)]
+        if options.maximumBlockLengthToMerge is not None:
+            hal_maf += ['--minBlockLen', str(options.maximumBlockLengthToMerge)]
+        hal_maf += {'norm' : [], 'single-ref' : ['--refSingleCopy'], 'single' : ['--singleCopy']}[out_type]
+    cactus_call(parameters=hal_maf, job_memory=job.memory)
+    return job.fileStore.writeGlobalFile(out_path)
 
 def hal3_export_all(job, out_dict, options, genome_list):
     """ HAL format 3: export each output as it is (no merge), with its index and coverage """
@@ -868,10 +919,12 @@ def hal2maf_output_name(out_type, options):
     return output_name, output_ext
 
 def hal2maf_merge_all(job, output_dicts, options, genome_list, format3=False):
-    """ merge up the batches, where each one is a dictionary (HAL format 3: there is one, holding
-    each output whole) """
-    if format3:
+    """ merge up the batches, where each one is a dictionary (HAL format 3 with one batch: it
+    holds each output whole) """
+    if format3 and len(output_dicts) == 1:
+        # one batch: hal maf wrote each output whole, in its final format
         return hal3_export_all(job, output_dicts[0], options, genome_list)
+    # several: their MAFs are joined as the HDF5 path's batches are, below
     for out_type in options.outType:
         maf_ids = [out_dict[out_type] for out_dict in output_dicts]
         maf_size = sum([maf_id.size for maf_id in maf_ids])

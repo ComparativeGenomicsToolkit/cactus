@@ -60,6 +60,128 @@ def taffy_walltime_secs(maf_bytes):
 TAFFY_SIDE_OUTPUT_FRACTION = 0.01
 
 
+# cactus-phast and cactus-maf2bigmaf keep one row per genome per block with mafDuplicateFilter, which
+# drops whole rows.  That is what they want of a genome's paralogous copies, rows over the same
+# columns, but not of one copy written as several rows, each over its own columns: all but one of
+# them are dropped, and what they align with them.  hal maf (HAL format 3) writes such split rows by
+# default, as it does not cut a block where one genome's row breaks at an insertion or an inversion.
+# So a cactus-hal2maf MAF of a format 3 alignment should be --outType single (one row per genome) or
+# raw (blocks cut at every break), not norm (the default): from evolver's norm MAF on simHuman, without
+# ancestors, the filter takes 4 to 8% of the reference columns that each genome covers.
+#
+# write_split_rows_check() makes the stage that these tools put ahead of the filter on a format 3
+# alignment.  It passes the MAF through as it is, and counts the columns that a genome has bases in
+# but that the longest of its rows in the block does not: the filter loses at least those.
+# judge_split_rows() adds up what the stages counted (cactus-phast runs one for each chunk, too little
+# to judge by itself) and fails if it is more than SPLIT_ROWS_MAX_FRACTION of the bases below the
+# reference row.  Measured on evolver, apes, ten mammals and two fish references: 0.6 to 7% of a norm
+# MAF, at most 0.02% of a raw one, none of a single one.  A norm MAF can have few enough to pass: 0.05%
+# with only chimp and rhesus on human, or 0.017% on the apes with --maximumBlockLengthToMerge 200 (but
+# 2 to 3% on evolver and the ten mammals).
+# A few of them are nothing to stop for (a raw MAF has some, where a paralog ends inside a block, and
+# that of a small region may hold little else): SPLIT_ROWS_MIN_BASES.
+SPLIT_ROWS_MAX_FRACTION = 0.001
+SPLIT_ROWS_MIN_BASES = 1000
+# A stage stops, to not read all of a big MAF to refuse it, if it has lost this much when it looks, every
+# 1e6 bases.  Only well over the limit, as it is judging a part.  Of 1 Mb chunks (cactus-phast's default),
+# all 20 of 20 Mb of apes' chr1 and all 8 of 8 Mb of chr21 in ten mammals stop if they are norm, where
+# looking every 1e7 bases would stop none.  Of 223 raw ones, none came to more than 0.075% at any look
+SPLIT_ROWS_STOP_FRACTION = 0.01
+
+SPLIT_ROWS_PERL = r"""
+use strict; use warnings;
+my ($counts_path, $stop_fraction) = @ARGV;
+my $step = 1e6;     # bases between looks at whether to stop
+my ($lost, $bases, $blocks, $first, $next) = (0, 0, 0, "", $step);
+my (@rows, %count, $repeated);      # of the current block: s lines, rows per genome, any with several
+
+sub write_counts {      # one short line, appended whole: other stages may be writing theirs
+    open(my $counts, ">>", $counts_path) or die "$counts_path: $!\n";
+    print $counts join("\t", $lost, $bases, $blocks, $first), "\n";
+    close $counts or die "$counts_path: $!\n";
+}
+
+sub end_block {
+    if ($repeated) {
+        my (%covered, %longest);
+        for (@rows) {
+            my ($name, $size, $text) = (split " ")[1, 3, 6];
+            $name =~ s/\..*//;
+            next if $count{$name} < 2;
+            # the bitwise or of two rows has a - only where both do
+            $covered{$name} = exists $covered{$name} ? $covered{$name} | $text : $text;
+            $longest{$name} = $size if $size > ($longest{$name} || 0);
+        }
+        my $n = 0;
+        $n += ($covered{$_} =~ tr/-//c) - $longest{$_} for keys %covered;
+        if ($n) {
+            $first = join ":", (split " ", $rows[0])[1, 2] unless $blocks++;
+            $lost += $n;
+        }
+    }
+    @rows = (); %count = (); $repeated = 0;
+    if ($bases >= $next) {
+        if ($lost > $stop_fraction * $bases) {
+            write_counts();
+            print STDERR "split_rows_check.pl: stopped early, at $lost of $bases bases\n";
+            exit 3;
+        }
+        $next = $bases + $step;
+    }
+}
+
+while (<STDIN>) {
+    # the genome is the name up to its first dot, as mafDuplicateFilter has it; the first row is the reference
+    if (/^s\s+([^.\s]+)\S*\s+\d+\s+(\d+)/) {
+        $bases += $2 if @rows;
+        $repeated = 1 if $count{$1}++;
+        push @rows, $_;
+    } elsif (/^a/) {
+        end_block();
+    }
+    print;
+}
+end_block();
+write_counts();
+"""
+
+
+def write_split_rows_check(work_dir):
+    """ Write SPLIT_ROWS_PERL to work_dir and return the command (an argument list) that runs it: a
+    pipeline stage that copies a MAF from stdin to stdout and counts, for judge_split_rows(), the
+    bases that mafDuplicateFilter would drop with split rows.  It exits 3, before the end of the MAF,
+    if there are far too many. """
+    script_path = os.path.join(work_dir, 'split_rows_check.pl')
+    with open(script_path, 'w') as script_file:
+        script_file.write(SPLIT_ROWS_PERL)
+    return ['perl', script_path, os.path.join(work_dir, 'split_rows_counts.tsv'), str(SPLIT_ROWS_STOP_FRACTION)]
+
+
+def judge_split_rows(work_dir, tool, name_map=None):
+    """ Raise, in the name of `tool`, if mafDuplicateFilter drops too much with split rows (see
+    SPLIT_ROWS_MAX_FRACTION) of the MAF that went through write_split_rows_check(work_dir)'s stage, in
+    one run of it or many.  To be called whether or not they succeeded (in a finally): it says why one
+    has stopped.  `name_map` is get_sed_rename_scripts()'s, if the MAF went through the first of them. """
+    counts_path = os.path.join(work_dir, 'split_rows_counts.tsv')
+    if not os.path.exists(counts_path):
+        return  # no stage got as far as writing its counts: something else failed, or there was no MAF
+    with open(counts_path) as counts_file:
+        counts = [line.rstrip('\n').split('\t') for line in counts_file]
+    lost, bases, blocks = (sum(int(count[i]) for count in counts) for i in range(3))
+    if lost > SPLIT_ROWS_MIN_BASES and lost > SPLIT_ROWS_MAX_FRACTION * bases:
+        position = next(count[3] for count in counts if count[3])
+        for genome, new_name in (name_map or {}).items():
+            if position.startswith(new_name + '.'):
+                position = genome + position[len(new_name):]
+                break
+        raise RuntimeError(
+            '{}: mafDuplicateFilter keeps one row per genome in each block, and would lose at least {} of the {} aligned '
+            'bases read of this MAF ({:.2f}%).  In {} blocks (such as the one at {}), rows of one genome follow each '
+            'other, over different columns.  A MAF made by cactus-hal2maf with --outType single avoids this.  Two genomes '
+            'whose names are the same up to the first dot also cause it, as they are one to mafDuplicateFilter.'.format(
+                tool, lost, bases, 100 * lost / bases, blocks, position))
+
+
 def taffy_index_job(job, maf_id, maf_basename):
     """ Build a .tai for the given source MAF. Single sequential pass. """
     work_dir = job.fileStore.getLocalTempDir()
@@ -238,7 +360,8 @@ def filter_chunks_to_indexed(chunks, tai_path, ref_genome):
     return [c for c in chunks if c[0] in present]
 
 
-def chunker_job(job, options, maf_id, tai_id, source_basename, chunks, filter_cmd=None):
+def chunker_job(job, options, maf_id, tai_id, source_basename, chunks, filter_cmd=None,
+                check_split_rows=False):
     """ Single multi-core job: localize the source MAF + .tai once, then run
     one `taffy view -m -r contig:start-end` per chunk via GNU parallel.
     Returns a list of (contig, start, end, chunk_id) tuples in plan order.
@@ -248,6 +371,10 @@ def chunker_job(job, options, maf_id, tai_id, source_basename, chunks, filter_cm
     `filter_cmd`, if given, is a shell pipeline fragment spliced between
     taffy view and bgzip — e.g. `<strip-perl> | mafDuplicateFilter -k -m -`.
     With None, the chunks are emitted as taffy view's bgzipped output.
+
+    `check_split_rows` puts write_split_rows_check()'s stage ahead of filter_cmd, so that the job
+    fails if the filter's mafDuplicateFilter would drop too much of the chunks, all together, with
+    split rows.
 
     Chunks for contigs whose ref range has no aligned MAF blocks (sparse
     alt / random / unplaced contigs, centromeric gaps) come back as a
@@ -259,6 +386,9 @@ def chunker_job(job, options, maf_id, tai_id, source_basename, chunks, filter_cm
     RealtimeLogger.info('Reading source MAF from job store to {}'.format(src_path))
     job.fileStore.readGlobalFile(maf_id, src_path)
     job.fileStore.readGlobalFile(tai_id, tai_path)
+
+    if filter_cmd and check_split_rows:
+        filter_cmd = '{} | {}'.format(' '.join(shlex.quote(arg) for arg in write_split_rows_check(work_dir)), filter_cmd)
 
     cmd_file = os.path.join(work_dir, 'chunker.cmds')
     chunk_paths = []
@@ -287,9 +417,13 @@ def chunker_job(job, options, maf_id, tai_id, source_basename, chunks, filter_cm
     n_par = options.chunkCores or 1
     RealtimeLogger.info('Chunking source MAF into {} chunks with -j {}'.format(
         len(chunks), n_par))
-    cactus_call(parameters=['bash', '-c',
-        'set -eo pipefail && cat {} | parallel --halt now,fail=1 -j {} \'{{}}\''.format(
-            shlex.quote(cmd_file), n_par)])
+    try:
+        cactus_call(parameters=['bash', '-c',
+            'set -eo pipefail && cat {} | parallel --halt now,fail=1 -j {} \'{{}}\''.format(
+                shlex.quote(cmd_file), n_par)])
+    finally:
+        if check_split_rows:
+            judge_split_rows(work_dir, 'cactus-phast')
 
     # Free the source MAF + .tai before the upload loop so peak local disk
     # during writeGlobalFile is just the chunks (not src + chunks).

@@ -3,24 +3,33 @@
 """
 Unit tests for cactus-phast's phyloFit underflow screen (fit_neutral_model): the SS-file helpers,
 and the pilot / screen / check / refit logic with phyloFit replaced by a stand-in that says which
-columns underflow.  Fast and offline -- no phast binaries.
+columns underflow.  Also for what cactus-phast, cactus-maf2bigmaf and cactus-hal2maf do for a HAL
+format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools) and the
+batches of intervals.  Fast and offline -- no phast binaries.
 
-The end-to-end workflow is smoke-tested in test/evolverTest.py.
+The end-to-end workflows are smoke-tested in test/evolverTest.py.
 """
 
 import argparse
 import os
+import random
+import shlex
 import shutil
+import subprocess
 import tempfile
 import unittest
 from collections import Counter
 from unittest import mock
 
+import cactus.maf.cactus_maf2bigmaf as cactus_maf2bigmaf
 import cactus.maf.cactus_phast as cactus_phast
+import cactus.maf.maf_chunk as maf_chunk
 from cactus.maf.cactus_phast import (
     read_ss_header, read_ss_counts, iter_ss_tuples, write_ss_subset, sample_ss_counts,
     fit_neutral_model, hal_local_path, rename_newick, read_genome_renames, column_log2_probs,
     read_colprobs, below)
+from cactus.maf.cactus_hal2maf import hal3_batches
+from cactus.maf.maf_chunk import chunker_job, judge_split_rows, write_split_rows_check
 from cactus.shared.common import makeURL
 
 
@@ -47,6 +56,255 @@ class TestRenameGenomes(unittest.TestCase):
                     read_genome_renames(p)
         finally:
             shutil.rmtree(d)
+
+
+class FakeJob:
+    """ what a job function needs of Toil: a file ID is the path of a file in work_dir """
+
+    def __init__(self, work_dir):
+        self.work_dir = work_dir
+        self.fileStore = self
+
+    def getLocalTempDir(self):
+        return tempfile.mkdtemp(dir=self.work_dir)
+
+    def readGlobalFile(self, file_id, path, mutable=False):
+        shutil.copy(file_id, path)
+
+    def writeGlobalFile(self, path):
+        return shutil.copy(path, os.path.join(self.getLocalTempDir(), os.path.basename(path)))
+
+
+class TestSplitRowsCheck(unittest.TestCase):
+    """ maf_chunk's write_split_rows_check, the stage that cactus-phast and cactus-maf2bigmaf run ahead
+    of mafDuplicateFilter on the MAF of a HAL format 3 alignment, and judge_split_rows """
+
+    HEADER = '##maf version=1 scoring=N/A\n# hal (a:1,b:1)r;\n\n'
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.work_dir)
+
+    @staticmethod
+    def block(*rows):
+        return 'a\n' + ''.join('s\t{}\t{}\t{}\t+\t1000\t{}\n'.format(name, start, len(text.replace('-', '')), text)
+                               for name, start, text in rows) + '\n'
+
+    def split_maf(self, lost, bases):
+        """ a block with this many bases below the reference row, this many of them only in the shorter of b's rows """
+        n = bases - lost
+        return self.HEADER + self.block(('a.chr1', 0, bases * 'A'), ('b.chr1', 0, n * 'A' + lost * '-'),
+                                        ('b.chr1', 900, n * '-' + lost * 'A'))
+
+    def check(self, *mafs):
+        """ run the stage on each, and judge them together: the exit codes, outputs and message """
+        work_dir = tempfile.mkdtemp(dir=self.work_dir)
+        rcs, outs, message = [], [], ''
+        for maf in mafs:
+            p = subprocess.run(write_split_rows_check(work_dir), input=maf.encode(), stdout=subprocess.PIPE)
+            rcs.append(p.returncode)
+            outs.append(p.stdout.decode())
+        try:
+            judge_split_rows(work_dir, 'some-tool')
+        except RuntimeError as e:
+            message = str(e)
+        return rcs, outs, message
+
+    def assertPasses(self, *mafs):
+        self.assertEqual(self.check(*mafs), ([0] * len(mafs), list(mafs), ''))
+
+    def assertRefuses(self, lost, bases, *mafs):
+        rcs, outs, message = self.check(*mafs)
+        self.assertEqual((rcs, outs), ([0] * len(mafs), list(mafs)))
+        self.assertTrue(message.startswith('some-tool: '), message)
+        self.assertIn('at least {} of the {} aligned bases'.format(lost, bases), message)
+        self.assertIn('--outType single', message)
+        return message
+
+    def test_single_copy(self):
+        with mock.patch.object(maf_chunk, 'SPLIT_ROWS_MIN_BASES', 0):
+            self.assertPasses(self.HEADER + self.block(('a.chr1', 0, 'ACGTACGTACGT'), ('b.chr1', 5, 'ACGT----ACGT'),
+                                                       ('c.chr2', 7, '----ACGT----')))
+            self.assertPasses(self.HEADER)
+            self.assertPasses('')
+
+    def test_paralogs(self):
+        # copies of b over the same columns, or inside them: one row has a base in every column that any has
+        with mock.patch.object(maf_chunk, 'SPLIT_ROWS_MIN_BASES', 0):
+            self.assertPasses(self.HEADER + self.block(('a.chr1', 0, 'ACGTACGTACGT'), ('b.chr1', 5, 'ACGTACGTACGT'),
+                                                       ('b.chr1', 500, 'ACGTACGTACG-'), ('b.chr3', 9, '--GTAC------')))
+
+    def test_split_rows(self):
+        # b's copy in two rows, either side of an insertion: 12 columns, 6 in either row
+        good = self.block(('a.chr1', 0, 'ACGTACGTACGT'), ('b.chr1', 5, 'ACGTACGTACGT'))
+        bad = self.block(('a.chr1', 12, 'ACGTACGTACGT'), ('b.chr1', 17, 'ACGTAC------'), ('b.chr1', 90, '------GTACGT'))
+        with mock.patch.object(maf_chunk, 'SPLIT_ROWS_MIN_BASES', 0):
+            message = self.assertRefuses(6, 24, self.HEADER + good + bad)
+            self.assertIn('In 1 blocks (such as the one at a.chr1:12)', message)
+            # rows that overlap, neither with all the columns
+            self.assertRefuses(4, 16, self.HEADER + self.block(('a.chr1', 0, 'ACGTACGTACGT'), ('b.chr1', 5, 'ACGTACGT----'),
+                                                               ('b.chr1', 90, '----ACGTACGT')))
+            # one inside a gap of the other
+            self.assertRefuses(4, 10, self.HEADER + self.block(('a.chr1', 0, 'ACGTACGTACGT'), ('b.chr1', 5, 'ACG------CGT'),
+                                                               ('b.chr1', 90, '----ACGT----')))
+
+    def test_genome_is_the_name_up_to_its_first_dot(self):
+        # as for mafDuplicateFilter: GCA_1.2.chr1 and GCA_1.2.chr2 are one genome, GCA_2.1.chr1 another
+        ref = ('hg38.chr1', 0, 'ACGTACGTACGT')
+        with mock.patch.object(maf_chunk, 'SPLIT_ROWS_MIN_BASES', 0):
+            self.assertRefuses(6, 12, self.HEADER + self.block(ref, ('GCA_1.2.chr1', 5, 'ACGTAC------'),
+                                                               ('GCA_1.2.chr2', 9, '------GTACGT')))
+            self.assertPasses(self.HEADER + self.block(ref, ('GCA_1.2.chr1', 5, 'ACGTAC------'),
+                                                       ('GCA_2.1.chr1', 9, '------GTACGT')))
+
+    def test_limits(self):
+        # more than 1000 bases
+        self.assertPasses(self.split_maf(1000, 10000))
+        self.assertRefuses(1001, 10000, self.split_maf(1001, 10000))
+        # and more than 0.1% of them
+        self.assertPasses(self.split_maf(2000, 2000000))
+        self.assertRefuses(2001, 2000000, self.split_maf(2001, 2000000))
+
+    def test_many_small_mafs_are_judged_together(self):
+        self.assertPasses(*10 * [self.split_maf(100, 2000)])
+        self.assertRefuses(1100, 22000, *11 * [self.split_maf(100, 2000)])
+        # one bad one among good ones
+        self.assertPasses(self.split_maf(1500, 5000), *20 * [self.split_maf(0, 100000)])
+        self.assertRefuses(1500, 1005000, self.split_maf(1500, 5000), *10 * [self.split_maf(0, 100000)])
+
+    def big_maf(self, lost, n_blocks=300):
+        """ blocks with 10000 bases below the reference row each, this many of them only in the shorter of b's rows """
+        return self.HEADER + n_blocks * self.split_maf(lost, 10000)[len(self.HEADER):]
+
+    def test_big_maf_is_refused_early(self):
+        # after 1 of its 3 million bases
+        maf = self.big_maf(5000)
+        (rc, ), (out, ), message = self.check(maf)
+        self.assertEqual(rc, 3)
+        self.assertTrue(maf.startswith(out))
+        self.assertLess(len(out), 0.35 * len(maf))
+        self.assertIn('at least 500000 of the 1000000 aligned bases', message)
+        # but read to its end if it is not far over the limit, as the rest may have fewer
+        self.assertRefuses(15000, 3000000, self.big_maf(50))
+        # or if it is not that long
+        self.assertRefuses(495000, 990000, self.big_maf(5000, 99))
+
+    def test_nothing_counted(self):
+        # no stage has run, or none got as far as writing its counts, which another error will explain
+        judge_split_rows(self.work_dir, 'some-tool')
+
+    def chunk(self, maf, n_chunks, check_split_rows=True):
+        """ run cactus-phast's chunker_job for n_chunks chunks, each of them this whole MAF """
+        maf_path = os.path.join(self.work_dir, 'in.maf')
+        with open(maf_path, 'w') as maf_file:
+            maf_file.write(maf)
+        bin_dir = os.path.join(self.work_dir, 'bin')
+        os.makedirs(bin_dir, exist_ok=True)
+        # taffy view -m -r REGION -i MAF, bgzip, and parallel --halt now,fail=1 -j N {}
+        for tool, script in (('taffy', 'cat "$6"'), ('bgzip', 'cat'), ('parallel', 'bash -e')):
+            with open(os.path.join(bin_dir, tool), 'w') as tool_file:
+                tool_file.write('#!/bin/sh\nexec {}\n'.format(script))
+            os.chmod(tool_file.name, 0o755)
+        chunks = [('chr1', i, i + 1) for i in range(n_chunks)]
+        with mock.patch.object(maf_chunk, 'cactus_call', lambda parameters: subprocess.run(parameters, check=True)), \
+             mock.patch.dict(os.environ, PATH=bin_dir + os.pathsep + os.environ['PATH']):
+            out = chunker_job(FakeJob(self.work_dir), argparse.Namespace(refGenome='a', chunkCores=2), maf_path, maf_path,
+                              'in.maf', chunks, filter_cmd='cat', check_split_rows=check_split_rows)
+        self.assertEqual([chunk[:3] for chunk in out], chunks)
+        for chunk in out:
+            with open(chunk[3]) as chunk_file:
+                self.assertEqual(chunk_file.read(), maf)
+
+    def test_phast_judges_all_its_chunks_together(self):
+        maf = self.split_maf(100, 2000)
+        self.chunk(maf, 10)
+        with self.assertRaisesRegex(RuntimeError, 'cactus-phast: .*at least 1100 of the 22000 aligned bases'):
+            self.chunk(maf, 11)
+        self.chunk(maf, 11, check_split_rows=False)
+        self.chunk(self.split_maf(0, 2000), 11)
+        self.chunk(maf, 0)
+
+    def test_phast_says_why_a_chunk_was_stopped_early(self):
+        # not just that the command failed
+        with self.assertRaisesRegex(RuntimeError, 'cactus-phast: .*at least 500000 of the 1000000 aligned bases'):
+            self.chunk(self.big_maf(5000), 1)
+
+    def bigmaf(self, job_function, maf, genomes=('a', 'b'), ref_genome='a', check_split_rows=True):
+        """ run one of cactus-maf2bigmaf's two jobs that read the MAF, with cat for each tool that is not a
+        system one.  Returns the text that came out of each of the job's pipelines """
+        maf_path = os.path.join(self.work_dir, 'in.maf')
+        with open(maf_path, 'w') as maf_file:
+            maf_file.write(maf)
+        texts = []
+        def fake_cactus_call(parameters, outfile=None):
+            if isinstance(parameters[0], list):
+                commands = [command if command[0] in ('cat', 'perl', 'sed', 'sort') else ['cat'] for command in parameters]
+                pipeline = ' | '.join(' '.join(shlex.quote(arg) for arg in command) for command in commands)
+                p = subprocess.run(['bash', '-c', 'set -eo pipefail && ' + pipeline], check=True, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE)
+                texts.append(p.stdout.decode())
+            else:
+                self.assertEqual(parameters[0], 'bedToBigBed')
+                open(parameters[-1], 'w').close()
+        options = argparse.Namespace(mafFile='in.maf', outFile='out.bb', refGenome=ref_genome, maxRefNFrac=None)
+        with mock.patch.object(cactus_maf2bigmaf, 'cactus_call', fake_cactus_call):
+            job_function(FakeJob(self.work_dir), maf_path, maf_path, genomes, options, check_split_rows)
+        return texts
+
+    def test_maf2bigmaf_refuses_in_both_jobs(self):
+        for job_function in cactus_maf2bigmaf.maf2bigmaf, cactus_maf2bigmaf.maf2bigmaf_summary:
+            with self.assertRaisesRegex(RuntimeError, 'cactus-maf2bigmaf: .*at least 2000 of the 20000 aligned bases'):
+                self.bigmaf(job_function, self.split_maf(2000, 20000))
+            # stopped early, it says why, not just that the command failed
+            with self.assertRaisesRegex(RuntimeError, 'cactus-maf2bigmaf: .*at least 500000 of the 1000000 aligned bases'):
+                self.bigmaf(job_function, self.big_maf(5000))
+            self.bigmaf(job_function, self.split_maf(2000, 20000), check_split_rows=False)
+            self.bigmaf(job_function, self.split_maf(0, 20000))
+
+    def test_maf2bigmaf_message_has_the_names_of_the_maf(self):
+        # its jobs give genomes other names for mafDuplicateFilter
+        maf = self.split_maf(2000, 20000).replace('a.chr1', 'GCA_1.2.chr1')
+        for job_function in cactus_maf2bigmaf.maf2bigmaf, cactus_maf2bigmaf.maf2bigmaf_summary:
+            with self.assertRaisesRegex(RuntimeError, r'the one at GCA_1\.2\.chr1:0\)'):
+                self.bigmaf(job_function, maf, genomes=('GCA_1.2', 'b'), ref_genome='GCA_1.2')
+
+
+class TestHal3Batches(unittest.TestCase):
+    """ cactus_hal2maf.hal3_batches: the intervals that each hal maf job of cactus-hal2maf exports """
+
+    @staticmethod
+    def intervals(*lengths):
+        return [('chr{}'.format(i), 0, length) for i, length in enumerate(lengths)]
+
+    def lengths(self, batches):
+        return [[end - start for _, start, end in batch] for batch in batches]
+
+    def test_one_batch(self):
+        for batch_count in (None, 1):
+            self.assertEqual(self.lengths(hal3_batches(self.intervals(5, 0, 7), batch_count)), [[5, 0, 7]])
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(100), 8)), [[100]])
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(0), 8)), [[0]])
+
+    def test_balance(self):
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(10, 10, 10, 10), 2)), [[10, 10], [10, 10]])
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(10, 10, 10, 10), 9)), [[10], [10], [10], [10]])
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(100, 1, 1, 1), 2)), [[100], [1, 1, 1]])
+        self.assertEqual(self.lengths(hal3_batches(self.intervals(1, 1, 1, 100), 2)), [[1, 1, 1], [100]])
+
+    def test_every_interval_once_in_order(self):
+        rng = random.Random(1)
+        for _ in range(500):
+            intervals = self.intervals(*[int(10 ** rng.uniform(0, 6)) - 1 for _ in range(rng.randint(1, 40))])
+            batch_count = rng.randint(1, 50)
+            batches = hal3_batches(intervals, batch_count)
+            self.assertEqual([interval for batch in batches for interval in batch], intervals)
+            self.assertLessEqual(len(batches), batch_count)
+            self.assertTrue(all(batches))
+            sizes = [sum(lengths) for lengths in self.lengths(batches)]
+            longest = max(end - start for _, start, end in intervals)
+            self.assertLessEqual(max(sizes), sum(sizes) / min(batch_count, len(intervals)) + longest)
 
 
 class TestHalLocalPath(unittest.TestCase):

@@ -193,7 +193,7 @@ These issues are all at least partially addressed by a new tool, `cactus-hal2maf
 * `--bedRanges` : Only process the given subranges of reference genome
 
 **Computational Resources**
-* `--chunkSize: The size (in bp) of each chunk on the reference to process in parallel. I typically use `500000` for whole-genome alignments.
+* `--chunkSize`: The size (in bp) of each chunk on the reference to process in parallel. I typically use `500000` for whole-genome alignments.
 * `--batchCount`: The number of Toil jobs to distribute computation to (`1` by default). For example, on a `3gb` genome with `1mb` chunks, there would be `3000` chunks to process.  If `--batchCount` is `10`, then these chunks would be divided into `10` multithreaded jobs, each processing `300` chunks.  If you are running on a single machine, there is little reason to use more than `1` job.
 * `--batchSize`: An alternative to `--batchCount`, this will set the number of jobs by specifying the maximum number of chunks for each job.  In the above example `--batchSize 300` would also divide the work into `10` Toil jobs.
 * `--batchCores`: Number of threads per Toil job, which determines how many `hal2maf` processes are run.
@@ -217,6 +217,20 @@ These issues are all at least partially addressed by a new tool, `cactus-hal2maf
 * "single" : Uses greedy heuristics to pick the copy for each species that results in fewest mutations and block breaks, in addition to taffy normalization..
 * "single-ref" : Like "single" but only filters duplicates of the *reference* genome (keeping the true reference / first row of each block), leaving all other species untouched. Use this when you only need to guarantee the reference is single-copy but want to preserve every other species' paralogous rows.
 * "consensus" : Uses [maf_stream merge_dups consensus](https://github.com/ComparativeGenomicsToolkit/maf_stream#resolving-duplicated-entries) to make a single "consensus" row for all duplicate rows. This row won't actually reflect a real sequence in the fasta, but the individual columns will be more sensitive to the true coverage than when using "single".  Recommended when only looking for maximum coverage of columns, without considering duplications.
+
+See [below](#maf-export-from-hal-format-3) for how these differ on an alignment in HAL format 3.
+
+#### MAF export from HAL format 3
+
+An alignment in HAL format 3 (made with `<hal format="3">` in the configuration file, or from an HDF5 HAL with `hal convert`) is exported by `hal maf`, in place of `hal2maf`, `taffy norm` and `mafDuplicateFilter`. The command line is the same, except that:
+
+* The alignment must be a single file, as Cactus writes it: `hal pack <directory> <file>` makes one of an unpacked directory.
+* The reference is not cut into chunks. `hal maf` exports whole reference sequences (or the intervals given with `--bedRanges` or `--start`) on `--batchCores` threads, and `--batchCount` is the number of jobs that they are divided among *for each output type*. There are never more jobs than sequences, and each takes at least as long as its longest sequence. The alignment written is the same for any `--batchCores` and `--batchCount`. (For TAF output, more than one batch adds a pass, on one thread, to convert the merged MAF.) `--chunkSize`, `--batchSize`, `--batchParallelHal2maf` and `--batchParallelTaf` are ignored, with a warning.
+* `--outType norm`, the default, is the full alignment on the reference. When one genome's row breaks (at an insertion too long to include, or an inversion), `hal maf` does not cut the block for it, but continues the genome in another row. So several rows of a genome in a block can be pieces of one copy, as well as paralogs.
+* `--outType raw` has the same columns as from an HDF5 HAL, those with a reference base, in blocks cut wherever a row breaks.
+* `--outType single` keeps the copy of each genome that is most syntenic with the reference (`hal maf --singleCopy`), where `mafDuplicateFilter` chooses by similarity in each block. Do not run `taffy norm` on the result: merging its blocks can put a genome in a block twice. It reads up to 200 kb on either side of each interval to choose the copy, so it is slow on a great many short `--bedRanges`.
+* Use `--outType single` (or `raw`) for `cactus-maf2bigmaf` and `cactus-phast`. Both run `mafDuplicateFilter` to keep one row per genome in each block. That drops nothing from a `single` MAF and little but paralogs from a `raw` one, but where rows of one genome follow each other in a block, over different columns, it drops all but one of them. From the `norm` MAF of the simulated mammals (on `simHuman_chr6`, with `--noAncestors`), it takes 4-8% of the reference columns that each genome covers. So, when the HAL they are given is in format 3, both tools measure this and refuse a MAF that would lose more than 0.1% of its aligned bases (and more than 1000) that way, whatever it was made from. Most `norm` MAFs would. With an HDF5 HAL, nothing is checked.
+* `--maximumGapLength` is `hal maf --joinGap`. `--maximumBlockLengthToMerge` is `hal maf --minBlockLen`, which is off by default, where `taffy norm` has 200; `0` is refused. `--outType consensus`, `--filterGapCausingDupes` and `--fractionSharedRows` are not available.
 
 #### TAF output
 
@@ -255,7 +269,7 @@ Note that this invocation creates two MAFs per reference (as dictated by the `--
 Exporting a MAF on human for the [447-way Zoonomia with extra primates](https://cglgenomics.ucsc.edu/november-2023-nature-zoonomia-with-expanded-primates-alignment/) alignment on the UCSC Slurm cluster:
 
 ```
-cactus-hal2maf ./js ../447-mammalian-2022v1.hal 447-mammalian-2022v1.maf.gz --chunkSize 100000 --batchCores 96 --batchCount 10 --noAncestors --filterGapCausingDupes --outType normal single --batchParallelTaf 32 --batchSystem slurm --maxLocalJobs 800 --refGenome hg38 --logFile 447-cmammalian-2022v1.maf.gz.log
+cactus-hal2maf ./js ../447-mammalian-2022v1.hal 447-mammalian-2022v1.maf.gz --chunkSize 100000 --batchCores 96 --batchCount 10 --noAncestors --filterGapCausingDupes --outType norm single --batchParallelTaf 32 --batchSystem slurm --maxLocalJobs 800 --refGenome hg38 --logFile 447-cmammalian-2022v1.maf.gz.log
 ```
 
 Because the Zoonomia assemblies are so fragmented, and the alignment file is so huge, the TAFFY normalization processes that read the HAL file take lots of memory. To compensate for this, the `--batchParallelTaf 32` flag was used above to throttle down the number of `taffy` processes to run in parallel.
@@ -271,7 +285,7 @@ cactus-hal2maf aws:us-west-2:cactus-hprc-jobstore-cow s3://vg-k8s/users/hickey/z
 
 [UCSC BigMaf](https://genome.ucsc.edu/goldenPath/help/bigMaf.html) is an indexed version of MAF (see above) that can viewed on the Genome Browser. `cactus-maf2bigmaf` can be used to convert MAF (as output by `cactus-hal2maf`) into BigMaf.
 
-It is recommended to create the maf using the `--noAncestors` options with `cactus-hal2maf`. The Browser does not support duplicates, so `cactus-maf2bigmaf` will automatically filter them out using `mafDuplicateFilter -k`. 
+It is recommended to create the maf using the `--noAncestors` options with `cactus-hal2maf`. The Browser does not support duplicates, so `cactus-maf2bigmaf` will automatically filter them out using `mafDuplicateFilter -k`. From an alignment in HAL format 3, make the MAF with `--outType single` (or `raw`): most made with the default, `norm`, are refused, for the reason given [above](#maf-export-from-hal-format-3).
 
 ```
 cactus-maf2bigmaf ./js ./evolverMammals.maf.gz ./evolverMammals.bigmaf.bb --refGenome simHuman_chr6 --halFile evolverMammals.hal
@@ -288,7 +302,7 @@ You can compute conservation scores on the MAF or TAF output of `cactus-hal2maf`
 #### Inputs and outputs
 
 Inputs:
-- the alignment as produced by `cactus-hal2maf` — `.maf`, `.maf.gz`, `.taf`, or `.taf.gz` are all accepted (auto-detected by `taffy`).
+- the alignment as produced by `cactus-hal2maf` — `.maf`, `.maf.gz`, `.taf`, or `.taf.gz` are all accepted (auto-detected by `taffy`). Only one row per genome is used in each block (chosen by `mafDuplicateFilter -k`). From an alignment in HAL format 3, make it with `--outType single` (or `raw`): most made with the default, `norm`, are refused, for the reason given [above](#maf-export-from-hal-format-3).
 - the original `.hal` (used for the species tree, the species list, and reference chromosome sizes). It is read by a single job and never copied into the job store: a local path is read in place, so on a cluster it must be on a filesystem the workers share, and an `http(s)://` or `s3://` URL is downloaded straight to that job's local disk. Use a URL for a HAL that can't sit on a shared filesystem, e.g. one larger than its per-file size limit.
 - a reference genome name (must match the s-line prefix used in the MAF).
 - a gene annotation: a local file or an `http(s)` / `ftp` URL pointing at genePred (`.gp`), GFF / GFF3, GTF, or a UCSC `ncbiRefSeq.txt(.gz)`-style dump. The workflow downloads, converts to genePred, filters to records with `cdsEnd > cdsStart`, and runs `genePredSingleCover` for a non-redundant single-cover annotation.

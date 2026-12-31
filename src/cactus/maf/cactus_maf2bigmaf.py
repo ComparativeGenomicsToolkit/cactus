@@ -21,7 +21,7 @@ from cactus.shared.common import makeURL, catFiles
 from cactus.shared.common import enableDumpStack
 from cactus.shared.common import cactus_override_toil_options, add_cactus_toil_options
 from cactus.shared.common import cactus_call
-from cactus.shared.common import hal_stats_command
+from cactus.shared.common import hal_stats_command, is_hal_format3
 from cactus.shared.common import getOptionalAttrib, findRequiredNode
 from cactus.shared.common import cactus_clamp_memory
 from cactus.shared.version import cactus_commit
@@ -32,6 +32,7 @@ from toil.statsAndLogging import set_logging_from_options
 from toil.realtimeLogger import RealtimeLogger
 from cactus.shared.common import cactus_cpu_count
 from cactus.maf.cactus_hal2maf import get_sed_rename_scripts
+from cactus.maf.maf_chunk import write_split_rows_check, judge_split_rows
 from toil.lib.humanize import bytes2human
 from sonLib.bioio import getTempDirectory
 
@@ -39,7 +40,7 @@ def main():
     parser = Job.Runner.getDefaultArgumentParser()
     add_cactus_toil_options(parser)
 
-    parser.add_argument("mafFile", help = "MAF file to convert to BigMaf (can be gzipped)")
+    parser.add_argument("mafFile", help = "MAF file to convert to BigMaf (can be gzipped). For a HAL format 3 alignment, make it with cactus-hal2maf --outType single (or raw): only one row per genome is kept in each block, and a MAF that would lose more than 0.1%% of its aligned bases by that, as most norm MAFs (the default) would, is refused")
     parser.add_argument("outFile", help = "Output bigMaf file (.bb)")
     parser.add_argument("--refGenome", help = "reference genome to get chrom sizes from", required=True)
 
@@ -145,6 +146,9 @@ def maf2bigmaf_workflow(job, config, options, maf_id, hal_id):
                                                        walltime=cactus_walltime(300, io_bytes=hal_id.size))
     chrom_sizes_id = chrom_sizes_job.rv(0)
     genomes_list = chrom_sizes_job.rv(1)
+    # on a HAL format 3 alignment, both jobs below refuse a MAF that mafDuplicateFilter would drop too
+    # many split rows of, as cactus-hal2maf makes by default (see maf_chunk.SPLIT_ROWS_MAX_FRACTION)
+    hal_format3 = chrom_sizes_job.rv(2)
     if options.mafFile.endswith('.gz'):
         disk_mult = 7
         mem_mult = 1.1
@@ -157,12 +161,12 @@ def maf2bigmaf_workflow(job, config, options, maf_id, hal_id):
     # sets their runtime.  Not disk_mult, which is peak local disk -- input plus intermediates
     # plus output -- and so counts the same bytes several times over.
     uncompressed_gb = gzip_ratio * maf_id.size / 1e9
-    bigmaf_job = chrom_sizes_job.addFollowOnJobFn(maf2bigmaf, maf_id, chrom_sizes_id, genomes_list, options,
+    bigmaf_job = chrom_sizes_job.addFollowOnJobFn(maf2bigmaf, maf_id, chrom_sizes_id, genomes_list, options, hal_format3,
                                                   disk=disk_mult * maf_id.size,
                                                   memory=cactus_clamp_memory(maf_id.size / 20),
                                                   walltime=cactus_walltime(MAF2BIGMAF_SECS_PER_UNCOMPRESSED_GB * uncompressed_gb,
                                                                            io_bytes=2 * maf_id.size))
-    bigmaf_summary_job = chrom_sizes_job.addFollowOnJobFn(maf2bigmaf_summary, maf_id, chrom_sizes_id, genomes_list, options,
+    bigmaf_summary_job = chrom_sizes_job.addFollowOnJobFn(maf2bigmaf_summary, maf_id, chrom_sizes_id, genomes_list, options, hal_format3,
                                                           disk=disk_mult * maf_id.size,
                                                           memory=cactus_clamp_memory(maf_id.size * mem_mult),
                                                           walltime=cactus_walltime(MAF2BIGMAF_SUMMARY_SECS_PER_UNCOMPRESSED_GB * uncompressed_gb,
@@ -199,7 +203,7 @@ def maf2bigmaf_chrom_sizes(job, options, hal_id):
 
     genomes = set(cactus_call(parameters=stats + ['--genomes', hal_path], check_output=True).split())
     
-    return job.fileStore.writeGlobalFile(chrom_sizes), genomes
+    return job.fileStore.writeGlobalFile(chrom_sizes), genomes, is_hal_format3(hal_path)
 
 # https://genome.ucsc.edu/goldenPath/help/examples/bigMaf.as
 bigMaf_as = \
@@ -228,7 +232,7 @@ mafSummary_as = \
     )
 '''
 
-def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options):
+def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options, check_split_rows=False):
     """ do the conversion from https://genome.ucsc.edu/goldenPath/help/bigMaf.html to
     make the BigMaf bigbed file. This takes a lot of disk since it requires making
     an uncompressed BED file intermediary"""
@@ -253,15 +257,21 @@ def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options):
 
     # make the bigmaf bed file
     bigmaf_bed_path = os.path.join(work_dir, 'bigMaf.bed')
-    bigmaf_cmd = [cat_cmd + [maf_path],
-                  ['mafDuplicateFilter', '-km', '-']]    
+    bigmaf_cmd = [cat_cmd + [maf_path]]
+    if check_split_rows:
+        bigmaf_cmd.append(write_split_rows_check(work_dir))
+    bigmaf_cmd.append(['mafDuplicateFilter', '-km', '-'])
     if options.maxRefNFrac:
         bigmaf_cmd.append(['mafFilter', '-m',  '-', '-N',  str(options.maxRefNFrac)])
     # get rid of single-row (ie ref-only) blcks while we're filtering
     bigmaf_cmd.append(['mafFilter',  '-m',  '-',  '-l',  '2'])    
     bigmaf_cmd += [['mafToBigMaf', options.refGenome, 'stdin', 'stdout'],
                    ['sort', '-k1,1', '-k2,2n']]
-    cactus_call(parameters=bigmaf_cmd, outfile=bigmaf_bed_path)
+    try:
+        cactus_call(parameters=bigmaf_cmd, outfile=bigmaf_bed_path)
+    finally:
+        if check_split_rows:
+            judge_split_rows(work_dir, 'cactus-maf2bigmaf')
 
     # convert it to bigbed (can't pipe!)
     cactus_call(parameters=['bedToBigBed', '-type=bed3+1', '-as={}'.format(bigmaf_as_path),
@@ -269,7 +279,7 @@ def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options):
     
     return job.fileStore.writeGlobalFile(bigmaf_path)
 
-def maf2bigmaf_summary(job, maf_id, chrom_sizes_id, genomes_list, options):
+def maf2bigmaf_summary(job, maf_id, chrom_sizes_id, genomes_list, options, check_split_rows=False):
     """ do the conversion from https://genome.ucsc.edu/goldenPath/help/bigMaf.html to 
     make the BigMafSummary BigBed """
     work_dir = job.fileStore.getLocalTempDir()
@@ -300,9 +310,15 @@ def maf2bigmaf_summary(job, maf_id, chrom_sizes_id, genomes_list, options):
         summary_cmd += [['sed', '-f', sed_scripts[0]]]
         if options.refGenome in sed_scripts[2]:
             ref_name = sed_scripts[2][options.refGenome]
+    if check_split_rows:
+        summary_cmd.append(write_split_rows_check(work_dir))
     summary_cmd += [['mafDuplicateFilter', '-km', '-'],
                     ['hgLoadMafSummary', '-minSeqSize=1', '-test', ref_name, 'bigMafSummary', 'stdin']]
-    cactus_call(parameters=summary_cmd)
+    try:
+        cactus_call(parameters=summary_cmd)
+    finally:
+        if check_split_rows:
+            judge_split_rows(work_dir, 'cactus-maf2bigmaf', sed_scripts[2] if sed_scripts else None)
     sort_cmd = [['cut', '-f2-', 'bigMafSummary.tab']]                
     if sed_scripts:
         sort_cmd += [['sed', '-f', sed_scripts[1]]]

@@ -1747,10 +1747,12 @@ class TestCase(unittest.TestCase):
         self.assertGreaterEqual(bed_acc[0], 1)
         self.assertGreaterEqual(bed_acc[1], 1)
 
-        # norm: the same reference columns, joined across insertions as hal maf does it
+        # norm: the same reference columns, joined across insertions as hal maf does it.  Also single, for
+        # cactus-phast below, and in two batches, to be merged
         f3_opt_file = os.path.join(self.tempDir, 'ranges-opt.f3.maf')
+        f3_single_file = os.path.join(self.tempDir, 'ranges-opt.f3.single.maf')
         cmd = ['cactus-hal2maf', self._job_store('h2m-f3'), f3_path, f3_opt_file, '--refGenome', 'simHuman_chr6',
-               '--binariesMode', binariesMode]
+               '--outType', 'norm', 'single', '--batchCount', '2', '--binariesMode', binariesMode]
         cmd += ['--refSequence'] + [r[0] for r in ranges]
         cmd += ['--start'] + [str(r[1]) for r in ranges]
         cmd += ['--length'] + [str(r[2] - r[1]) for r in ranges]
@@ -1778,9 +1780,16 @@ class TestCase(unittest.TestCase):
             genomes = [line.split()[1].split('.')[0] for line in block.split('\n') if line.startswith('s')]
             self.assertEqual(len(genomes), len(set(genomes)))
 
-        # cactus-phast on the format 3 HAL and its MAF
+        # cactus-phast on the format 3 HAL and its MAF.  It refuses this norm one, whose split rows its
+        # mafDuplicateFilter would drop, though no chunk has enough of them to be refused by itself
+        refused = subprocess.run(['cactus-phast', self._job_store('phast-refused'), f3_opt_file, f3_path, 'simHuman_chr6',
+                                  os.path.join(self.tempDir, 'refused.wig.gz'), '--geneAnnotation', 'test/evolverMammals.cds.gp',
+                                  '--batchSystem', 'single_machine', '--maxCores', '4', '--chunkCores', '4', '--chunkSize', '500',
+                                  '--retryCount', '0', '--binariesMode', 'local'], stderr=subprocess.PIPE)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('with --outType single avoids this', refused.stderr.decode())
         TestCase._phast_smoke_done = False
-        self._check_phast_runs(f3_path, f3_opt_file, binariesMode)
+        self._check_phast_runs(f3_path, f3_single_file, binariesMode)
 
 
     # The smoke test invokes cactus-phast with --binariesMode local; only run

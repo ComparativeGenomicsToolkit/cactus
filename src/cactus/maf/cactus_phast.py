@@ -88,7 +88,12 @@ def main():
     parser.add_argument("inMaf", help="Input alignment as produced by cactus-hal2maf. "
                                       "Accepts .maf, .maf.gz, .taf, or .taf.gz (auto-detected "
                                       "by taffy). The chunker job materializes per-chunk "
-                                      "files as bgzipped MAF regardless of source format.")
+                                      "files as bgzipped MAF regardless of source format. "
+                                      "For a HAL format 3 alignment, make it with cactus-hal2maf "
+                                      "--outType single (or raw): only one row per genome is kept "
+                                      "in each block, and a MAF that would lose more than 0.1%% of "
+                                      "its aligned bases by that, as most norm MAFs (the default) "
+                                      "would, is refused.")
     parser.add_argument("halFile", help="HAL file matching inMaf (used for tree, species list, chrom "
                                         "sizes): a path, read in place (on a cluster it must be on "
                                         "a filesystem the workers share), or an http(s):// or "
@@ -903,6 +908,7 @@ def phast_workflow(job, config, options, maf_id, tai_id, tai_built, hal_url, hal
     ref_seq_lengths = setup_job.rv(2)
     effective_root_name = setup_job.rv(3)
     aligned_contigs = setup_job.rv(4)
+    hal_format3 = setup_job.rv(5)
 
     # Convenience sed script: maps phast canonical names back to HAL genome
     # names. Only relevant when at least one HAL genome name contains '.';
@@ -951,13 +957,16 @@ def phast_workflow(job, config, options, maf_id, tai_id, tai_built, hal_url, hal
     # Splice strip + mafDuplicateFilter into the chunker pipeline so each chunk
     # lands pre-filtered for downstream phast tools (msa_view --4d and phyloP both
     # need the same filtered MAF, no point doing it twice per chunk).
+    # On a HAL format 3 alignment (hal_format3: phast_setup is the job that reads the HAL) the
+    # chunker refuses a MAF that the filter would drop too many split rows of, as cactus-hal2maf
+    # makes by default (see maf_chunk.SPLIT_ROWS_MAX_FRACTION).
     filter_cmd = '{strip} | mafDuplicateFilter -k -m -'.format(strip=make_strip_perl_cmd())
     # io_bytes charges the source MAF in and every chunk back out again -- neither shows up in
     # the parallel command's runtime, and on the 208 GB MAF that is as much time as the chunking.
     chunker_secs = CHUNKER_CORE_SECS_PER_GB * (maf_id.size / 1e9) / max(1, options.chunkCores or 1)
     chunk_job = plan_job.addFollowOnJobFn(chunker_job, options, maf_id, tai_id,
                                           os.path.basename(options.inMaf), chunk_specs,
-                                          filter_cmd,
+                                          filter_cmd, hal_format3,
                                           disk=chunker_disk,
                                           memory=chunker_memory,
                                           cores=options.chunkCores,
@@ -1248,7 +1257,8 @@ def phast_setup(job, options, hal_url):
                                     'keep them).'.format(
                                         len(aligned_contigs), len(ref_seq_lengths), n_unaligned))
 
-    return species_list, tree_str, ref_seq_lengths, effective_root_name, aligned_contigs
+    return (species_list, tree_str, ref_seq_lengths, effective_root_name, aligned_contigs,
+            is_hal_format3(hal_path))
 
 
 def plan_chunks_job(job, options, ref_seq_lengths, tai_id, bed_id=None, aligned_contigs=None):
