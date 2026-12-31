@@ -4,9 +4,9 @@
 Unit tests for cactus-phast's phyloFit underflow screen (fit_neutral_model): the SS-file helpers,
 and the pilot / screen / check / refit logic with phyloFit replaced by a stand-in that says which
 columns underflow.  Also for what cactus-phast, cactus-maf2bigmaf and cactus-hal2maf do for a HAL
-format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools) and the
-batches of intervals, for the order that cactus-hal2maf exports intervals in, and for the sed scripts
-that rename genomes for mafDuplicateFilter.  Fast and offline -- no phast binaries.
+format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools), the batches
+of intervals and the memory for them, for the order that cactus-hal2maf exports intervals in, and for the
+sed scripts that rename genomes for mafDuplicateFilter.  Fast and offline -- no phast binaries.
 
 The end-to-end workflows are smoke-tested in test/evolverTest.py.
 """
@@ -31,9 +31,12 @@ from cactus.maf.cactus_phast import (
     fit_neutral_model, hal_local_path, rename_newick, read_genome_renames, column_log2_probs,
     read_colprobs, below)
 from cactus.maf.cactus_hal2maf import (
-    count_overlapping, get_sed_rename_scripts, hal2maf_workflow, hal3_batches, order_intervals)
+    count_overlapping, genomes_between, get_sed_rename_scripts, hal2maf_workflow, hal3_batches, hal3_maf_memory,
+    order_intervals)
 from cactus.maf.maf_chunk import chunker_job, judge_split_rows, write_split_rows_check
+from cactus.progressive.multiCactusTree import MultiCactusTree
 from cactus.shared.common import HAL3_PACK_MAGIC, makeURL
+from sonLib.nxnewick import NXNewick
 from toil.fileStores import FileID
 
 
@@ -389,6 +392,54 @@ class TestOrderIntervals(unittest.TestCase):
         self.assertEqual(count_overlapping([]), 0)
 
 
+class TestHal3Memory(unittest.TestCase):
+    """ cactus_hal2maf.hal3_maf_memory, and the genomes that it counts """
+
+    # genomes with rows, genomes read, genomes in the HAL, sequences of those read, cores: the MB that
+    # hal maf --singleCopy took, at most
+    measured = [(15, 15, 15, 21497, 1, 232), (15, 15, 15, 21497, 6, 1115),                  # apes
+                (23, 23, 23, 867042, 1, 740), (23, 23, 23, 867042, 6, 2607), (23, 23, 23, 867042, 8, 3382),     # ten mammals
+                (57, 57, 57, 125177, 1, 1314), (57, 57, 57, 125177, 4, 3852), (57, 57, 57, 125177, 6, 5128),    # fish
+                (57, 57, 57, 125177, 8, 6381), (29, 57, 57, 125177, 1, 729)]
+    # the genomes of the last two, several times over
+    copies = [(95, 95, 95, 4235086, 3, 6802), (95, 95, 95, 4235086, 4, 8741), (95, 95, 95, 4235086, 6, 11683),
+              (203, 203, 203, 9287152, 3, 12511), (203, 203, 203, 9287152, 4, 15628), (617, 617, 617, 28653405, 1, 16153),
+              (273, 273, 273, 550701, 1, 4152), (273, 273, 273, 550701, 4, 13751), (597, 597, 597, 1188987, 1, 8703),
+              (617, 1191, 1191, 2359178, 1, 10510), (5, 15, 1191, 31520, 1, 927), (5, 15, 1191, 31520, 3, 2476)]
+
+    @staticmethod
+    def memory(n_row_genomes, n_read_genomes, n_genomes, n_sequences, cores):
+        return hal3_maf_memory(n_row_genomes, n_read_genomes, n_genomes, n_sequences, argparse.Namespace(batchCores=cores))
+
+    def test_few_genomes(self):
+        for cores in (1, 8):
+            self.assertEqual(self.memory(5, 9, 15, 0, cores), (2 + cores) * 2**30)
+            self.assertEqual(self.memory(23, 23, 23, 10**6, cores), (2 + cores) * 2**30 + 250 * 10**6)
+        self.assertEqual(self.memory(5, 9, 15, 0, None), 3 * 2**30)
+        self.assertEqual(self.memory(60, 60, 60, 0, 4), 6 * 2**30)
+        self.assertEqual(self.memory(61, 61, 61, 0, 4), 2 * 2**30 + 4 * 61 * 17 * 2**20)
+
+    def test_many_genomes(self):
+        self.assertEqual(self.memory(577, 1153, 1153, 10**6, 8), 2 * 2**30 + 250 * 10**6 + 8 * (577 * 10 + 1153 * 7) * 2**20)
+        self.assertEqual(self.memory(10, 20, 1000, 0, 1), 2 * 2**30 + (10 * 10 + 20 * 4 + 1000 * 3) * 2**20)
+
+    def test_measured(self):
+        """ well over what hal maf took, over it for copies of the same genomes too, and never less than what was
+        asked for whatever the genomes """
+        for measured, margin in ((self.measured, 1.6), (self.copies, 1.08)):
+            for *genomes, cores, megabytes in measured:
+                memory = self.memory(*genomes, cores)
+                self.assertGreater(memory, margin * megabytes * 2**20)
+                self.assertGreaterEqual(memory, (2 + cores) * 2**30)
+
+    def test_genomes_between(self):
+        tree = MultiCactusTree(NXNewick().parseString('(((a:1,b:1)ab:1,c:1)abc:1,(d:1,e:1)de:1)root;', addImpliedRoots=False))
+        for genomes, between in (('a', 'a'), ('a b', 'a b ab'), ('a ab', 'a ab'), ('a c', 'a ab abc c'), ('c b ab', 'c abc ab b'),
+                                 ('a d', 'a ab abc root de d'), ('d e', 'd de e'), ('b root', 'b ab abc root'),
+                                 ('a b c d e', 'a b ab c abc d e de root')):
+            self.assertEqual(genomes_between(tree, set(genomes.split())), set(between.split()))
+
+
 class RunningJob(FakeJob):
     """ a job that runs the jobs it is given at once, and lists them all with what they ask of Toil """
 
@@ -415,11 +466,19 @@ class TestHal2mafWorkflow(unittest.TestCase):
     """ cactus_hal2maf.hal2maf_workflow, up to the jobs that export the MAF """
 
     lengths = {'chr1': 700000, 'chr2': 9000}
+    tree = '((a:1,b:1)anc1:1,c:1)anc0;'
+    n_sequences = {'anc0': 10000, 'anc1': 1000, 'a': 2, 'b': 10, 'c': 100}
 
     def fake_cactus_call(self, parameters, check_output):
-        return {'--sequenceStats': 'SequenceName, Length, NumTopSegments, NumBottomSegments\n' +
-                ''.join('{}, {}, 9, 0\n'.format(*sequence) for sequence in self.lengths.items()),
-                '--tree': '((a:1,b:1)anc1:1,c:1)anc0;\n'}[parameters[-2] if parameters[-1] == 'a' else parameters[-1]]
+        """ halStats, or hal stats """
+        if parameters[-1] == '--tree':
+            return self.tree + '\n'
+        if parameters[-2:] == ['--sequenceStats', 'a']:
+            return 'SequenceName, Length, NumTopSegments, NumBottomSegments\n' + ''.join(
+                '{}, {}, 9, 0\n'.format(*sequence) for sequence in self.lengths.items())
+        self.assertEqual(parameters[:2] + [os.path.basename(p) for p in parameters[2:]], ['hal', 'stats', 'a.hal'])
+        return '\nhal format 3\n{}\n\nGenomeName, NumChildren, Length, NumSequences, NumRuns, GenomeFileBytes, DnaBytes\n'.format(
+            self.tree) + ''.join('{}, 2, 50000, {}, 7, 90, 20000\n'.format(*genome) for genome in self.n_sequences.items())
 
     def jobs(self, format3, bed=None, env={}, **options):
         """ the arguments and resources of each job of hal2maf_batch, or hal3_maf for a HAL format 3 alignment """
@@ -481,6 +540,32 @@ class TestHal2mafWorkflow(unittest.TestCase):
                     self.assertTrue(not warnings or warnings[0].startswith(warning), warnings)
                     exports.append([(args[1], resources) for args, resources in jobs])
                 self.assertEqual(exports[0], exports[1])
+
+    def test_memory(self):
+        def memory(format3, **options):
+            jobs = self.jobs(format3, **options)
+            self.assertEqual(len(jobs), 2 * (3 if format3 else 1))
+            requests = set(resources['memory'] for _, resources in jobs)
+            self.assertEqual(len(requests), 1)
+            return requests.pop()
+        gigabyte, megabyte = 2**30, 2**20
+        self.assertEqual(memory(True), 6 * gigabyte + 250 * 11112)
+        self.assertEqual(memory(True, batchCores=None), 3 * gigabyte + 250 * 11112)
+        # hal2maf's is from the size of the HAL, and the numbers of its commands
+        self.assertEqual(memory(False), 3 * gigabyte)
+        self.assertEqual(memory(False, batchParallelTaf=16), 6 * gigabyte)
+        for format3 in (False, True):
+            self.assertEqual(memory(format3, batchMemory=12345), 12345)
+            self.assertEqual(memory(format3, env={'CACTUS_MAX_MEMORY': '67890'}), 67890)
+        # by the genomes with rows (a is the reference), those between them, and all five
+        with mock.patch.object(cactus_hal2maf, 'HAL3_MAF_MEMORY_PER_THREAD', 0):
+            for options, n_row_genomes, read_genomes in (
+                    (dict(), 3, 'a b c anc1 anc0'), (dict(noAncestors=False), 5, 'a b c anc1 anc0'),
+                    (dict(targetGenomes='b'), 2, 'a b anc1'), (dict(targetGenomes='c'), 2, 'a c anc1 anc0'),
+                    (dict(rootGenome='anc1', noAncestors=False), 3, 'a b anc1')):
+                n_sequences = sum(self.n_sequences[genome] for genome in read_genomes.split())
+                self.assertEqual(memory(True, **options), 2 * gigabyte + 250 * n_sequences +
+                                 4 * (10 * n_row_genomes + 4 * len(read_genomes.split()) + 3 * 5) * megabyte)
 
 
 class TestHalLocalPath(unittest.TestCase):

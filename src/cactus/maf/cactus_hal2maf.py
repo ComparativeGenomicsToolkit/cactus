@@ -56,7 +56,8 @@ def main():
     parser.add_argument("--batchCount", type=int, help = "Number of hal2maf batches [default 1 unless --batchSize set]. On a HAL format 3 alignment: number of hal maf jobs for each --outType, each given whole reference sequences (or --bedRanges / --start intervals), so there are never more than there are of those", default=None)
     parser.add_argument("--batchCores", type=int, help = "Number of cores for each hal2maf batch.")
     parser.add_argument("--batchMemory", type=human2bytesN,
-                        help="Memory in bytes for each hal2maf batch (defaults to an estimate based on the input data size). "
+                        help="Memory in bytes for each hal2maf batch (defaults to an estimate based on the input data size, or on a "
+                        "HAL format 3 alignment on the numbers of --batchCores, genomes and sequences). "
                         "Standard suffixes like K, Ki, M, Mi, G or Gi are supported (default=bytes))", default=None)
     parser.add_argument("--chunkSize", type=int, help = "Size of chunks to operate on [default=100000] (ignored on a HAL format 3 alignment, which is not cut into chunks).", default=100000)
     parser.add_argument("--batchParallelHal2maf", type=int, help = "Number of hal2maf commands to be executed in parallel in batch. Use to throttle down number of concurrent jobs to save memory. [default=batchCores]", default=None)
@@ -283,10 +284,12 @@ def hal2maf_workflow(job, hal_id, bed_id, options, config):
     hal2maf_ranges_job = job.addChildJobFn(hal2maf_ranges, hal_id, bed_id, options, cores=1, disk=hal_id.size,
                                            walltime=cactus_walltime(300, io_bytes=hal_id.size))
     chunks, genome_list = hal2maf_ranges_job.rv(0), hal2maf_ranges_job.rv(1)
-    # HAL format 3, the intervals that hal maf exports in place of the chunks, and how many genomes have rows
-    format3, intervals, n_row_genomes = (hal2maf_ranges_job.rv(i) for i in (2, 3, 4))
+    # HAL format 3, the intervals that hal maf exports in place of the chunks, how many genomes have rows, and
+    # the memory for each hal3_maf
+    format3, intervals, n_row_genomes, hal3_memory = (hal2maf_ranges_job.rv(i) for i in (2, 3, 4, 5))
     hal2maf_all_job = hal2maf_ranges_job.addFollowOnJobFn(hal2maf_all, hal_id, chunks, genome_list, options, config,
-                                                          format3, intervals, n_row_genomes, walltime=cactus_walltime())
+                                                          format3, intervals, n_row_genomes, hal3_memory,
+                                                          walltime=cactus_walltime())
     hal2maf_merge_job = hal2maf_all_job.addFollowOnJobFn(hal2maf_merge_all, hal2maf_all_job.rv(), options, genome_list,
                                                          format3, disk=hal_id.size, walltime=cactus_walltime())
     hal2maf_ranges_job.addFollowOn(hal2maf_merge_job)
@@ -407,9 +410,33 @@ def hal2maf_ranges(job, hal_id, bed_id, options):
                    if mc_tree.isLeaf(node) or not options.noAncestors}
     if options.targetGenomes:
         row_genomes &= set(options.targetGenomes.split(','))
-    return chunks, genome_list, format3, raw_intervals, len(row_genomes | {options.refGenome})
+    row_genomes.add(options.refGenome)
+    hal3_memory = None
+    if format3:
+        # ... and those that hal maf reads: the paths between them.  A line of hal stats for each genome has
+        # its name, number of children, length and number of sequences
+        read_genomes = genomes_between(mc_tree, row_genomes)
+        stats = cactus_call(parameters=hal_stats_command(hal_path) + [hal_path], check_output=True)
+        stats = [line.split(',') for line in stats.split('\n')]
+        hal3_memory = hal3_maf_memory(len(row_genomes), len(read_genomes), len(genome_list),
+                                      sum(int(tokens[3]) for tokens in stats if tokens[0] in read_genomes), options)
+    return chunks, genome_list, format3, raw_intervals, len(row_genomes), hal3_memory
 
-def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False, intervals=None, n_row_genomes=None):
+def genomes_between(mc_tree, genomes):
+    """ these genomes, and all on the paths between them in the tree """
+    lineages = []
+    for genome in genomes:
+        node, lineage = mc_tree.getNodeId(genome), []
+        while node is not None:
+            lineage.append(mc_tree.getName(node))
+            node = mc_tree.getParent(node)
+        lineages.append(lineage)
+    common = set.intersection(*map(set, lineages))     # from where they meet up to the root
+    meet = next(genome for genome in lineages[0] if genome in common)
+    return set().union(*lineages) - common | {meet}
+
+def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False, intervals=None, n_row_genomes=None,
+                hal3_memory=None):
     """ make a job for each batch of chunks (HAL format 3: for each batch of intervals and output type) """
     if format3:
         # a job per output type as well as per batch: each has its own walltime and disk, and one that
@@ -425,8 +452,7 @@ def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False
             batch_results.append({out_type : job.addChildJobFn(
                 hal3_maf, hal_id, batch, genome_list, options, config, out_type, as_maf,
                 cores=options.batchCores,
-                memory=options.batchMemory if options.batchMemory else
-                cactus_clamp_memory(HAL3_MAF_MEMORY_BASE + HAL3_MAF_MEMORY_PER_THREAD * options.batchCores),
+                memory=options.batchMemory if options.batchMemory else cactus_clamp_memory(hal3_memory),
                 disk=hal_id.size + out_bytes,
                 walltime=cactus_walltime(hal3_maf_walltime(batch, genome_list, options, out_type),
                                          io_bytes=hal_id.size + out_bytes)).rv() for out_type in options.outType})
@@ -784,13 +810,28 @@ def hal2maf_batch(job, hal_id, batch_chunks, genome_list, options, config):
 # and GNU parallel of hal2maf + taffy norm (its output is the same for any number of threads).  The
 # numbers below are from windows of 0.5 to 5 Mb of evolver, apes (15 genomes, ancestors included), ten
 # mammals (23) and fish (57), at 3 threads, the times on a busy machine (give or take a third).  Beyond
-# that they are guesses: no alignment of hundreds of genomes has been measured.
+# that they are guesses, but for memory: no other alignment of hundreds of genomes has been measured.
 # Core-seconds per reference Mb per genome of the alignment: from 0.006 (a fish that little aligns to) to
 # 0.27 (raw, compressed, on evolver).  Few came over this, and cactus_walltime() allows for more
 HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME = 0.2
-# Up to 1.2 GB was used; a whole fish chromosome took ~0.5 GB more for each thread
+# Memory: --outType single takes the most, up to 1.1 GB for apes and 2.6 GB for ten mammals on 6 threads,
+# and 6.2 GB on 8 threads for fish.  Each thread holds all that is aligned to 2 Mb of the reference (hal
+# maf's --chunk), which nothing limits: each one after the first took 12 MB per genome for apes, 16 or 17
+# for the mammals and 13 for fish.  It is 17 here for a genome with rows, and 7 for one that is only read, as
+# those between the ones with rows are.  Of both, 3 are for any genome in the HAL, exported or not: a thread
+# keeps open what it last read of up to 4 sequences of each (cursorCount in hal's hal3Walk.cpp), up to 1 GB,
+# or from 409 genomes on 2.6 MB each.  All threads share the names and lengths of the sequences (80 to 230
+# bytes each) of the genomes read.  Never less than what was asked for before this counted genomes, 1 GB a
+# thread, which is the more up to 60 genomes.  All that is at least 1.6 times what those three took.  They
+# have up to 57 genomes, ancestors included: for more this is an extrapolation.  The 10 MB for rows are set by
+# copies of the same genomes, several times over, up to 1,191.  The least margin is 1.09, for 95 mammals (20 Mb
+# of Mouse's chr19) on 4 threads, which took 8.5 GB: 8 MB for rows would not cover them on 6, which took 11.4
 HAL3_MAF_MEMORY_BASE = 2 * 1024**3
+HAL3_MAF_MEMORY_PER_SEQUENCE = 250
 HAL3_MAF_MEMORY_PER_THREAD = 1024**3
+HAL3_MAF_MEMORY_PER_THREAD_PER_GENOME = 3 * 1024**2
+HAL3_MAF_MEMORY_PER_THREAD_PER_READ_GENOME = 4 * 1024**2
+HAL3_MAF_MEMORY_PER_THREAD_PER_ROW_GENOME = 10 * 1024**2
 # hal maf --singleCopy (outType single) chains each genome's pieces against the reference to pick
 # its copy: up to 2.8 times the CPU of the same export without it (1.4 in the middle)
 HAL3_MAF_SINGLE_COPY_COST = 1.8
@@ -829,6 +870,16 @@ def hal3_maf_output_bytes(intervals, n_row_genomes, options, as_maf=False):
     """ estimated size of one output type of these intervals """
     ref_bases = sum(end - start for _, start, end in intervals)
     return 2**20 + math.ceil(HAL3_MAF_BYTES_PER_BASE_PER_GENOME[hal3_maf_ext(options, as_maf)] * ref_bases * n_row_genomes)
+
+def hal3_maf_memory(n_row_genomes, n_read_genomes, n_genomes, n_sequences, options):
+    """ estimated bytes of memory for one hal3_maf, by the genomes with rows, those that hal maf reads, those
+    in the HAL, and the sequences of those that it reads """
+    per_thread = max(HAL3_MAF_MEMORY_PER_THREAD,
+                     HAL3_MAF_MEMORY_PER_THREAD_PER_GENOME * n_genomes +
+                     HAL3_MAF_MEMORY_PER_THREAD_PER_READ_GENOME * n_read_genomes +
+                     HAL3_MAF_MEMORY_PER_THREAD_PER_ROW_GENOME * n_row_genomes)
+    return (HAL3_MAF_MEMORY_BASE + HAL3_MAF_MEMORY_PER_SEQUENCE * n_sequences +
+            per_thread * max(1, options.batchCores or 1))
 
 def hal3_check_options(options, log=None):
     """ the options a HAL format 3 export cannot honour (hal maf has no equivalent): refuse them;
