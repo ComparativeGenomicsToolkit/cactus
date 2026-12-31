@@ -6,6 +6,7 @@ needed toil autoscale, and it'll be easier to keep all dependencies managed in s
 """
 
 import os, sys
+import re
 import shlex
 from argparse import ArgumentParser
 import copy
@@ -599,11 +600,14 @@ def get_sed_rename_scripts(work_dir, genome_list, out_bed = False, prefix='g'):
             if not out_bed:
                 after_script_file.write('s/[ ]\\+/\\t/g\n')
             for genome in reversed(sorted(name_map.keys())):
-                before_script_file.write('s/^s\\t{}\\./s\\t{}\\./\n'.format(genome, name_map[genome]))
+                # escape what is special to sed: the pattern of mouse.1 must not match mouse_1
+                genome_pattern = re.sub(r'([\\/.*^$[])', r'\\\1', genome)
+                genome_replacement = re.sub(r'([\\/&])', r'\\\1', genome)
+                before_script_file.write('s/^s\\t{}\\./s\\t{}\\./\n'.format(genome_pattern, name_map[genome]))
                 if out_bed:
-                    after_script_file.write('s/\\t{}\\t/\\t{}\\t/\n'.format(name_map[genome], genome))
+                    after_script_file.write('s/\\t{}\\t/\\t{}\\t/\n'.format(name_map[genome], genome_replacement))
                 else:
-                    after_script_file.write('s/^s\\t{}\\./s\\t{}\\./\n'.format(name_map[genome], genome))
+                    after_script_file.write('s/^s\\t{}\\./s\\t{}\\./\n'.format(name_map[genome], genome_replacement))
 
         return (before_script_path, after_script_path, name_map)
 

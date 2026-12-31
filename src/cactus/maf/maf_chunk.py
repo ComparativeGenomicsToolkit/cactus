@@ -177,8 +177,7 @@ def judge_split_rows(work_dir, tool, name_map=None):
         raise RuntimeError(
             '{}: mafDuplicateFilter keeps one row per genome in each block, and would lose at least {} of the {} aligned '
             'bases read of this MAF ({:.2f}%).  In {} blocks (such as the one at {}), rows of one genome follow each '
-            'other, over different columns.  A MAF made by cactus-hal2maf with --outType single avoids this.  Two genomes '
-            'whose names are the same up to the first dot also cause it, as they are one to mafDuplicateFilter.'.format(
+            'other, over different columns.  A MAF made by cactus-hal2maf with --outType single avoids this.'.format(
                 tool, lost, bases, 100 * lost / bases, blocks, position))
 
 

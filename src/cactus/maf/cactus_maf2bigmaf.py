@@ -250,14 +250,17 @@ def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options, check_split_r
     with open(bigmaf_as_path, 'w') as as_file:
         as_file.write(bigMaf_as)
         
-    # make the sed scripts to handle non-alphanumeric characters
-    sed_scripts = get_sed_rename_scripts(work_dir, genomes_list, out_bed=True)
+    # make the sed scripts to handle non-alphanumeric characters: mafDuplicateFilter takes a name up to
+    # its first dot for the genome, so would keep one row for GCA_1.1 and GCA_1.2 together
+    sed_scripts = get_sed_rename_scripts(work_dir, genomes_list)
 
     cat_cmd = ['gzip', '-dc'] if maf_path.endswith('.gz') else ['cat']
 
     # make the bigmaf bed file
     bigmaf_bed_path = os.path.join(work_dir, 'bigMaf.bed')
     bigmaf_cmd = [cat_cmd + [maf_path]]
+    if sed_scripts:
+        bigmaf_cmd.append(['sed', '-f', sed_scripts[0]])
     if check_split_rows:
         bigmaf_cmd.append(write_split_rows_check(work_dir))
     bigmaf_cmd.append(['mafDuplicateFilter', '-km', '-'])
@@ -265,13 +268,15 @@ def maf2bigmaf(job, maf_id, chrom_sizes_id, genomes_list, options, check_split_r
         bigmaf_cmd.append(['mafFilter', '-m',  '-', '-N',  str(options.maxRefNFrac)])
     # get rid of single-row (ie ref-only) blcks while we're filtering
     bigmaf_cmd.append(['mafFilter',  '-m',  '-',  '-l',  '2'])    
+    if sed_scripts:
+        bigmaf_cmd.append(['sed', '-f', sed_scripts[1]])
     bigmaf_cmd += [['mafToBigMaf', options.refGenome, 'stdin', 'stdout'],
                    ['sort', '-k1,1', '-k2,2n']]
     try:
         cactus_call(parameters=bigmaf_cmd, outfile=bigmaf_bed_path)
     finally:
         if check_split_rows:
-            judge_split_rows(work_dir, 'cactus-maf2bigmaf')
+            judge_split_rows(work_dir, 'cactus-maf2bigmaf', sed_scripts[2] if sed_scripts else None)
 
     # convert it to bigbed (can't pipe!)
     cactus_call(parameters=['bedToBigBed', '-type=bed3+1', '-as={}'.format(bigmaf_as_path),

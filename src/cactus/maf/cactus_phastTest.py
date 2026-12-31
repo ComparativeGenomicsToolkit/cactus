@@ -5,7 +5,8 @@ Unit tests for cactus-phast's phyloFit underflow screen (fit_neutral_model): the
 and the pilot / screen / check / refit logic with phyloFit replaced by a stand-in that says which
 columns underflow.  Also for what cactus-phast, cactus-maf2bigmaf and cactus-hal2maf do for a HAL
 format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools) and the
-batches of intervals.  Fast and offline -- no phast binaries.
+batches of intervals, and for the sed scripts that rename genomes for mafDuplicateFilter.  Fast and
+offline -- no phast binaries.
 
 The end-to-end workflows are smoke-tested in test/evolverTest.py.
 """
@@ -28,7 +29,7 @@ from cactus.maf.cactus_phast import (
     read_ss_header, read_ss_counts, iter_ss_tuples, write_ss_subset, sample_ss_counts,
     fit_neutral_model, hal_local_path, rename_newick, read_genome_renames, column_log2_probs,
     read_colprobs, below)
-from cactus.maf.cactus_hal2maf import hal3_batches
+from cactus.maf.cactus_hal2maf import get_sed_rename_scripts, hal3_batches
 from cactus.maf.maf_chunk import chunker_job, judge_split_rows, write_split_rows_check
 from cactus.shared.common import makeURL
 
@@ -263,12 +264,61 @@ class TestSplitRowsCheck(unittest.TestCase):
             self.bigmaf(job_function, self.split_maf(2000, 20000), check_split_rows=False)
             self.bigmaf(job_function, self.split_maf(0, 20000))
 
+    def test_maf2bigmaf_tells_apart_genomes_with_similar_names(self):
+        n = 10000
+        for names in ('m.1', 'm.2'), ('m_1', 'm.1'):
+            maf = self.HEADER + self.block(('a.chr1', 0, 2 * n * 'A'), (names[0] + '.chr1', 0, n * 'A' + n * '-'),
+                                           (names[1] + '.chr1', 0, n * '-' + n * 'A'))
+            for job_function in cactus_maf2bigmaf.maf2bigmaf, cactus_maf2bigmaf.maf2bigmaf_summary:
+                self.bigmaf(job_function, maf, genomes=('a', ) + names)
+            # they have their names back in the bigMaf
+            texts = self.bigmaf(cactus_maf2bigmaf.maf2bigmaf, maf, genomes=('a', ) + names)
+            rows = [line.split('\t')[1] for line in texts[0].split('\n') if line.startswith('s\t')]
+            self.assertEqual(sorted(rows), sorted(['a.chr1'] + [name + '.chr1' for name in names]))
+        # to mafDuplicateFilter, m.1 and m.2 would be one genome, whose rows cover different columns
+        self.assertRefuses(n, 2 * n, maf.replace('m_1', 'm.2'))
+
     def test_maf2bigmaf_message_has_the_names_of_the_maf(self):
         # its jobs give genomes other names for mafDuplicateFilter
         maf = self.split_maf(2000, 20000).replace('a.chr1', 'GCA_1.2.chr1')
         for job_function in cactus_maf2bigmaf.maf2bigmaf, cactus_maf2bigmaf.maf2bigmaf_summary:
             with self.assertRaisesRegex(RuntimeError, r'the one at GCA_1\.2\.chr1:0\)'):
                 self.bigmaf(job_function, maf, genomes=('GCA_1.2', 'b'), ref_genome='GCA_1.2')
+
+
+class TestSedRenameScripts(unittest.TestCase):
+    """ cactus_hal2maf.get_sed_rename_scripts: alphanumeric names for mafDuplicateFilter and hgLoadMafSummary, and back """
+
+    GENOMES = ['hg38', 'mouse_1', 'mouse.1', 'mouse.2', 'mouse', 'mouse.1.2', 'mouse-1', 'dog#1', 'a.b', 'aXb', 'a/b', 'a&b',
+               'a\\b', 'a\\.b', 'a*b', 'aab', 'a[b]', 'ab', '^a', 'a$', 'a+b', 'a?b', 'a|b', '(ab)', 'a{2}', 'aa', "a'b", 'a"b']
+
+    def setUp(self):
+        self.work_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.work_dir)
+
+    def sed(self, script_path, text):
+        return subprocess.run(['sed', '-f', script_path], input=text.encode(), stdout=subprocess.PIPE, check=True).stdout.decode()
+
+    def test_every_genome_gets_its_own_name_and_has_it_back(self):
+        for seed in range(5):
+            genomes = random.Random(seed).sample(self.GENOMES, len(self.GENOMES))
+            maf = ''.join('s\t{}.chr1.x\t0\t4\t+\t9\tACGT\n'.format(genome) for genome in genomes)
+            before, after, name_map = get_sed_rename_scripts(self.work_dir, genomes)
+            renamed = self.sed(before, maf)
+            names = [line.split('\t')[1] for line in renamed.splitlines()]
+            self.assertEqual(names, [name_map.get(genome, genome) + '.chr1.x' for genome in genomes])
+            self.assertEqual(len(set(name.split('.')[0] for name in names)), len(genomes))
+            self.assertEqual(self.sed(after, renamed), maf)
+            # the summary, where the genome is a column
+            before, after, name_map = get_sed_rename_scripts(self.work_dir, genomes, out_bed=True)
+            bed = 'chr1\t0\t4\t{}\t1\n'
+            self.assertEqual(self.sed(after, ''.join(bed.format(name_map.get(genome, genome)) for genome in genomes)),
+                             ''.join(bed.format(genome) for genome in genomes))
+
+    def test_nothing_to_rename(self):
+        self.assertIsNone(get_sed_rename_scripts(self.work_dir, ['hg38', 'simHuman_chr6']))
 
 
 class TestHal3Batches(unittest.TestCase):
