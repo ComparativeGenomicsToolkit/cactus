@@ -129,8 +129,9 @@ PGREALIGN_REALIGN_EFFICIENCY = 0.7
 #   peaks at 1.1-1.8x the vg (chr1: 35 GiB), so its memory too is a fixed part and a multiple (below)
 PGREALIGN_REPLACE_SECS_PER_GB = 2500
 PGREALIGN_REPLACE_MAX_CORES = 2
-# and what pgrealign verify adds to clip_vg's 'full' phase, where it runs by default: vg stats, vg
-# paths -M and vg paths -F on each of two vgs, hashing every base of every path.  also a guess
+# - pgrealign_verify, which runs by default, runs pgrealign verify: vg stats, vg paths -M and vg paths -F
+#   on each of two vgs, hashing every base of every path in one thread.  192 s/GB on the 2,000-haplotype
+#   chr20 (3.5 hours, of a 66 GB vg)
 PGREALIGN_VERIFY_SECS_PER_GB = 300
 
 # centrolign_vg runs what pgrealign_vg does up to extract, then centrolign_groups, but none of the
@@ -432,6 +433,9 @@ REF_GAPS_MEMORY = (16 * 2**30, 3)
 PGREALIGN_EXTRACT_MEMORY = (4 * 2**30, 2.5)
 # - pgrealign_replace: 8.3x of the 30-genome chr2 (6.6 GiB), but 1.1x of v2.1's chr1.  1.51x
 PGREALIGN_REPLACE_MEMORY = (8 * 2**30, 2.5)
+# - pgrealign_verify: pgrealign verify, which loads one vg at a time.  1.26x of the 2,000-haplotype chr20
+#   (77.5 GiB of 61.7 GiB); the fixed part is for small graphs, which no run measured on its own.  2.4x
+PGREALIGN_VERIFY_MEMORY = (4 * 2**30, 3)
 # - join_vg, of the largest vg: vg ids -j peaks at 1.2x of it on the 30-genome graph and 1.46x on
 #   HPRC (45 GiB of 31 GiB).  1.71x
 JOIN_VG_MEMORY = (0, 2.5)
@@ -1328,23 +1332,22 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
         full_vg_ids = []
         realign_stats = []
         assert len(options.vg) == len(vg_ids)
-        # with --pgrealign or --centrolign, the full phase also checks the realigned graph's paths, unless
-        # the config's pgrealignVerify or centrolignVerify turns it off (see pgrealign_verify).  with both,
-        # the one check is of the graph that both realigned, so it runs unless both turn it off
+        # with --pgrealign or --centrolign, a pgrealign_verify job also checks the realigned graph's paths,
+        # unless the config's pgrealignVerify or centrolignVerify turns it off.  with both, the one check
+        # is of the graph that both realigned, so it runs unless both turn it off
         realign_options = [o for o in ('--pgrealign', '--centrolign') if getattr(options, o[2:])]
         verify_option = None
-        full_secs_per_gb = CLIP_VG_SECS_PER_GB['full']
+        verify_inputs = []
         if any(getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), o[2:] + "Verify",
                                  typeFn=bool, default=True) for o in realign_options):
             verify_option = ' and '.join(realign_options)
-            full_secs_per_gb += PGREALIGN_VERIFY_SECS_PER_GB
         # the most memory a pgrealign_realign job may ask for, and the largest a centrolign_region job
         # may have
         pgrealign_max_mem = cactus_clamp_memory(max_mem)
         for vg_path, vg_id in zip(options.vg, vg_ids):
             full_resources = dict(disk=vg_id.size * 20,
                                   memory=max(2**31, min(vg_memory(vg_id.size, CLIP_VG_MEMORY['full']), max_mem)),
-                                  walltime=scaled_walltime(full_secs_per_gb, vg_id.size))
+                                  walltime=scaled_walltime(CLIP_VG_SECS_PER_GB['full'], vg_id.size))
             if realign_options:
                 # pgrealign_vg or centrolign_vg runs on the graph cactus-align wrote and hands the full phase
                 # the realigned graph as a GFA, which it reads in place of the vg.  pgrealign_vg
@@ -1396,7 +1399,9 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                     realign_stats.append(realign_job.rv(1))
                 full_job = realign_job.addFollowOnJobFn(clip_vg, options, config, vg_path, vg_id, 'full',
                                                         gfa_id=realign_job.rv(0), gfa_realigned=realign_job.rv(2),
-                                                        gfa_verify=verify_option, **full_resources)
+                                                        keep_realigned=bool(verify_option), **full_resources)
+                if verify_option:
+                    verify_inputs.append((vg_path, vg_id, full_job.rv(2)))
             else:
                 full_job = Job.wrapJobFn(clip_vg, options, config, vg_path, vg_id, 'full', **full_resources)
                 root_job.addChild(full_job)
@@ -1406,6 +1411,16 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
                 add_og_job(full_job, 'full', vg_path, full_job.rv(0), vg_id)
 
         prev_job = root_job
+
+        # check the realigned graphs' paths.  nothing uses the result, so these run beside join_vg and all
+        # that comes after it, and hold none of it up: a graph that fails its check fails the workflow, but
+        # only once the jobs that don't depend on the check are done
+        for vg_path, vg_id, realigned_vg_id in verify_inputs:
+            root_job.addFollowOnJobFn(pgrealign_verify, vg_path, vg_id, realigned_vg_id, verify_option,
+                                      disk=vg_id.size * 4,
+                                      memory=cactus_clamp_memory(min(vg_memory(vg_id.size, PGREALIGN_VERIFY_MEMORY),
+                                                                     max_mem)),
+                                      walltime=scaled_walltime(PGREALIGN_VERIFY_SECS_PER_GB, vg_id.size))
 
         # join the ids
         join_job = prev_job.addFollowOnJobFn(join_vg, options, config, full_vg_ids,
@@ -1948,14 +1963,15 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
     return (output_full_vg_ids, clip_vg_ids, clipped_stats, filter_vg_ids, out_dicts, og_chrom_ids,
             exclusion_ids, full_vg_empty)
 
-def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False, gfa_verify=None,
+def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realigned=False, keep_realigned=False,
             gref_sample=None):
     """ run clip-vg.  in the full phase, gfa_id is the graph --pgrealign or --centrolign made of vg_id,
     which is used in its place (None for a graph that was left as it is), gfa_realigned says whether
-    it was changed, and gfa_verify names the option that made it (--pgrealign or --centrolign) when its
-    paths are to be checked (pgrealign_verify)
+    it was changed, and keep_realigned whether its paths are to be checked (pgrealign_verify)
 
-    returns the clipped graph and the stats (clip phase only, otherwise None).  gref_sample, in the
+    returns the clipped graph, the stats (clip phase only, otherwise None) and, for pgrealign_verify to
+    check against vg_id, the realigned graph as a vg, its affixes collapsed (None unless gfa_realigned and
+    keep_realigned; vg_id is then left for pgrealign_verify to delete).  gref_sample, in the
     clip phase, says vg_id has the graph reference paths of that sample (see compute_gref_paths).
     clip-vg and vg clip cut them down as they go without letting them decide anything, so the graph
     comes out as it would have without them, plus what is left of them.  they, and any other gref
@@ -1997,6 +2013,7 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     # is the graph realigned and already in GFA, which takes the place of the vg here whether or not
     # affixes are collapsed
     affixes = affix_tool(config) if phase == 'full' else None
+    realigned_vg_id = None
     assert not gfa_id or phase == 'full'
     if affixes or gfa_id:
         normalized_path = vg_path + ('.affixed' if affixes else '.realigned')
@@ -2029,8 +2046,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
             else:
                 conv_cmd = mod_cmd + [vg_path]
         cactus_call(parameters=conv_cmd, outfile=normalized_path, job_memory=job.memory)
-        if gfa_realigned and gfa_verify:
-            pgrealign_verify(job, vg_path, normalized_path, gfa_verify)
+        if gfa_realigned and keep_realigned:
+            realigned_vg_id = job.fileStore.writeGlobalFile(normalized_path)
         vg_path = normalized_path
 
     # run clip-vg no matter what, but we don't actually remove anything in full
@@ -2165,7 +2182,8 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
     cactus_call(parameters=['vg', 'validate', clipped_path])
 
     if phase == 'full':
-        job.fileStore.deleteGlobalFile(vg_id)
+        if not realigned_vg_id:
+            job.fileStore.deleteGlobalFile(vg_id)
         if gfa_id:
             job.fileStore.deleteGlobalFile(gfa_id)
 
@@ -2231,14 +2249,22 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
                       'inversion-stats.tsv' : job.fileStore.writeGlobalFile(inversion_stats_path) }
     else:
         out_stats = None
-    return job.fileStore.writeGlobalFile(clipped_path), out_stats
+    return job.fileStore.writeGlobalFile(clipped_path), out_stats, realigned_vg_id
 
-def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
-    """ check that every path of after_path, the vg clip_vg made from the GFA that pgrealign_replace or
+def pgrealign_verify(job, vg_path, before_id, after_id, option='--pgrealign'):
+    """ check that every path of after_id, the vg clip_vg made from the GFA that pgrealign_replace or
     centrolign_replace (as option says) wrote, then collapsed the affixes of, spells what it did in
-    before_path, the vg that cactus-align wrote, and has the same name and metadata, failing the job if
+    before_id, the vg that cactus-align wrote, and has the same name and metadata, failing the job if
     not.  Checking the two vgs, rather than the GFAs the realigning jobs read and wrote, spares vg parsing
-    GFA, and covers the affix collapse and the conversion too """
+    GFA, and covers the affix collapse and the conversion too.  after_id is None for a graph that was not
+    realigned, which leaves nothing to check.  Both files are deleted once they pass """
+    if not after_id:
+        return
+    work_dir = job.fileStore.getLocalTempDir()
+    before_path = os.path.join(work_dir, os.path.basename(vg_path))
+    after_path = before_path + '.realigned'
+    job.fileStore.readGlobalFile(before_id, before_path)
+    job.fileStore.readGlobalFile(after_id, after_path)
     report_path = after_path + '.pgrealign-verify.json'
     try:
         cactus_call(parameters=['pgrealign', 'verify', '--before', before_path, '--after', after_path,
@@ -2258,6 +2284,8 @@ def pgrealign_verify(job, before_path, after_path, option='--pgrealign'):
         report = json.load(report_file)
     RealtimeLogger.info('pgrealign verify {}: {} paths, {} bp, unchanged'.format(
         os.path.basename(before_path), report['paths'], report['bases']))
+    job.fileStore.deleteGlobalFile(before_id)
+    job.fileStore.deleteGlobalFile(after_id)
 
 def gfa_sequence_length(gfa_path):
     """ the total length of a GFA's nodes, from its S lines, which vg convert -f and pgrealign replace
@@ -2702,7 +2730,7 @@ def pgrealign_replace(job, options, config, vg_path, vg_id, report_id, packages_
         realigned_gfa_path = os.path.join(work_dir, chrom + '.realigned.gfa')
         summary['replace'] = pgrealign_call(job, 'replace', '--graph', gfa_path, '--extract', extract_dir,
                                             '--msas', msas_path, '-o', realigned_gfa_path, '-t', threads)
-        # (pgrealignVerify is checked by clip_vg, on the vg it makes from this GFA)
+        # (pgrealignVerify is checked by pgrealign_verify, on the vg clip_vg makes from this GFA)
         if getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap_join"), 'pgrealignQC', typeFn=bool,
                              default=False):
             summary['qc'] = pgrealign_call(job, 'qc', '--extract', extract_dir, '--msas', msas_path,
