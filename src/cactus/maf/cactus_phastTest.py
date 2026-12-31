@@ -5,8 +5,8 @@ Unit tests for cactus-phast's phyloFit underflow screen (fit_neutral_model): the
 and the pilot / screen / check / refit logic with phyloFit replaced by a stand-in that says which
 columns underflow.  Also for what cactus-phast, cactus-maf2bigmaf and cactus-hal2maf do for a HAL
 format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools) and the
-batches of intervals, and for the sed scripts that rename genomes for mafDuplicateFilter.  Fast and
-offline -- no phast binaries.
+batches of intervals, for the order that cactus-hal2maf exports intervals in, and for the sed scripts
+that rename genomes for mafDuplicateFilter.  Fast and offline -- no phast binaries.
 
 The end-to-end workflows are smoke-tested in test/evolverTest.py.
 """
@@ -22,6 +22,7 @@ import unittest
 from collections import Counter
 from unittest import mock
 
+import cactus.maf.cactus_hal2maf as cactus_hal2maf
 import cactus.maf.cactus_maf2bigmaf as cactus_maf2bigmaf
 import cactus.maf.cactus_phast as cactus_phast
 import cactus.maf.maf_chunk as maf_chunk
@@ -29,9 +30,11 @@ from cactus.maf.cactus_phast import (
     read_ss_header, read_ss_counts, iter_ss_tuples, write_ss_subset, sample_ss_counts,
     fit_neutral_model, hal_local_path, rename_newick, read_genome_renames, column_log2_probs,
     read_colprobs, below)
-from cactus.maf.cactus_hal2maf import get_sed_rename_scripts, hal3_batches
+from cactus.maf.cactus_hal2maf import (
+    count_overlapping, get_sed_rename_scripts, hal2maf_workflow, hal3_batches, order_intervals)
 from cactus.maf.maf_chunk import chunker_job, judge_split_rows, write_split_rows_check
-from cactus.shared.common import makeURL
+from cactus.shared.common import HAL3_PACK_MAGIC, makeURL
+from toil.fileStores import FileID
 
 
 class TestRenameGenomes(unittest.TestCase):
@@ -355,6 +358,129 @@ class TestHal3Batches(unittest.TestCase):
             sizes = [sum(lengths) for lengths in self.lengths(batches)]
             longest = max(end - start for _, start, end in intervals)
             self.assertLessEqual(max(sizes), sum(sizes) / min(batch_count, len(intervals)) + longest)
+
+
+class TestOrderIntervals(unittest.TestCase):
+    """ cactus_hal2maf.order_intervals: each sequence's intervals together, by start """
+
+    def test_in_order(self):
+        # sequences not in alphabetical order; and overlapping, repeated, adjacent and empty intervals: all as they were
+        intervals = [('chr2', 0, 100), ('chr2', 50, 80), ('chr2', 50, 60), ('chr2', 50, 60), ('chr2', 60, 90), ('chr2', 95, 95),
+                     ('chr2', 95, 120), ('chr10', 5, 10), ('chr1', 0, 10)]
+        self.assertEqual(order_intervals(intervals), intervals)
+        self.assertEqual(order_intervals([]), [])
+
+    def test_any_order(self):
+        self.assertEqual(order_intervals([('chr2', 100, 200), ('chr1', 1000, 1010), ('chr2', 9, 300), ('chr1', 200, 210)]),
+                         [('chr2', 9, 300), ('chr2', 100, 200), ('chr1', 200, 210), ('chr1', 1000, 1010)])
+        rng = random.Random(1)
+        intervals = [('chr1', start, start + rng.randint(0, 200)) for start in range(0, 100000, 100)]
+        shuffled = list(intervals)
+        rng.shuffle(shuffled)
+        self.assertEqual(order_intervals(shuffled), intervals)
+
+    def test_count_overlapping(self):
+        # adjacent and empty intervals, and other sequences, do not overlap
+        self.assertEqual(count_overlapping([('chr2', 0, 100), ('chr2', 50, 50), ('chr2', 100, 200), ('chr1', 0, 150),
+                                            ('chr1', 150, 160)]), 0)
+        # repeated, contained, and past the end of the last one but not of the one before
+        self.assertEqual(count_overlapping([('chr2', 0, 100), ('chr2', 0, 100), ('chr2', 10, 20), ('chr2', 30, 120),
+                                            ('chr2', 120, 130), ('chr1', 10, 20), ('chr1', 19, 30)]), 4)
+        self.assertEqual(count_overlapping([]), 0)
+
+
+class RunningJob(FakeJob):
+    """ a job that runs the jobs it is given at once, and lists them all with what they ask of Toil """
+
+    def __init__(self, work_dir, jobs):
+        super().__init__(work_dir)
+        self.jobs = jobs
+
+    def addChildJobFn(self, fn, *args, **resources):
+        self.jobs.append((fn, args, resources))
+        job = RunningJob(self.work_dir, self.jobs)
+        job.result = fn(job, *args)
+        return job
+
+    addFollowOnJobFn = addChildJobFn
+
+    def addFollowOn(self, job):
+        pass
+
+    def rv(self, *path):
+        return self.result[path[0]] if path else self.result
+
+
+class TestHal2mafWorkflow(unittest.TestCase):
+    """ cactus_hal2maf.hal2maf_workflow, up to the jobs that export the MAF """
+
+    lengths = {'chr1': 700000, 'chr2': 9000}
+
+    def fake_cactus_call(self, parameters, check_output):
+        return {'--sequenceStats': 'SequenceName, Length, NumTopSegments, NumBottomSegments\n' +
+                ''.join('{}, {}, 9, 0\n'.format(*sequence) for sequence in self.lengths.items()),
+                '--tree': '((a:1,b:1)anc1:1,c:1)anc0;\n'}[parameters[-2] if parameters[-1] == 'a' else parameters[-1]]
+
+    def jobs(self, format3, bed=None, env={}, **options):
+        """ the arguments and resources of each job of hal2maf_batch, or hal3_maf for a HAL format 3 alignment """
+        options = argparse.Namespace(**{**dict(
+            halFile='a.hal', outputMAF='a.maf', refGenome='a', refSequence=None, start=None, length=None,
+            bedRanges='a.bed' if bed else None, chunkSize=1000, batchSize=None, batchCount=2, batchCores=4, batchMemory=None,
+            batchParallelHal2maf=4, batchParallelTaf=4, outType=['norm', 'raw', 'single'], rootGenome=None, targetGenomes=None,
+            noAncestors=True, fractionSharedRows=None, filterGapCausingDupes=False, maximumBlockLengthToMerge=None,
+            maximumGapLength=None, index=False), **options})
+        work_dir = tempfile.mkdtemp()
+        try:
+            hal, bed_path = os.path.join(work_dir, 'a.hal'), os.path.join(work_dir, 'a.bed')
+            with open(hal, 'wb') as f:
+                f.write(HAL3_PACK_MAGIC if format3 else b'HDF5')
+            with open(bed_path, 'w') as f:
+                f.write(''.join('{}\t{}\t{}\n'.format(*interval) for interval in bed or []))
+            jobs = []
+            with mock.patch.object(cactus_hal2maf, 'cactus_call', self.fake_cactus_call), \
+                 mock.patch.object(cactus_hal2maf, 'hal2maf_batch', lambda job, *args: None), \
+                 mock.patch.object(cactus_hal2maf, 'hal3_maf', lambda job, *args: None), \
+                 mock.patch.object(cactus_hal2maf, 'hal2maf_merge_all', lambda job, *args: None), \
+                 mock.patch.dict(os.environ, {'CACTUS_DEFAULT_MEMORY': '0', 'CACTUS_MAX_MEMORY': str(2**40), **env}):
+                hal2maf_workflow(RunningJob(work_dir, jobs), FileID(hal, 5), bed_path if bed else None, options, None)
+                exporter = cactus_hal2maf.hal3_maf if format3 else cactus_hal2maf.hal2maf_batch
+                return [(args, resources) for fn, args, resources in jobs if fn is exporter]
+        finally:
+            shutil.rmtree(work_dir)
+
+    def test_order(self):
+        """ the intervals reach the batches in order, from a BED file as from --start and --length """
+        intervals = [('chr2', 5000, 6000), ('chr1', 600000, 601000), ('chr2', 100, 600), ('chr1', 2000, 3000), ('chr2', 4000, 5000),
+                     ('chr2', 100, 600)]
+        in_order = [intervals[i] for i in (2, 5, 4, 0, 3, 1)]     # the one given twice is exported twice
+        for format3 in (False, True):
+            for options in (dict(bed=intervals), dict(refSequence=[i[0] for i in intervals], start=[i[1] for i in intervals],
+                                                      length=[i[2] - i[1] for i in intervals])):
+                jobs = self.jobs(format3, outType=['norm'], **options)
+                self.assertEqual(len(jobs), 2)
+                self.assertEqual([interval for args, _ in jobs for interval in args[1]], in_order)
+        # whole sequences stay in the order that they are given, or have in the genome
+        for ref_sequence, order in ((['chr2', 'chr1'], ['chr2', 'chr1']), (None, ['chr1', 'chr2'])):
+            jobs = self.jobs(True, outType=['norm'], refSequence=ref_sequence)
+            self.assertEqual([interval for args, _ in jobs for interval in args[1]],
+                             [(seq, 0, self.lengths[seq]) for seq in order])
+
+    def test_overlap_warning(self):
+        """ intervals that overlap are warned of when there is to be an index, and exported as they are all the same """
+        overlapping = [('chr2', 4000, 5000), ('chr1', 100, 200), ('chr2', 0, 4500), ('chr2', 200, 300)]
+        apart = [('chr2', 4000, 5000), ('chr1', 100, 200), ('chr2', 0, 4000), ('chr1', 200, 300)]
+        for format3 in (False, True):
+            for options, warning in ((dict(bed=overlapping), '2 of the 4 intervals to export overlap '), (dict(bed=apart), None),
+                                     (dict(refSequence=['chr2', 'chr2']), '1 of the 2 intervals to export overlap '), ({}, None)):
+                exports = []
+                for index in (False, True):
+                    with mock.patch.object(cactus_hal2maf, 'RealtimeLogger') as logger:
+                        jobs = self.jobs(format3, index=index, **options)
+                    warnings = [call.args[0] for call in logger.warning.call_args_list]
+                    self.assertEqual(len(warnings), 1 if index and warning else 0)
+                    self.assertTrue(not warnings or warnings[0].startswith(warning), warnings)
+                    exports.append([(args[1], resources) for args, resources in jobs])
+                self.assertEqual(exports[0], exports[1])
 
 
 class TestHalLocalPath(unittest.TestCase):

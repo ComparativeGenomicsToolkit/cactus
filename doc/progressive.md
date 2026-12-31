@@ -192,6 +192,8 @@ These issues are all at least partially addressed by a new tool, `cactus-hal2maf
 * `--start` / `--length` : Only process the given subrange(s) of the reference sequence(s)
 * `--bedRanges` : Only process the given subranges of reference genome
 
+Subranges can be given in any order: the output has those of each reference sequence in order of their start, and the sequences in the order that they are first given. Subranges are not merged, so what is in several of them is in the output several times. `taffy view -r` can fail on the index (`--index`) of such output, so merge overlapping subranges first.
+
 **Computational Resources**
 * `--chunkSize`: The size (in bp) of each chunk on the reference to process in parallel. I typically use `500000` for whole-genome alignments.
 * `--batchCount`: The number of Toil jobs to distribute computation to (`1` by default). For example, on a `3gb` genome with `1mb` chunks, there would be `3000` chunks to process.  If `--batchCount` is `10`, then these chunks would be divided into `10` multithreaded jobs, each processing `300` chunks.  If you are running on a single machine, there is little reason to use more than `1` job.

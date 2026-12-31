@@ -96,7 +96,9 @@ def main():
                         nargs='+',
                         default=None),
     parser.add_argument("--bedRanges",
-                        help="coordinates in BED format of sequence ranges in --refGenome to export")
+                        help="coordinates in BED format of sequence ranges in --refGenome to export. The output has those of each "
+                        "sequence in order of their start, whatever their order in the file (and the sequences in the order that "
+                        "they first come in it)")
     parser.add_argument("--rootGenome",
                         help="name of root genome (none if empty)",
                         default=None)
@@ -290,6 +292,24 @@ def hal2maf_workflow(job, hal_id, bed_id, options, config):
     hal2maf_ranges_job.addFollowOn(hal2maf_merge_job)
     # note: merge job also handles exporting (and some cleanup), indexing and coverage
 
+def order_intervals(intervals):
+    """ the intervals with each sequence's together, by start.  Neither the sequences nor intervals of the
+    same start change places, so a list in this order already stays as it is.  The index that taffy makes
+    of the output needs it: it only has entries where the position in a sequence goes up, and looks for a
+    region from the last entry before it to the first one after """
+    sequences = {}
+    for seq, _, _ in intervals:
+        sequences.setdefault(seq, len(sequences))
+    return sorted(intervals, key=lambda interval: (sequences[interval[0]], interval[1]))
+
+def count_overlapping(intervals):
+    """ how many of the intervals, as order_intervals() returns them, start within an earlier one of their sequence """
+    count, ends = 0, {}
+    for seq, start, end in intervals:
+        count += start < min(end, ends.get(seq, 0))
+        ends[seq] = max(end, ends.get(seq, 0))
+    return count
+
 def hal2maf_ranges(job, hal_id, bed_id, options):
     """ get the ranges (in reference *sequence* coordinates) for each hal2maf job """
     work_dir = job.fileStore.getLocalTempDir()
@@ -346,7 +366,13 @@ def hal2maf_ranges(job, hal_id, bed_id, options):
             raise RuntimeError('negative start value {} not allowed'.format(start))
         if end > ref_sequence_lengths[seq]:
             raise RuntimeError('invalid range start={} end={} exceeds {} sequence length of {}'.format(start, end, seq, ref_sequence_lengths[seq]))
-                                                                                                          
+    raw_intervals = order_intervals(raw_intervals)
+    overlapping = count_overlapping(raw_intervals)
+    if options.index and overlapping:
+        # they are not merged, so the output goes back to where each starts, which the index has no entry for
+        RealtimeLogger.warning('{} of the {} intervals to export overlap an earlier one of the same sequence: what they share '
+                               'is in the output more than once, and looking up a region with the index (taffy view -r) can '
+                               'fail. Merge them first to avoid that'.format(overlapping, len(raw_intervals)))
 
     # chunk the intervals
     # note this breaks up, but doesn't fuse input chunks
