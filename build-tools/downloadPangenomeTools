@@ -539,6 +539,24 @@ else
 	 # source and this one seems broadly compatible with many systems...
 fi
 
+# plegma (<graphmap_join pgrealignRealignOptions="--aligner plegma">): the aligner pgrealign can use in
+# place of abPOA.  TEST ONLY, Linux x86-64 with AVX2: plegma is written in Mojo, and its releases carry a
+# static library and nothing else, with no command and no Mac build, while pgrealign finds the library by
+# looking for libplegma.so beside a plegma command.  So link the archive into a shared library, and put
+# a plegma beside it that only says it is not the command.  The library depends on glibc, so it is left
+# out of a static build (the binary release)
+if [[ $isMac -ne 1 && $STATIC_CHECK -ne 1 && "$(uname -m)" == "x86_64" ]]
+then
+	 cd ${pangenomeBuildDir}
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/kokyriakidis/plegma/releases/download/v0.5.0-vg4/plegma-0.5.0-vg4-linux-x86_64-v3.tar.gz
+	 echo "ec8b968388d9a2a670bc58b6f2d358551034bc0c5ee5d9daa30275f7223c0bc7  plegma-0.5.0-vg4-linux-x86_64-v3.tar.gz" | sha256sum -c -
+	 mkdir plegma
+	 tar --no-same-owner -xzf plegma-0.5.0-vg4-linux-x86_64-v3.tar.gz -C plegma
+	 ${CC:-gcc} -shared -o ${binDir}/libplegma.so -Wl,--whole-archive plegma/build/libplegma.a -Wl,--no-whole-archive -lm -lpthread
+	 printf '#!/bin/sh\necho "plegma: this is not the plegma command. pgrealign loads libplegma.so, beside it, instead" >&2\nexit 1\n' > ${binDir}/plegma
+	 chmod +x ${binDir}/plegma
+fi
+
 # panacus (pangenome coverage/growth statistics with native interactive-html plots)
 # We ship the small (~2MB) bioconda build rather than the ~half-gigabyte upstream release tarball,
 # which bundles large example graphs.  Like mash, this binary is not fully static (glibc-dynamic,

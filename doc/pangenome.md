@@ -563,7 +563,7 @@ These `<graphmap_join>` config attributes pass options to the pgrealign stages:
 | `pgrealignCatalogOptions` | `--strf strf` | Options to `pgrealign catalog`, when no BED is given. `--trf <binary>` in place of `--strf strf` runs a TRF binary instead. |
 | `pgrealignRegionsOptions` | | Options to `pgrealign regions`, such as `--pad` and `--max-span`. |
 | `pgrealignExtractOptions` | | Options to `pgrealign extract`, such as `--max-internal-bp`. |
-| `pgrealignRealignOptions` | | Options to `pgrealign realign`, such as `--max-cells`, `--max-work`, `--min-share`, `--centre` and `--max-excess`. |
+| `pgrealignRealignOptions` | | Options to `pgrealign realign`, such as `--max-cells`, `--max-work`, `--min-share`, `--centre` and `--max-excess`. `--aligner plegma` aligns with [plegma](https://github.com/kokyriakidis/plegma) in place of abPOA (a test: source builds on Linux x86-64 with AVX2 only). |
 | `pgrealignVerify` | `1` | Check that every path of the realigned graph spells what it did before, failing the job if not. |
 | `pgrealignQC` | `0` | Run `pgrealign qc` on each chromosome, adding a `qc.tsv` to its outputs. It can take longer than the realignment. |
 
