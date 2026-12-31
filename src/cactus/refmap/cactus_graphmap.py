@@ -284,8 +284,11 @@ def graph_map(options):
 
         export_graphmap_output(options, config_node, input_map, output_dict, toil)
 
-def export_graphmap_output(options, config_node, input_map, output_dict, toil):
+def export_graphmap_output(options, config_node, input_map, output_dict, toil, warning_url=None):
+    """ warning_url: where the deletion filter's warnings go, if it has any (export_delfilter_warnings()).
+    By default, beside the PAF, or in the --batch directory """
     graph_event = getOptionalAttrib(findRequiredNode(config_node, "graphmap"), "assemblyName", default="_MINIGRAPH_")
+    filter_log_ids = []
     if options.batch:
         chrom_file_path = os.path.join(options.outputPAF, 'chromfile.gm.txt')
         if chrom_file_path.startswith('s3://'):
@@ -313,6 +316,7 @@ def export_graphmap_output(options, config_node, input_map, output_dict, toil):
         if paf_was_filtered:
             toil.exportFile(unfiltered_paf_id, makeURL(paf_path + ".unfiltered.gz"))
             toil.exportFile(paf_filter_log, makeURL(paf_path + ".filter.log"))
+        filter_log_ids.append(paf_filter_log)
         if junctions_id:
             toil.exportFile(junctions_id, makeURL(paf_path + ".junctions.tsv"))
         if separate_log_id:
@@ -345,6 +349,11 @@ def export_graphmap_output(options, config_node, input_map, output_dict, toil):
         chromfile.close()
         if chrom_file_path.startswith('s3://'):
             write_s3(chrom_file_temp_path, chrom_file_path)
+
+    if warning_url is None:
+        warning_url = os.path.join(options.outputPAF, 'delFilter.WARNING') if options.batch else \
+            options.outputPAF + '.delFilter.WARNING'
+    export_delfilter_warnings(toil, filter_log_ids, warning_url)
 
 def minigraph_batch_workflow(job, options, config, input_dict, graph_event, sanitize, pansn_gfa_input=True, in_gaf_id=None,
                              scores_id_map=None):
@@ -930,12 +939,19 @@ def filter_paf_unalign_resources(paf_bytes, rehome_bytes=None, rehome_cores=1):
     On the chr1 of a 464-haplotype human run (a 2.7 GB PAF, a 0.8 GB gzipped graph and 28 GB of gzipped
     FASTA), the rehome step took 3 to 5 minutes and 4.9 GB of memory on 8 threads; on the whole-genome
     PAF of a 30-genome human run (1.3 GB, with 91 GB of FASTA), the job took 4.6 minutes and 3.7 GB on
-    12, so the 8 GiB floor holds either """
+    12.  With GRCh38 as the first reference it takes more: that whole-genome job re-homes 5,393 stretches
+    (89.5 Mb) against 1,122 (11.0 Mb), its minimap2 alone took 7.7 and 8.3 GiB on 12 threads in two runs
+    (3.7 with CHM13), and the job was killed at the 8 GiB it used to ask in both, peaking at 9.9 and
+    11.2 GiB on its retry.  The per-chromosome jobs of --mgSplit, whose graphs hold the whole reference,
+    came within 0.1 GiB of 8 in minimap2 alone.  So it asks for the PAF, 8 GiB for paf-unalign's
+    reference contigs and minimap2's index of one of them, and 0.75 GiB per thread: minimap2 took 0.16 to
+    0.37 GiB more per thread on 12 threads than on 4 for the same stretches.  That is at least 1.6 times
+    every peak sacct measured in those 30-genome runs, on 4 and 12 threads """
     rehome = rehome_bytes is not None
     rehome_bytes = rehome_bytes or 0
     return dict(cores=rehome_cores if rehome else 1,
                 disk=max(4 * paf_bytes + rehome_bytes, 2**31),
-                memory=cactus_clamp_memory(max(paf_bytes, 2**33 if rehome else 2**32)),
+                memory=cactus_clamp_memory(paf_bytes + 2**33 + rehome_cores * 3 * 2**28 if rehome else max(paf_bytes, 2**32)),
                 walltime=cactus_walltime((PAF_UNALIGN_REHOME_SECS if rehome else 60) + PAF_UNALIGN_SECS_PER_GB * paf_bytes / 1e9,
                                          io_bytes=4 * paf_bytes + rehome_bytes))
 
@@ -1106,12 +1122,17 @@ def minigraph_map_all(job, options, config, gfa_id, fa_id_map, graph_event, in_g
     # the mgSplit first pass maps to a graph of the reference alone, where the query anchor does not hold
     # either.  against the CHM13-only graph (3.13 GB), on 10 threads, a whole human haplotype (3.05 GB)
     # peaked at 69.0 GB, where 72x the query asks for 220, and the 0.25 GB of contigs k-mer binning left
-    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query, given a margin here.  8x the graph
-    # already meets the floor above
+    # of 8 haplotypes at 26.4 GB: ~7.2x the graph and ~15x the query.  8x and 20x were asked on that, which
+    # a GRCh38-first 30-haplotype run showed to be too little on 12 threads with the minigraph of PR #2147:
+    # against the GRCh38-only graph (3.11 GB) its two jobs of leftover contigs (about 0.31 and 0.99 GB) peaked
+    # at 40.1 and 52.9 GiB where 29.0 and 41.6 were asked, and both were killed on their first try: ~11.8x
+    # the graph and ~20x the query.  (The same graph on 4 threads with the stock minigraph: 28.9 and 35.7 GiB;
+    # CHM13-first on 12 threads: 28.0 of the 29.2 asked.)  14x and 24x ask 1.18x both peaks, and are above
+    # the floor
     fa_coefficient = 72
     if getattr(options, 'mgSplit', False) and not options.batch:
-        gfa_coefficient = 8
-        fa_coefficient = 20
+        gfa_coefficient = 14
+        fa_coefficient = 24
     def one_genome_memory(fa_size):
         """ the memory of a minigraph_map_one() job, before cactus_clamp_memory() """
         mem = fa_coefficient*fa_size + gfa_coefficient*gfa_id.size
@@ -1489,10 +1510,16 @@ def minigraph_map_command(job, config, work_dir, gfa_path, fa_path, gaf_path, sc
 # when every genome of the batch is in flight at once.  And it did not grow with the bytes in flight (0 to about
 # 9 GiB per GB), so a higher factor on those would not fit it: 48x for 42x would leave chr22 at 0.91 of its request
 # and add about 22 GB to every chr1 batch.  0.4 GB per core (12.8 GB at 32) asks at least 1.14x every peak of
-# either minigraph at 32 threads (ffdab9c's highest is 0.88 of its request).  Measured at 32 and 16 threads only
+# either minigraph at 32 threads (ffdab9c's highest is 0.88 of its request).  Measured at 32 and 16 threads only.
+# That was on CHM13-first graphs.  A GRCh38-first 30-haplotype run (38 batches of up to 4 GB on 32 cores, minigraph
+# a097761) took more: chrY's 14 genomes (0.60 GB) peaked at 78.0 GiB where 64.0 was asked and were killed on their
+# first try, and the two chr1 batches of 15 genomes (3.75 GB) reached 180.3 and 175.4 GiB of the 187 asked (0.96
+# and 0.93; the CHM13-first run of the same code peaked at 0.88).  Again not in step with the bytes in flight
+# (chrY has the fewest), so the margin per core goes up rather than the 42x: 1.25 GB a core (40 GB at 32) asks
+# 1.14x chrY's peak and 1.18x chr1's
 MINIGRAPH_MAP_BATCH_GFA_MEM = 10
 MINIGRAPH_MAP_BATCH_FA_MEM = 42
-MINIGRAPH_MAP_BATCH_CORE_MEM = int(0.4e9)
+MINIGRAPH_MAP_BATCH_CORE_MEM = int(1.25e9)
 MINIGRAPH_MAP_BATCH_CPU_SECS_PER_GB = 8000
 MINIGRAPH_MAP_BATCH_EFFICIENCY = 0.75
 MINIGRAPH_MAP_BATCH_FILTER_SECS_PER_GB = 30
@@ -2200,14 +2227,32 @@ def apply_mgsplit_filter_overrides(config_node):
     graphmap_node.attrib["minGAFBlockLength"] = "0"
     graphmap_node.attrib["delFilter"] = "-1"
 
+def short_block_identity(graphmap_node):
+    """ <graphmap minShortGAFBlockIdentity>: the identity of its GAF record (gaf2paf's gi:f:) from which filter_paf()
+    keeps a mapping block shorter than minGAFBlockLength, or None when it keeps none (above 1, or a config from
+    before the attribute existed) """
+    value = getOptionalAttrib(graphmap_node, "minShortGAFBlockIdentity", typeFn=str)
+    if value is None:
+        return None
+    try:
+        identity = float(value)
+        if not identity >= 0:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError('<graphmap minShortGAFBlockIdentity> must be a number >= 0 (above 1 turns it off), '
+                           'not "{}"'.format(value))
+    return identity if identity <= 1 else None
+
 def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio,
-                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None):
+                     reference=None, pinned=(), pin_min_block=None, pinned_paf_path=None, min_short_ident=None):
     """ filter_paf()'s line filter: the lines of paf_path that pass are written to filter_paf_path.  The lines of the
     query contigs in pinned (the contigs with an end pin, see end_pinned_queries()) that are longer than min_block
     pass with a block length of pin_min_block where the others need min_block, and are written to pinned_paf_path
     instead if one is given.  (A contig no longer than min_block passes with any block length, pinned or not: its
-    lines are filtered, and written, as they are without the pins.)  Returns the lines read and the lines kept per
-    query contig (a contig with none kept is not in the second) """
+    lines are filtered, and written, as they are without the pins.)  A line whose block is shorter than its
+    contig's minimum passes all the same if its GAF record's identity (gi:f:, 1 for a line without one) is at least
+    min_short_ident (None: never, see short_block_identity()).  Returns the lines read and the lines kept per query
+    contig (a contig with none kept is not in the second) """
     # a contig whose alignments are all filtered out here vanishes from everything downstream: it
     # reaches neither rgfa-split's coverage map nor any chromosome, so it is never assigned, never
     # binned ambiguous, and never logged.  count what goes in and what survives so it can be said
@@ -2230,6 +2275,7 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
             line_min_block = pin_min_block if is_pinned else min_block
             ident = float(toks[9]) / (float(toks[10]) + 0.00000001)
             bl = None
+            block_ident = 1.
             score = None
             collapse_ratio = None
             for tok in toks[12:]:
@@ -2240,7 +2286,8 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
                 # we can also get the identity of the parent gaf block
                 # (gaf2paf writes this as a float, gi:f:, not gi:i:)
                 if tok.startswith('gi:f:'):
-                    ident = min(ident, float(tok[5:]))
+                    block_ident = float(tok[5:])
+                    ident = min(ident, block_ident)
                 if tok.startswith('AS:i:'):
                     score = int(tok[5:])
             if query_name == target_name and max_collapse_ratio >= 0:
@@ -2252,7 +2299,9 @@ def filter_paf_lines(paf_path, filter_paf_path, min_block, min_mapq, min_ident, 
                 dist = target_start - query_end if query_start < target_start else query_start - target_end
                 if block_length > 0 and dist > 0:
                     collapse_ratio = dist / block_length
-            if is_ref or (mapq >= min_mapq and (bl is None or query_len <= line_min_block or bl >= line_min_block) and ident >= min_ident and \
+            block_ok = bl is None or query_len <= line_min_block or bl >= line_min_block or \
+                (min_short_ident is not None and block_ident >= min_short_ident)
+            if is_ref or (mapq >= min_mapq and block_ok and ident >= min_ident and \
                           (score is None or score >= min_score) and (collapse_ratio is None or collapse_ratio <= max_collapse_ratio)):
                 (pinned_paf_file if is_pinned and pinned_paf_path else filter_paf_file).write(line)
                 query_kept_counts[query_name] = query_kept_counts.get(query_name, 0) + 1
@@ -2285,7 +2334,8 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     min_ident = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minIdentity", typeFn=float, default=0)
     min_score = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "minScore", typeFn=float, default=0)
     max_collapse_ratio = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "maxCollapseDistanceRatio", typeFn=float, default=-1)
-    RealtimeLogger.info("Running PAF filter with minBlock={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_mapq, min_ident, min_score, max_collapse_ratio))
+    min_short_ident = short_block_identity(findRequiredNode(config.xmlRoot, "graphmap"))
+    RealtimeLogger.info("Running PAF filter with minBlock={} minShortBlockIdentity={} minMAPQ={} minIdentity={} minScore={} maxCollapseDistanceRatio={}".format(min_block, min_short_ident, min_mapq, min_ident, min_score, max_collapse_ratio))
     # input cut at anchors (<graphmap endPins>): a contig that gets a pin is a piece, cut at an anchor it shares with
     # the reference.  Its mapping blocks are short because it is, and because the cut is near a rearrangement, so
     # they are kept from endPinMinGAFBlockLength on.  The other contigs are filtered as they are without the pins
@@ -2297,7 +2347,7 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     pinned_paf_path = filter_paf_path + '.pinned' if pinned else None
     query_line_counts, query_kept_counts = filter_paf_lines(
         paf_path, filter_paf_path, min_block, min_mapq, min_ident, min_score, max_collapse_ratio, reference=reference,
-        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path)
+        pinned=pinned, pin_min_block=pin_min_block, pinned_paf_path=pinned_paf_path, min_short_ident=min_short_ident)
 
     eliminated = sorted(q for q, n in query_line_counts.items() if not query_kept_counts.get(q))
     if eliminated:
@@ -2313,15 +2363,22 @@ def filter_paf(job, paf_id, config, reference=None, seq_id_map=None):
     allow_collapse = getOptionalAttrib(findRequiredNode(config.xmlRoot, "graphmap"), "collapse", typeFn=str, default="none") != "none"
 
     if overlap_ratio and not allow_collapse:
+        # gaffilter's -b is the block length from which a line may put another out (it drops no line itself), and it
+        # follows the line filter's minimum.  With short blocks kept by their identity (minShortGAFBlockIdentity),
+        # that minimum is in effect 0, and so is -b: at min_block, two short blocks over the same stretch of a contig
+        # could not put each other out, and both would stay.  (The exemption was evaluated this way too, as the line
+        # filter at minGAFBlockLength 0 behind a pre-filter of the short blocks)
+        overlap_min_block = 0 if min_short_ident is not None else min_block
+        overlap_pin_min_block = 0 if min_short_ident is not None else pin_min_block
         overlap_filter_paf_path = filter_paf_path + ".overlap"
         cactus_call(parameters=['gaffilter', filter_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
-                                '-b', str(min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                                '-b', str(overlap_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                     outfile=overlap_filter_paf_path, job_memory=job.memory)
         if pinned_paf_path and os.path.getsize(pinned_paf_path) > 0:
             # gaffilter's -b is the length from which a block may put another out, and the filter is within a
             # query contig, so the pinned contigs' lines go through it on their own, with their own length
             cactus_call(parameters=['gaffilter', pinned_paf_path, '-p', '-r', str(overlap_ratio), '-m', str(length_ratio),
-                                    '-b', str(pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
+                                    '-b', str(overlap_pin_min_block), '-q', str(min_mapq), '-i', str(min_ident)],
                         outfile=overlap_filter_paf_path, outappend=True, job_memory=job.memory)
         filter_paf_path = overlap_filter_paf_path
     elif pinned_paf_path:
@@ -2368,8 +2425,132 @@ def filter_paf_end_pins(job, paf_id, paf_size, config, reference, seq_id_map):
                                                             END_PIN_SCAN_SECS_PER_GB * seq_size) / 1e9,
                                                       io_bytes=2 * paf_size + seq_size)).rv()
 
+# filter-paf-deletions reports every implied deletion it leaves in the PAF on stderr, whatever -v says: a
+# line of this prefix, then these columns, tab-separated (its help says what they are).  A build older than
+# that prints none, and then there is simply nothing to warn about
+DELFILTER_LEFT_IN_PREFIX = '[filter-paf-deletions] deletion left in'
+DELFILTER_LEFT_IN_COLUMNS = ['query', 'query_len', 'junction_start', 'junction_end', 'drop_start', 'drop_end',
+                             'drop_matches', 'ref_path', 'ref_start', 'ref_end', 'size', 'support']
+# filter_paf_deletions() writes its warnings at the head of its log, a line each behind this, for
+# export_delfilter_warnings() to collect
+DELFILTER_WARNING_PREFIX = '[cactus-graphmap] WARNING: '
+
+def parse_delfilter_left_in(lines):
+    """ the deletions filter-paf-deletions left in its PAF, from the lines of its stderr: a dict each, keyed
+    by DELFILTER_LEFT_IN_COLUMNS, the numbers as ints.  Everything else on stderr is ignored """
+    rows = []
+    for line in lines:
+        toks = line.rstrip('\n').split('\t')
+        if toks[0] != DELFILTER_LEFT_IN_PREFIX or len(toks) < 1 + len(DELFILTER_LEFT_IN_COLUMNS):
+            continue
+        row = dict(zip(DELFILTER_LEFT_IN_COLUMNS, toks[1:]))
+        try:
+            for col in DELFILTER_LEFT_IN_COLUMNS:
+                if col not in ('query', 'ref_path'):
+                    row[col] = int(row[col])
+        except ValueError:
+            # a warning is not worth failing the run over
+            continue
+        rows.append(row)
+    return rows
+
+def _genome_and_contig(name):
+    """ ('NA18967#1', 'JBKABW010000009.1') for the id=NA18967#1|JBKABW010000009.1 cactus-graphmap names
+    sequences with, (None, name) for anything else """
+    if name.startswith('id=') and '|' in name:
+        genome, contig = name[3:].split('|', 1)
+        return genome, contig
+    return None, name
+
+def delfilter_warnings(rows, min_size, min_support, filter_threshold=None, max_remove=None):
+    """ a warning for each deletion of rows (parse_delfilter_left_in()) of min_size bp or more that fewer
+    than min_support contigs assert, one line of text each.  filter_threshold and max_remove are the -m and -M
+    filter-paf-deletions ran with (None where it was not given them), for the budgets the warning quotes """
+    warnings = []
+    for row in rows:
+        if row['size'] < min_size or row['support'] >= min_support:
+            continue
+        genome, contig = _genome_and_contig(row['query'])
+        ref_genome, ref_contig = _genome_and_contig(row['ref_path'])
+        interval = '{}:{}-{}{}'.format(ref_contig, row['ref_start'], row['ref_end'],
+                                       ' ({})'.format(ref_genome) if ref_genome else '')
+        junction = 'query {}-{}'.format(row['junction_start'], row['junction_end'])
+        drop = 'query {}-{}'.format(row['drop_start'], row['drop_end'])
+        # -m is a fraction of the deletion's size, 1 unless given
+        ratio_budget = int((filter_threshold if filter_threshold else 1.0) * row['size'])
+        if max_remove is not None and max_remove >= 0:
+            budgets = 'more than delFilterThreshold ({:,}) and delFilterMaxRemove ({:,}) allow'.format(ratio_budget, max_remove)
+        else:
+            budgets = 'more than delFilterThreshold ({:,}) allows, and delFilterMaxRemove is off'.format(ratio_budget)
+        warnings.append(
+            'delFilter left in a {:.2f} Mb ({:,} bp) deletion of {} that only {} input contig{} '
+            '(delFilterMinSupport is {}): contig {}{} ({:,} bp), whose mappings jump across it at {}. '
+            'Undoing it means removing the mappings of {} of that contig, {:,} matched bases, {}. '
+            'This is usually an assembly or scaffolding error in that contig, otherwise a genuine large '
+            'rearrangement: inspect the contig at {}. The join stays in the graph: the full (unclipped) graph '
+            'gets one snarl spanning at least {}, and so does the clipped graph unless clipping removes the '
+            'junction. To keep the snarl out, fix the contig in the input (split it at the junction, or drop '
+            'the misplaced piece), or give cactus-pangenome or cactus-graphmap-join --delEdgeFilter N, for an N '
+            'below {:,}: that cuts the joins of N bp or more of the reference that a single haplotype makes (by '
+            'default), as a misjoin in one contig is, in the full graph and so in the clipped one, '
+            'keeping every base. Raising delFilterMaxRemove above '
+            '{:,} also removes the snarl, but leaves {} of the contig unaligned, so it drops out of the clipped '
+            'graph.'.format(
+                row['size'] / 1e6, row['size'], interval, row['support'],
+                ' asserts' if row['support'] == 1 else 's assert', min_support,
+                contig, ' of {}'.format(genome) if genome else '', row['query_len'], junction,
+                drop, row['drop_matches'], budgets,
+                junction, interval, row['size'], row['drop_matches'], drop))
+    return warnings
+
+def read_delfilter_warnings(log_path):
+    """ the warnings filter_paf_deletions() wrote at the head of its log """
+    warnings = []
+    with open(log_path, 'r') as log_file:
+        for line in log_file:
+            if not line.startswith(DELFILTER_WARNING_PREFIX):
+                break
+            warnings.append(line[len(DELFILTER_WARNING_PREFIX):].rstrip('\n'))
+    return warnings
+
+def export_delfilter_warnings(toil, filter_log_ids, warning_url):
+    """ gather the warnings at the head of filter_paf_deletions()'s logs (filter_log_ids: None for a PAF it
+    did not run on) into one file at warning_url, written only if there are any, and return them.  toil is
+    the Toil object (the cactus-graphmap leader) or a job's file store (cactus-pangenome) """
+    in_job = hasattr(toil, 'readGlobalFile')
+    warnings = []
+    for log_id in filter_log_ids:
+        if not log_id:
+            continue
+        if in_job:
+            warnings += read_delfilter_warnings(toil.readGlobalFile(log_id))
+        else:
+            log_path = getTempFile()
+            toil.exportFile(log_id, makeURL(log_path))
+            warnings += read_delfilter_warnings(log_path)
+            os.remove(log_path)
+    if not warnings:
+        return warnings
+    warning_path = toil.getLocalTempFile() if in_job else getTempFile()
+    with open(warning_path, 'w') as warning_file:
+        warning_file.write('cactus-graphmap finished, but its deletion filter (<graphmap delFilter>) left in the '
+                           'implied deletion(s) below. Each is at least delFilter bp, yet fewer than '
+                           'delFilterMinSupport input contigs assert it, so it is more likely an error in the one '
+                           'contig than a real deletion. Nothing failed. The *.paf.filter.log files have the detail.\n\n')
+        for warning in warnings:
+            warning_file.write('* ' + warning + '\n\n')
+    if in_job:
+        toil.exportFile(toil.writeGlobalFile(warning_path), makeURL(warning_url))
+        RealtimeLogger.warning('{} large deletion(s) left in the mappings, written to {}'.format(len(warnings), warning_url))
+    else:
+        toil.exportFile(toil.importFile(makeURL(warning_path)), makeURL(warning_url))
+        os.remove(warning_path)
+        logger.warning('{} large deletion(s) left in the mappings, written to {}'.format(len(warnings), warning_url))
+    return warnings
+
 def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, filter_query_size_threshold, max_remove=None, min_support=None):
-    """ run filter-paf-deletions on a paf to break out giant-snarl-making edges """
+    """ run filter-paf-deletions on a paf to break out giant-snarl-making edges.  The deletions it has to
+    leave in that delfilter_warnings() picks out are logged, and written at the head of the log """
     work_dir = job.fileStore.getLocalTempDir()
     paf_path = os.path.join(work_dir, 'mg.paf')
     gfa_path = os.path.join(work_dir, 'mg.gfa')
@@ -2397,9 +2578,17 @@ def filter_paf_deletions(job, paf_id, gfa_id, max_deletion, filter_threshold, fi
         if min_support is not None:
             filter_paf_cmd += ['-S', str(min_support)]
     filter_stdout, filter_stderr = cactus_call(parameters=filter_paf_cmd, check_output=True, returnStdErr=True, job_memory=job.memory)
+    filter_stderr = filter_stderr or ''
+    # the big deletions it had to leave in, said out loud: here, and at the head of the log, where the
+    # export finds them for the file it writes (export_delfilter_warnings)
+    warnings = delfilter_warnings(parse_delfilter_left_in(filter_stderr.splitlines()), max_deletion,
+                                  min_support if min_support is not None else 2, filter_threshold, max_remove)
+    for warning in warnings:
+        RealtimeLogger.warning(warning)
     with open(filter_log_path, 'w') as filter_log_file:
-        for line in filter_stderr:
-            filter_log_file.write(line)            
+        for warning in warnings:
+            filter_log_file.write(DELFILTER_WARNING_PREFIX + warning + '\n')
+        filter_log_file.write(filter_stderr)
     with open(filter_paf_path, 'w') as filter_paf_file:
         for line in filter_stdout:
             filter_paf_file.write(line)

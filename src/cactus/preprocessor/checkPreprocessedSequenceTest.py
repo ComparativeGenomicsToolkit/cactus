@@ -176,5 +176,77 @@ class TestCase(unittest.TestCase):
             check_sequence_preserved(one_stream, self.writeFasta('c.fa', changed))
 
 
+ANALYSER = shutil.which('cactus_analyseAssembly')
+
+
+@unittest.skipIf(ANALYSER is None, 'cactus_analyseAssembly is not built')
+class AnalyseAssemblyTest(unittest.TestCase):
+    """cactus_analyseAssembly's stats, which it collates as it reads the fasta rather than
+    holding each sequence, whose memory a chromosome-scale sequence sets"""
+    def setUp(self):
+        self.tempDir = tempfile.mkdtemp()
+        random.seed(2)
+        self.sequences = [''.join(random.choice('ACGTacgtNn-') for _ in range(n)) for n in (5000, 0, 3000, 700, 1)]
+        # text before the first header, spaces and tabs in a sequence, a header at the end with no sequence
+        text = 'not a header\n'
+        for i, sequence in enumerate(self.sequences):
+            text += '>s{} description\n'.format(i)
+            for j in range(0, len(sequence), 60):
+                text += sequence[j:j + 30] + (' ' if j % 120 else '\t') + sequence[j + 30:j + 60] + '\n'
+        text += '>end'
+        self.sequences.append('')
+        self.data = text.encode()
+
+    def tearDown(self):
+        shutil.rmtree(self.tempDir, ignore_errors=True)
+
+    def write(self, name, data):
+        path = os.path.join(self.tempDir, name)
+        with open(path, 'wb') as fh:
+            fh.write(data)
+        return path
+
+    def stats(self, path):
+        words = subprocess.check_output([ANALYSER, path], text=True).split()
+        return {key.rstrip(':'): value for key, value in zip(words[0::2], words[1::2]) if key != 'Input-sample:'}
+
+    def expected(self):
+        lengths = sorted(len(s) for s in self.sequences)
+        total = sum(lengths)
+        n50 = accumulated = 0
+        for length in reversed(lengths):
+            n50 = length
+            accumulated += length
+            if accumulated >= total // 2:
+                break
+        masked = sum(1 for s in self.sequences for c in s if c in 'Nn' or c.lower() == c)
+        ns = sum(s.count('N') + s.count('n') for s in self.sequences)
+        return {'Total-sequences': str(len(lengths)), 'Total-length': str(total),
+                'Proportion-repeat-masked': '{:f}'.format(masked / total), 'ProportionNs': '{:f}'.format(ns / total),
+                'Total-Ns': str(ns), 'N50': str(n50), 'Median-sequence-length': str(lengths[len(lengths) // 2]),
+                'Max-sequence-length': str(lengths[-1]), 'Min-sequence-length': str(lengths[0])}
+
+    def testPlain(self):
+        self.assertEqual(self.expected(), self.stats(self.write('in.fa', self.data)))
+
+    def testGzipped(self):
+        """in one gzip stream, in several (as bgzip writes it) and from stdin"""
+        self.assertEqual(self.expected(), self.stats(self.write('in.fa.gz', gzip.compress(self.data))))
+        streams = b''.join(gzip.compress(self.data[i:i + 1000]) for i in range(0, len(self.data), 1000))
+        self.assertEqual(self.expected(), self.stats(self.write('streams.fa.gz', streams)))
+        words = subprocess.check_output([ANALYSER, '-'], input=streams).decode().split()
+        self.assertEqual(self.expected(), {k.rstrip(':'): v for k, v in zip(words[2::2], words[3::2])})
+
+    def testTruncatedOrInvalid(self):
+        """a gzipped fasta that ends part way through or goes on after its gzip stream with something else, or a
+        character that is not a base, is an error, not stats for less than the whole fasta"""
+        truncated = self.write('truncated.fa.gz', gzip.compress(self.data)[:-100])
+        trailing = self.write('trailing.fa.gz', gzip.compress(self.data) + b'>x\nACGT\n')
+        invalid = self.write('invalid.fa', self.data.replace(b'\n', b'\r\n'))
+        for path in (truncated, trailing, invalid):
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.check_output([ANALYSER, path], stderr=subprocess.DEVNULL)
+
+
 if __name__ == '__main__':
     unittest.main()

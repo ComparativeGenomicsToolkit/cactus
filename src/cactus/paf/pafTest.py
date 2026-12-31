@@ -16,7 +16,7 @@ from cactus.paf.local_alignment import chain_alignments_splitting_ingroups_and_o
 from cactus.paf.local_alignment import chain_tile_trim_filter_one_contig
 from cactus.paf.local_alignment import chain_alignments, paf_query_bases
 from cactus.paf.local_alignment import CHAIN_MEM_PER_PAF_BYTE, CHAIN_MEM_PER_QUERY_BASE
-from cactus.shared.common import makeURL, cactusRootPath
+from cactus.shared.common import makeURL, cactusRootPath, cactus_call
 from toil.common import Toil
 from toil.job import Job
 from toil.realtimeLogger import RealtimeLogger
@@ -167,10 +167,8 @@ class ChainMemoryTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def _schedule(self, include_inverted, split):
-        """ run chain_alignments on a few alignments of each query to the target and return, for each
-        chain_tile_trim_filter_one_contig it schedules, (the query sequences of its input, the input's size, the
-        memory requested) """
+    def _write_paf(self):
+        """ write a few alignments of each query to the target, and return the path """
         paf_path = os.path.join(self.work_dir, 'in.paf')
         with open(paf_path, 'w') as paf_file:
             for query, query_length in self.QUERIES.items():
@@ -179,6 +177,12 @@ class ChainMemoryTest(unittest.TestCase):
                         query, query_length, start, start + self.ALN_LEN, '+',
                         'id=T|chr1', self.TARGETS['id=T|chr1'], start, start + self.ALN_LEN,
                         self.ALN_LEN, self.ALN_LEN, 255, 'AS:i:900', 'cg:Z:{}='.format(self.ALN_LEN)]) + '\n')
+        return paf_path
+
+    def _schedule(self, include_inverted, split):
+        """ run chain_alignments on _write_paf's alignments and return, for each chain_tile_trim_filter_one_contig
+        it schedules, (the query sequences of its input, the input's size, the memory requested) """
+        paf_path = self._write_paf()
         params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
         if split:
             # split whatever the size: a file for each contig of 10 Mb or more, the shorter ones in files of up to 10 Mb
@@ -229,6 +233,33 @@ class ChainMemoryTest(unittest.TestCase):
         self._check_memory(scheduled)
         for queries, paf_size, memory in scheduled:
             self.assertGreater(memory, 1000 * paf_size)
+
+    def test_split_order(self):
+        """ split_file is streamed the alignments then their inverses, without writing either out, and each file it
+        writes has the lines of its contigs in that order: as before, when it read both from one file """
+        paf_path = self._write_paf()
+        # and the other way round, so that there are contigs with lines from both
+        with open(paf_path, 'a') as paf_file:
+            for start in 0, 2 * self.ALN_LEN:
+                paf_file.write('\t'.join(str(x) for x in [
+                    'id=T|chr1', self.TARGETS['id=T|chr1'], start + 5 * self.ALN_LEN, start + 6 * self.ALN_LEN, '-',
+                    'id=Q|big', self.QUERIES['id=Q|big'], start + 5 * self.ALN_LEN, start + 6 * self.ALN_LEN,
+                    self.ALN_LEN, self.ALN_LEN, 255, 'AS:i:900', 'cg:Z:{}='.format(self.ALN_LEN)]) + '\n')
+        job = self.Job(self.work_dir)
+        params = ET.parse(os.path.join(cactusRootPath(), 'cactus_progressive_config.xml')).getroot()
+        params.find('blast').set('chainSplitMinSize', '0')
+        chain_alignments(job, [paf_path], ['Anc0-Q_vs_T'], 'Anc0', params, delete_inputs=False)
+        with open(paf_path) as paf_file:
+            lines = list(paf_file)
+        lines += cactus_call(parameters=['paffy', 'invert', '--inputFile', paf_path], check_output=True).splitlines(True)
+        split_line_count = 0
+        for fn, args, kwargs in job.children:
+            with open(args[0]) as paf_file:
+                split_lines = list(paf_file)
+            queries = {line.split('\t')[0] for line in split_lines}
+            self.assertEqual(split_lines, [line for line in lines if line.split('\t')[0] in queries])
+            split_line_count += len(split_lines)
+        self.assertEqual(split_line_count, len(lines))
 
     def test_clamped(self):
         """ the request still honours --defaultMemory and --maxMemory """

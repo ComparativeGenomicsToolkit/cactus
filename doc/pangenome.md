@@ -8,6 +8,7 @@ Please cite the [Minigraph-Cactus paper](https://doi.org/10.1038/s41587-023-0179
 
 * [Pangenome Data](#pangenome-data)
 * [Quick-Start](#quick-start)
+* [Recommended Command](#recommended-command)
 * [Introduction](#introduction)
 * [Interface](#interface)
 * [VCF Output](#vcf-output)
@@ -70,6 +71,34 @@ ls -hs primates-pg/primates-pg.d2.*
 
 By default, `--giraffe` will produce frequency filtered indexes, with a default minimum coverage of 2 (hence the `.d2`). This means only nodes covered by two haplotypes will appear in the index. This helps `vg giraffe` performance considerably (though a version of Giraffe that no longer needs it is under development). The dataset here is too small for this to be useful.  To index the clipped but unfiltered graph, use `--giraffe clip` or use `--giraffe full` to index the full, unclipped graph. See more detailed explanations below. 
 
+
+## Recommended Command
+
+This is the command we currently recommend for a human pangenome on a Slurm cluster. It is kept up to date as the pipeline changes, so where it differs from an older example further down this page, use this one.
+
+```
+cactus-pangenome ./js ./test/bigeval/suites/hprc30.seqfile --outDir hprc30 --outName hprc30 \
+    --reference CHM13 GRCh38 \
+    --mgSplit --pgrealign --delEdgeFilter 1000000 \
+    --gbz --haplo --vcf --vcfwave --snarlStats \
+    --batchSystem slurm --batchLogsDir batch-logs --retryCount 5 \
+    --consCores 32 --mgCores 12 --mapCores 12 --indexCores 32 --vcfwaveCores 18
+```
+
+The seqfile is the 30-haplotype set Cactus is tested on: CHM13, GRCh38 and both haplotypes of 14 HPRC samples. Put your own seqfile and `--reference` in their place.
+
+| Options | Why |
+|---|---|
+| `--reference CHM13 GRCh38` | The first sample is the reference of the graph and of the VCF. The others are kept whole as reference paths too. See [Multiple Reference Samples](#multiple-reference-samples). |
+| `--mgSplit` | Builds and maps the minigraph one chromosome at a time. It is faster on large inputs and handles regions that are homologous to several chromosomes better. See [Running Minigraph on Chromosomes Independently](#running-minigraph-on-chromosomes-independently). |
+| `--pgrealign` | Realigns tandem repeats in each chromosome graph. See [Realigning Tandem Repeats](#realigning-tandem-repeats---pgrealign). |
+| `--delEdgeFilter 1000000` | Cuts joins of 1 Mb or more that a single haplotype makes, which are usually misassemblies and otherwise leave one giant snarl each. Only edges are cut: the full graph keeps every base. See [Output](#output). |
+| `--gbz --haplo --vcf --vcfwave --snarlStats` | The outputs: a GBZ graph, the haplotype sampling indexes for `vg giraffe`, VCFs with and without vcfwave normalization, and a table of snarl sizes. See [Output](#output) and [VCF Output](#vcf-output). |
+| `--batchSystem slurm --batchLogsDir batch-logs` | Runs each job through Slurm, from the head node, with extra Slurm logging in a scratch directory. See [Running on Clusters or Cloud](#running-on-clusters-or-cloud). |
+| `--retryCount 5` | A failed job is tried up to 5 more times. One that ran out of memory or time is retried with twice as much, which is on by default. |
+| `--consCores`, `--mgCores`, `--mapCores`, `--indexCores`, `--vcfwaveCores` | The cores each kind of job asks for. Set them to fit your nodes. See [Pipeline](#pipeline). |
+
+On this input, without `--pgrealign`, the command used about 415 core-hours, and its largest job peaked at about 145 GiB of memory.
 
 ## Introduction
 
@@ -220,6 +249,8 @@ By default (`GAFOverlapFilterExact="1"` in `<graphmap>`) it does not delete whol
 
 `GAFOverlapFilterExact="0"` gives the original rule, whole-mapping deletion, and `GAFOverlapFilterExactWinIdent="0"` turns the identity test off.  The other `GAFOverlapFilterExact*` attributes are described in the [config](../src/cactus/cactus_progressive_config.xml).
 
+A mapping shorter than `minGAFBlockLength` (250 kb) of a contig longer than that puts out no other mapping here (the exact filter passes it on whole).  `cactus-graphmap-split` and `cactus-align` then drop its PAF lines unless it is at least `minShortGAFBlockIdentity` (98.5%) identical, as sequence that most haplotypes share, such as pericentromeric sequence, can map in short blocks; the short mappings kept settle their overlaps in the PAF by the original rule (`PAFOverlapFilterRatio`), like every other line.  `minShortGAFBlockIdentity` above 1 drops every short mapping, as before.
+
 ### Two Mappings to the Same Place (PAFOneToOneFilter)
 
 The overlap filter above makes a contig's mappings one-to-one along the contig.  It does not stop one haplotype from being mapped twice to the same stretch of the graph, by two contigs or by two parts of one.  The haplotype's path then passes through that stretch twice.  That is right for a duplication, where both copies are about as similar to the graph as each other.  It is wrong when one of them is a paralog whose own copy is missing from the graph, or went unmapped: it stands out by its mismatches, and every one of them becomes a variant at the wrong place.
@@ -265,9 +296,9 @@ A pangenome can be built piece by piece: cut every assembly at anchors (sequence
 
 A pin covers only what a contig end shares exactly with the reference end, so it stops at the first difference: the rest of the contig's end still has to be mapped.  That mapping is easily lost where a piece was cut within a few kb of a rearrangement, because minigraph's graph chaining discards the alignment of the stretch between the cut and the rearrangement, and nothing later in the pipeline can align it.  Minigraph's `--gc-rescue` option keeps such a stretch.  It is in the default mapping options (`minigraphMapOptions`), and `--pinEnds` adds it to a config whose options lack it (`endPinRescue="0"` in `<graphmap>` turns that off).  In a 30 kb piece of human chr1 where one haplotype has two 12 kb blocks in the other order, 3 kb from each end, that haplotype shared 4 bp of its two 3 kb ends with the reference without either, 799 bp with the pins alone, and all but 10 bp with both.
 
-A piece's mappings are also shorter than a whole chromosome's, and Cactus drops every mapping block under `minGAFBlockLength` (250 kb) of a contig longer than that.  On a piece of more than 250 kb, that would remove the stretch `--gc-rescue` kept, along with the piece's other blocks under 250 kb (those between two rearrangements, for one), and a haplotype with no block of 250 kb would drop out of the piece's graph altogether.  So the contigs that get a pin keep their blocks from `endPinMinGAFBlockLength` (0) on.  This goes by the pin, not by the option: a contig with no pinned end is filtered as usual, so on input that was not cut `--pinEnds` changes nothing here.  With `minGAFBlockLength` lowered to 20 kb, to make the 30 kb piece above longer than it, the haplotype with the two 12 kb blocks drops out of the graph without `--pinEnds`, and with it the graph is the same as with the default.  Two things to know:
+A piece's mappings are also shorter than a whole chromosome's, and Cactus drops every mapping block under `minGAFBlockLength` (250 kb) of a contig longer than that, unless it is at least `minShortGAFBlockIdentity` (98.5%) identical.  On a piece of more than 250 kb, that could remove the stretch `--gc-rescue` kept, along with the piece's other blocks under 250 kb (those between two rearrangements, for one), and a haplotype with no block kept would drop out of the piece's graph altogether.  So the contigs that get a pin keep their blocks from `endPinMinGAFBlockLength` (0) on.  This goes by the pin, not by the option: a contig with no pinned end is filtered as usual, so on input that was not cut `--pinEnds` changes nothing here.  With `minGAFBlockLength` lowered to 20 kb, to make the 30 kb piece above longer than it, and `minShortGAFBlockIdentity` above 1, the haplotype with the two 12 kb blocks drops out of the graph without `--pinEnds`, and with it the graph is the same as with the default.  Two things to know:
 
-* A piece that holds a satellite array keeps the short alignments inside it that a whole-genome build drops.  Set `endPinMinGAFBlockLength` to a length that suits the pieces to drop the shortest, or to `minGAFBlockLength`'s value to filter the pinned contigs like the others.
+* A piece that holds a satellite array keeps the short alignments inside it that a whole-genome build drops, those under `minShortGAFBlockIdentity`.  Set `endPinMinGAFBlockLength` to a length that suits the pieces to drop the shortest, or to `minGAFBlockLength`'s value to filter the pinned contigs like the others.
 * The overlap filter of the mapping stage still goes by `minGAFBlockLength` alone, so there a pinned contig's blocks under 250 kb do not trim its other blocks; where two of them overlap in the contig, the PAF overlap filter settles it instead, which drops the lesser one's lines rather than trimming them.  Pieces of up to 250 kb are not affected: all of their blocks count at every stage, with or without `--pinEnds`.
 
 When running the pipeline step by step:
@@ -332,8 +363,8 @@ The individual parts of the pipeline can be run independently using the followin
 `cactus-pangenome` (options also available in `cactus-graphmap-join`) normalizes, clips and filters the graph in addition to producing some useful indexes.  It can produce up to three graphs (now in a single invocation) in addition to the direct minigraph output, and a variety of indexes for any combination of them. The different graphs can be distinguished by their filenames.  Suppose the tool as run with `--outName yeast`, then you may have these files in the output:
 
 * `yeast.sv.gfa.gz`: This graph is output by `minigraph`, then zipped by `rgfa-zip` unless `zipAlleles="0"` (see [above](#zipping-alleles-onto-the-reference-zipalleles); the graph as `minigraph` built it is beside it as `yeast.sv.unzipped.gfa.gz`).  It contains SVs only, and doesn't have embedded paths for the input sequences.
-* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. A few edges are cut at the ends of the (first) reference's paths so that each ends in a tip, as `--haplo full` needs, which splits the haplotypes that crossed them (toggled by `fullStubbify` in `<graphmap_join>`). It and its indexes will have `.full` in their filenames. 
-* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed, along with up to 50kb of the tangled fringe around each (`--clipFlank`), as are edges that span more than 10Mb of the reference (`--delEdgeFilter`). "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
+* `yeast.full.gfa.gz`: This is the `full` minigraph-cactus graph. It is normalized, but no sequence is removed. A few edges are cut at the ends of the (first) reference's paths so that each ends in a tip, as `--haplo full` needs, which splits the haplotypes that crossed them (toggled by `fullStubbify` in `<graphmap_join>`). With `--delEdgeFilter N`, long joins are cut too (`vg clip -D`): places where a path steps between two points `N` bp or more apart on the (first) reference, if only one haplotype makes them and 500 kb or more of their span is under no join that 3 or more make (vg's defaults). One edge is cut per join, again splitting the paths that used it without removing any sequence, and no path of any `--reference` is split: a contig misassembled across two distant parts of a chromosome otherwise makes one snarl the size of that span, here and in the graphs clipped from this one unless clipping removes the junction. It is off by default, as a large real rearrangement that few haplotypes carry loses its junction edge the same way, and the clip graph also drops any sequence a cut leaves dangling, as it does other stubs; `--delEdgeFilter 10000000` matches the mapping step's `delFilter`, and `--delEdgeFilter 1000000` is the value tested on HPRC-scale CHM13 graphs, where it took the top-level snarls of 1 Mb or more from 66 to 53, and their summed span from 493 to 339 Mb. It and its indexes will have `.full` in their filenames. 
+* `yeast.gfa.gz`. This is the default or `clip` graph. Stretches of sequence `>10kb` that were not aligned to the underlying SV/minigraph are removed, along with up to 50kb of the tangled fringe around each (`--clipFlank`). "Dangling" nodes (ie that don't have an edge on each side) that aren't on the reference path are also removed, so that each chromosome only has two tips in the graph.
 * `yeast.d2.gfa.gz`: This `filter` graph is made by removing nodes covered by fewer than 2 haplotypes (this value can be changed using the `--filter` option) from the `clip` graph. **Note** in newer versions of vg, you can usually get away without allele frequency filtering by way of haplotype sampling (using the `--haplo` option (without `--giraffe`)) to make an index for this). 
 
 The `clip` graph is a subgraph of the `full` graph and the `filter` graph is a subgraph of the `clip` graph. Put another way, any node in the `filter` graph exists with the exact same ID and sequence in the `clip` graph, etc. 
@@ -594,7 +625,7 @@ Further reading:
 * `hapl` : Haplotype sampling index. Created with `--haplo` (new alternative to `--filter`) and used for new best practice `vg giraffe` pipeline.
 * `stats/`: Tables describing the graph and a complete accounting of input sequence that did *not* make it in. See [Statistics and Clipping Reports](#statistics-and-clipping-reports).
 * `og`: [odgi](https://github.com/pangenome/odgi)'s native format, can be read and written by `odgi`. Very useful for [visualization](#visualization).
-* `snarl-stats.tsv.gz`: Table with one row per snarl (bubble) in the graph, sorted in decreasing order of the distance they span on the (first) reference sample.  See the table header for a description of each column, and note that snarls can be nested in eachother.  This table is produced with the `--snarlStats` option.  
+* `snarl-stats.tsv.gz`: Table with one row per snarl (bubble) in the graph, sorted in decreasing order of the distance they span on the (first) reference sample.  See the table header for a description of each column, and note that snarls can be nested in eachother.  This table is produced with the `--snarlStats` option, for every graph type that is output: `.snarl-stats.tsv.gz` describes the `clip` graph, `.full.snarl-stats.tsv.gz` the `full` graph and `.d<N>.snarl-stats.tsv.gz` the `filter` graph (so `--gbz full clip --snarlStats` writes the first two).
 
 #### Validating the Output
 
@@ -603,10 +634,11 @@ Further reading:
 #### Statistics and Clipping Reports
 
 Every run writes a `<outName>.stats/` directory describing what went into the graph and what did
-not, plus two files at the top level:
+not, plus these files at the top level:
 
 ```
 <outName>.WARNING                    only exists if something looks wrong -- see below
+<outName>.delFilter.WARNING          only exists if a big deletion was left in the mappings -- see below
 <outName>.input-contig-sizes.tsv.gz  input contig lengths, as cactus saw them
 <outName>.stats/
     clipped-by-genome.tsv               one row per input genome and reason
@@ -663,8 +695,9 @@ chrI        SK1     1        228861    228861   1           214802   1          
 
 `_frags` is how many contiguous pieces the sequence is broken into in that graph, so the example
 above shows clipping removing 14,059 bp while leaving one piece, then the frequency filter removing
-another 23,057 and shattering it into 869. A `ref_chrom` of `_NONE_` means the contig reached no
-chromosome graph at all.
+another 23,057 and shattering it into 869. Paths that abut, as where only an edge was cut (by
+`fullStubbify`, `--delEdgeFilter` or `clipInversionMin`), make one piece, and lose no sequence.
+A `ref_chrom` of `_NONE_` means the contig reached no chromosome graph at all.
 
 `clipped-by-input-contig.tsv.gz` is the same thing one level down, one row per input contig. It is
 most useful for fragmented assemblies, where a genome contributes many contigs to one reference
@@ -715,6 +748,19 @@ It deliberately stays quiet on losses that are uniform across the panel, since t
 run was configured rather than a problem: dropping whole chromosomes with `--refContigs` and removing
 rare alleles with `--filter` both do that. Each note is a heuristic, so check it against your data --
 a genuinely rearranged assembly will trip the first one, correctly.
+
+##### `<outName>.delFilter.WARNING`
+
+Written by the mapping step when its deletion filter (`delFilter` in `<graphmap>`) leaves in an
+implied deletion of at least `delFilter` bp that fewer than `delFilterMinSupport` input contigs
+assert. It is usually a misjoin in that one contig, and the join stays in the graph: one snarl
+spanning the whole interval in the full graph, and in the clipped graph unless clipping removes the
+junction. `--delEdgeFilter N` (on `cactus-pangenome` or `cactus-graphmap-join`) cuts such joins of
+`N` bp or more that a single haplotype makes (by default) in the full graph, keeping every
+base, and so in the graphs clipped from it. Each note names the contig, the query position to
+inspect, the reference interval, and what to do. The same notes are
+in the log, and `cactus-graphmap` run on its own writes them beside its PAF, as
+`<PAF>.delFilter.WARNING` (`delFilter.WARNING` in its output directory with `--batch`).
 
 ##### Running `cactus-graphmap-join` on its own
 

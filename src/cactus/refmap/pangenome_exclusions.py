@@ -880,8 +880,7 @@ def write_summary(result, out_path, refgap_bp=None, notes=None):
         out_file.write('#   unaligned           = contig reached its chromosome graph, but some of '
                        'its sequence did not make the full graph\n')
         out_file.write('# lost later, so present in the earlier graphs:\n')
-        out_file.write('#   clip   = removed by the clip phase (clip-vg -u/-a/-k/-I, vg clip -d1/-sS/-s'
-                       ', vg clip -D -m with delEdgeFilter)\n')
+        out_file.write('#   clip   = removed by the clip phase (clip-vg -u/-a/-k/-I, vg clip -d1/-sS)\n')
         out_file.write('#   filter = removed by the filter phase (vg clip -d <filter> -m, vg clip -sS/-d1)\n')
         out_file.write('# refgap = reference bp with zero non-reference depth in the clip graph (full'
                        ' if no clip phase). PRESENT in the graph. NOT lost. Excluded from TOTAL lost.\n')
@@ -946,7 +945,8 @@ def write_per_contig_stats(result, contig_path, chrom_path):
         '# genome      the input genome, as named in the seqfile',
         '# input_bp    its length in the input fasta',
         '# <graph>_bp    bases of it present in that graph',
-        '# <graph>_frags contiguous pieces it is broken into in that graph',
+        '# <graph>_frags contiguous pieces it is broken into in that graph (paths that abut, as',
+        '#               where an edge was cut, make one piece)',
         '# bases lost at a stage are the drop between two adjacent _bp columns; everything lost',
         '# overall is input_bp - {}_bp'.format(phases[-1]),
     ]

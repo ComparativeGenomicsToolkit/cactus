@@ -91,7 +91,8 @@ def scaled_walltime(secs_per_gb, size_bytes, io_multiple=2):
 # only one that runs GFAffix) came to 597-630 s/GB at p50 and 729-951 s/GB at p99, the 'clip'
 # phase to 336-443 and 454-590.  the largest chromosome, 33.4 GB, took 6.1 hours in 'full'.  three
 # vg clip passes (-d 1 twice and -s, about 120 s/GB together) were added to 'clip' after this was
-# measured, and one (-Sk, about 40 s/GB) to 'full'
+# measured, and one (-Sk, about 40 s/GB) to 'full'.  two of the three (-d 1 and -s after -D) went
+# again when -D (--delEdgeFilter, off by default) moved to 'full', where its time is not counted
 CLIP_VG_SECS_PER_GB = {'full' : 840, 'clip' : 720}
 
 # vg_clip_vg: vg clip three times plus vg validate.  n=75, 292-349 s/GB at p50, 382-440 at the max.
@@ -311,6 +312,14 @@ MAKE_HAPLO_INDEX_SECS_PER_GB = {'full' : 90, 'clip' : 35}
 # fragments, while its nested vg index -j took 103.8Gi.  nor is index_mem, which comes from the input
 # vgs, the same for every phase.  this is about 20% over the full graph
 INDEX_MEMORY_PER_SNARLS_BYTE = 640
+
+# make_haplo_index on the full graph needs more than that, for vg haplotypes: on two builds of HPRC v2.1
+# with --mgSplit and --pgrealign (466 haplotypes, 64 cores, full snarls files of 602 and 601 MB) it was
+# killed within minutes at the 358Gi that 640 gives, then ran in twice that, reaching 518.1Gi on the
+# first (924 bytes per byte; vg index -j took 267-278Gi there).  on the clip graphs of both (267 MB of
+# snarls) vg index -j was the larger, at 113-117Gi, with vg haplotypes at 63-65Gi, so those keep the
+# rate above.  1100 is about 20% over the full graph
+HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE = {'full' : 1100, 'clip' : INDEX_MEMORY_PER_SNARLS_BYTE}
 
 # odgi_squeeze: no logged run asked for a whole-genome --odgi.  squeeze concatenates graphs that
 # are already built, so it belongs at the odgi sort end of the measured odgi work (286-707 s per
@@ -600,7 +609,7 @@ def graphmap_join_options(parser):
                         "still written, with clustered copies of the raw and vcfbub ones (including "
                         "--gref's, but not --vcfwave's) beside them, named with an L<NN> tag where NN "
                         "is the value times 100 (e.g. 0.95 -> .L95.vcf.gz)")
-    parser.add_argument("--snarlStats", nargs='*', help = "Write a list of snarl statistics for the graph type(s). Valid types are 'full', 'clip' and 'filter'. If no type specified, 'clip' will be used ('full' used if clipping disabled). Multipe types can be provided separated by space")
+    parser.add_argument("--snarlStats", action="store_true", help = "Write a table of snarl statistics (vg stats -R) for every graph type that is output. A type is output when any output option (--gfa, --gbz, --vcf, --giraffe, --chrom-vg, --odgi etc.) is applied to it, so for example \"--gbz full clip --snarlStats\" writes one table for the full graph and one for the clip graph")
     parser.add_argument("--panacus", nargs='*', default=None, help = "Run panacus (pangenome coverage/growth statistics with a native interactive-HTML plot) on the GFA of the given graph type(s). Valid types are 'full', 'clip' and 'filter'. If no type specified, 'clip' will be used ('full' used if clipping disabled). Multiple types can be provided separated by space. Please cite panacus (https://github.com/codialab/panacus) if you use these outputs")
 
     parser.add_argument("--giraffe", nargs='*', default=None, help = "Generate Giraffe (.dist, .shortread.withzip.min, .shortread.zipcodes) indexes for the given graph type(s). Valid types are 'full', 'clip' and 'filter'. If not type specified, 'filter' will be used (will fall back to 'clip' than full if filtering, clipping disabled, respectively). Multiple types can be provided seperated by a space. NOTE: do not use this option if you want to use haplotype sampling. Use --haplo instead.")
@@ -628,7 +637,7 @@ def graphmap_join_options(parser):
     parser.add_argument("--hdf5Codec", choices=["deflate", "lz4", "zstd", "none"], default=None,
                         help="HDF5 compression codec for HAL output (overrides config XML, default=deflate)")
 
-    parser.add_argument("--delEdgeFilter", type=int, default=None, help = "Remove edges that span more than Nbp on the reference genome (vg clip -D). Applied during clipping. 0 disables. [default from config: delEdgeFilter in <graphmap_join>, 10000000]")
+    parser.add_argument("--delEdgeFilter", type=int, default=None, help = "Cut long joins on the first reference genome (vg clip -D): where a path steps between two places N bp or more apart on it, such as the join a misassembled contig makes between two distant parts of a chromosome. By default, only joins that a single haplotype makes are cut, and only those with 500 kb or more of their span under no join that 3 or more make. Applied when making the full graph, and removes no sequence: one edge is cut per join, and each path that used it is split there. No reference's path is split. The clip and filter graphs are made from the full graph, so they lack those edges too. 0 disables. [default from config: delEdgeFilter in <graphmap_join>, 0]")
 
     parser.add_argument("--gref", nargs='?', const='full', default=None, choices=['full', 'clip', 'filter'],
                         help="[EXPERIMENTAL] Add graph reference (gref) paths, which vg paths -u makes to cover the "
@@ -762,7 +771,8 @@ def graphmap_join_validate_options(options):
                 raise RuntimeError('--{} cannot be used with bypass options: it realigns the graphs '
                                    'before the full phase, which bypass mode skips'.format(realign_option))
         if getattr(options, 'delEdgeFilter', None):
-            raise RuntimeError('--delEdgeFilter cannot be used with bypass options')
+            raise RuntimeError('--delEdgeFilter cannot be used with bypass options: it cuts edges when '
+                               'the full graph is made, which bypass mode skips')
     else:
         options.bypass_available_types = {'full', 'clip', 'filter'}
         options._vgFull_paths = []
@@ -937,17 +947,6 @@ def graphmap_join_validate_options(options):
     else:
         options.vcfwave = []
 
-    if options.snarlStats == []:
-        options.snarlStats = ['clip'] if options.clip else ['full']
-    options.snarlStats = list(set(options.snarlStats)) if options.snarlStats else []    
-    for snarl_stats in options.snarlStats:
-        if snarl_stats not in ['clip', 'filter', 'full']:
-            raise RuntimeError('Unrecognized value for --snarlStats: {}. Must be one of {{clip, filter, full}}'.format(snarl_stats))
-        if snarl_stats == 'clip' and not options.clip:
-            raise RuntimeError('--snarlStats cannot be set to clip since clipping is disabled')
-        if snarl_stats == 'filter' and not options.filter:
-            raise RuntimeError('--snarlStats cannot be set to filter since filtering is disabled')
-
     if options.panacus == []:
         options.panacus = ['clip'] if options.clip else ['full']
     options.panacus = list(set(options.panacus)) if options.panacus else []
@@ -1037,11 +1036,18 @@ def graphmap_join_validate_options(options):
                            'allele merging that -L does), so the .wave.vcf.gz will be unclustered.')
 
     # Prevent some useless compute due to default param combos
-    if options.clip and 'clip' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus\
-       and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
+    output_types = options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + \
+        options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus
+    if options.clip and 'clip' not in output_types and 'filter' not in output_types:
         options.clip = None
-    if options.filter and 'filter' not in options.gfa + options.gbz + options.odgi + options.chrom_vg + options.chrom_og + options.vcf + options.giraffe + options.lrGiraffe + options.viz + options.draw + options.panacus:
+    if options.filter and 'filter' not in output_types:
         options.filter = None
+
+    # --snarlStats is a flag: a table for every graph type that is output.  it used to take graph types, a bare
+    # flag meaning clip, and was not counted above: "--gbz full --snarlStats" made no clip graph, so it wrote no
+    # table at all, without a word.  from here on options.snarlStats is the list of those types
+    options.snarlStats = [t for t in ['full', 'clip', 'filter'] if t in output_types] if options.snarlStats else []
+
     # a --gref type whose graphs are not made, as nothing is asked of them or of those after them,
     # has nothing to add the gref paths to
     if options.gref and not options.bypass and \
@@ -1766,10 +1772,13 @@ def graphmap_join_workflow(job, options, config, vg_ids, hal_ids, sv_gfa_ids,
             prec_job = giraffe_job if giraffe_job else gfa_merge_job
             # sized like the giraffe job above.  vg haplotypes saturates like vg minimizer: 31.8Gi on
             # a 6-genome GRCh38 graph and 73.8Gi on all of HPRC, so 1.5x index_mem, capped at 128Gi
+            # (that was a clip graph: on a big full graph it needs more than vg index -j does, see
+            # HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE)
             haplo_job = prec_job.addFollowOnJobFn(make_haplo_index, options, config, current_out_dict,
                                                   giraffe_job.rv() if giraffe_job else None,
                                                   tag=workflow_phase + '.',
                                                   sizing=dict(index_mem=index_mem, index_mem_factor=1.5,
+                                                              per_snarls_byte=HAPLO_INDEX_MEMORY_PER_SNARLS_BYTE[workflow_phase],
                                                               disk=sum(f.size for f in vg_ids) * 16,
                                                               walltime=scaled_walltime(MAKE_HAPLO_INDEX_SECS_PER_GB[workflow_phase],
                                                                                        sum(f.size for f in vg_ids),
@@ -2096,45 +2105,14 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
             stub_cmd = ['vg', 'clip', '-sS', '-', '-P', options.reference[0]]
 
             # todo: do we want to add the minigraph prefix to keep stubs from minigraph? but I don't think it makes stubs....
+            # this also takes off what the full phase's deletion-edge filter (below) left dangling
             cmd.append(stub_cmd)
 
-        # Deletion-edge filter to go after huge snarls that may negatively impact giraffe (on by
-        # default, like filter-paf-deletions upstream; <graphmap_join delEdgeFilter="0"> disables it).
-        # A config from before the attribute existed gets the default too, so the filter can't be lost
-        # by reusing an older config.
-        # clip-phase only: the clip graph is built from the full graph, so running it in both phases
-        # just repeats the same work, and removals made in "full" would be indistinguishable from
-        # sequence that never aligned at all in the exclusion report.
-        # It goes after the stub removal, which cuts the edges off the outer sides of the reference ends:
-        # otherwise sequence joined to the outside of an end looks like it spans to the end of the
-        # chromosome, and -D can cut an ordinary insertion's edge instead.
-        del_edge_filter = getOptionalAttrib(join_xml_node, "delEdgeFilter", typeFn=int, default=10000000)
-        if phase == 'clip' and del_edge_filter > 0:
-            # the default context also applies to configs from before clipContext existed (and to 0): without
-            # -c, vg clip searches as many steps as the -D length, which is far too slow on a whole chromosome
-            clip_context = getOptionalAttrib(join_xml_node, "clipContext", typeFn=int, default=1000)
-            if clip_context <= 0:
-                clip_context = 1000
-            min_fragment = getOptionalAttrib(join_xml_node, "minFilterFragment", typeFn=int, default=0)
-            del_clip_cmd = ['vg', 'clip', '-', '-D', str(del_edge_filter), '-P', options.reference[0], '-c', str(clip_context)]
-            if min_fragment:
-                del_clip_cmd += ['-m', str(min_fragment)]
-            cmd.append(del_clip_cmd)
-            if min_fragment:
-                # the fragments -m drops can leave nodes and edges no path covers
-                cmd.append(['vg', 'clip', '-d', '1', '-', '-P', options.reference[0]])
-            if remove_stubs:
-                # each edge -D cuts can leave sequence dangling. -D chops the other references too, and their
-                # pieces stay, as they did when stubs were only removed before -D
-                stub_cmd = ['vg', 'clip', '-s', '-']
-                for ref in options.reference:
-                    stub_cmd += ['-P', ref]
-                cmd.append(stub_cmd)
-
         if remove_stubs:
-            # -S, -s or -D can each leave a cycle (a telomeric repeat cut off a reference end, say) as a
-            # component of its own, which vg haplotypes rejects. -d drops every component with no reference
-            # path. only the first reference counts, so a component that carries just another reference goes too
+            # -S or -s can leave a cycle (a telomeric repeat cut off a reference end, say) as a component of
+            # its own, as can an edge the full phase's deletion-edge filter cut, and vg haplotypes rejects
+            # those. -d drops every component with no reference path. only the first reference counts, so a
+            # component that carries just another reference goes too
             cmd.append(['vg', 'clip', '-d', '1', '-', '-P', options.reference[0]])
 
         # vg haplotypes needs the reference paths to end in tips: the distance index for --haplo roots
@@ -2146,10 +2124,40 @@ def clip_vg(job, options, config, vg_path, vg_id, phase, gfa_id=None, gfa_realig
         if phase == 'full' and getOptionalAttrib(join_xml_node, "fullStubbify", typeFn=bool, default=True):
             cmd.append(['vg', 'clip', '-Sk', '-', '-P', options.reference[0]])
 
+    # Deletion-edge filter (--delEdgeFilter, <graphmap_join delEdgeFilter>, off by default): vg clip -D finds
+    # the joins, where a path steps between two anchors delEdgeFilter bp or more apart on the first
+    # reference, such as the join a misassembled contig makes between two distant parts of a chromosome,
+    # which otherwise makes one snarl as big as that span.  It cuts those its support rule picks (by
+    # default, joins that a single haplotype makes, with 500 kb or more of their span under no join that
+    # 3 or more make), one edge each, and repeats on the cut graph until it picks none.  It never cuts an
+    # edge a reference path walks, and --protect-prefix keeps the other references' paths whole too.
+    # It runs here, in the full phase, without -m and with no -d 1 after it, so it removes no sequence: a
+    # path that used a cut edge is split there into pieces named as subranges, and the exclusion report
+    # merges pieces that abut, so it counts nothing as lost.  (A piece of graph that only cut edges joined
+    # to the rest stays in the full graph, as a component of its own.)  The clip phase starts from this
+    # graph, so its graphs lack the cut edges too, and its -sS and final -d 1 take off what a cut left
+    # dangling or on its own.  It used to run in the clip phase, after -sS and with -m minFilterFragment,
+    # and the -s after it kept every reference's nodes.  So the clip graph now keeps the pieces next to a
+    # cut that are shorter than minFilterFragment, and -D can pick other edges around a junction in the
+    # full graph than in the clipped one.  -D is not run again in the clip phase, though clipping can
+    # remove joins that supported one it left, so a second run could pick more.
+    # It goes after -Sk, which cuts the edges off the outer sides of the reference ends: otherwise sequence
+    # joined to the outside of an end looks like it spans to the end of the chromosome, and -D can cut an
+    # ordinary insertion's edge instead.  And before vg ids -s, so that the ids are sorted on the graph as
+    # it is written, with the edges cut (so they differ from the ids of a graph made without the filter)
+    del_edge_filter = getOptionalAttrib(join_xml_node, "delEdgeFilter", typeFn=int, default=0)
+    if phase == 'full' and options.reference and del_edge_filter > 0:
+        # a reference here is a vg sample, and its paths are SAMPLE#HAP#CONTIG: the '#' keeps a sample whose
+        # name only begins with a reference's (GRCh38x for GRCh38) from being protected with it
+        protect_opts = []
+        for ref in options.reference[1:]:
+            protect_opts += ['--protect-prefix', ref + '#']
+        cmd.append(['vg', 'clip', '-', '-D', str(del_edge_filter), '-P', options.reference[0]] + protect_opts)
+
     # and we sort by id on the first go-around
     if phase == 'full':
         cmd.append(['vg', 'ids', '-s', '-'])
-        
+
     clip_stderr = cactus_call(parameters=cmd, outfile=clipped_path, job_memory=job.memory,
                               returnStdErr=True)
 
@@ -3543,6 +3551,70 @@ PANSN_TO_LOCUS_AWK = (r'/^>/ {n = split(substr($0, 2), a, "#"); '
                       r'locus = (n >= 3 ? a[3] : (n == 2 ? a[2] : a[1])); '
                       r'sub(/\[[0-9]+-[0-9]+\]$/, "", locus); print ">" locus; next} {print}')
 
+# the piece of a contig a path is: a vg graph names it with a subrange, [START-END], and a GBZ names a
+# reference path's piece by its offset alone, [START] (the one at offset 0 has neither)
+PATH_PIECE_RE = re.compile(r'^(.*)\[(\d+)(?:-\d+)?\]$')
+
+def path_locus(path_name):
+    """ the locus of a path name, as PANSN_TO_LOCUS_AWK gives it, and the offset of the piece of it the
+    path is """
+    match = PATH_PIECE_RE.match(path_name)
+    base, offset = (match.group(1), int(match.group(2))) if match else (path_name, 0)
+    toks = base.split('#')
+    return toks[min(len(toks), 3) - 1], offset
+
+def reference_fasta(graph_path, vcf_ref, fa_path, bgzip_threads=None, job_memory=None):
+    """ write the contigs of vcf_ref in graph_path (a vg or a GBZ) to fa_path (bgzipped if bgzip_threads
+    is given), named as vg deconstruct -C names them.  a contig that is in pieces is put back together,
+    each piece at its offset and N between them, so that a site's position in the VCF is its position in
+    the FASTA.  only the first reference is never cut: another is in pieces wherever the full phase cut
+    an edge it uses (fullStubbify, --delEdgeFilter), and in the clip graph also wherever clipping took
+    some of it out """
+    bgzip_cmd = [['bgzip', '--threads', str(bgzip_threads)]] if bgzip_threads else []
+    offsets = {}
+    for path_name in cactus_call(parameters=['vg', 'paths', '-x', graph_path, '-L', '-S', vcf_ref],
+                                 check_output=True, job_memory=job_memory).split('\n'):
+        if path_name.strip():
+            locus, offset = path_locus(path_name.strip())
+            offsets.setdefault(locus, []).append(offset)
+    in_pieces = set(locus for locus, locus_offsets in offsets.items() if locus_offsets != [0])
+    if not in_pieces:
+        cactus_call(parameters=[['vg', 'paths', '-x', graph_path, '-S', vcf_ref, '-F'],
+                                ['awk', PANSN_TO_LOCUS_AWK]] + bgzip_cmd,
+                    outfile=fa_path, job_memory=job_memory)
+        return
+    RealtimeLogger.info('Putting {} contig(s) of {} back together from the pieces {} has them in: {}'.format(
+        len(in_pieces), vcf_ref, os.path.basename(graph_path), ', '.join(sorted(in_pieces)[:10])))
+    pieces_path = fa_path + '.pieces'
+    cactus_call(parameters=['vg', 'paths', '-x', graph_path, '-S', vcf_ref, '-F'], outfile=pieces_path,
+                job_memory=job_memory)
+    # the contigs that are whole go straight through, the pieces of the others wait for the end
+    pieces = {}
+    plain_path = fa_path + '.plain' if bgzip_cmd else fa_path
+    with open(pieces_path, 'r') as pieces_file, open(plain_path, 'w') as fa_file:
+        locus = None
+        for line in pieces_file:
+            if line.startswith('>'):
+                locus, offset = path_locus(line[1:].split()[0])
+                if locus in in_pieces:
+                    pieces.setdefault(locus, []).append((offset, []))
+                else:
+                    fa_file.write('>{}\n'.format(locus))
+            elif locus in in_pieces:
+                pieces[locus][-1][1].append(line.strip())
+            else:
+                fa_file.write(line)
+        for locus, locus_pieces in pieces.items():
+            locus_pieces = [(offset, ''.join(seq_lines)) for offset, seq_lines in locus_pieces]
+            seq = bytearray(b'N' * max(offset + len(piece) for offset, piece in locus_pieces))
+            for offset, piece in locus_pieces:
+                seq[offset:offset + len(piece)] = piece.encode()
+            fa_file.write('>{}\n{}\n'.format(locus, seq.decode()))
+    os.remove(pieces_path)
+    if bgzip_cmd:
+        cactus_call(parameters=bgzip_cmd[0] + ['-c', plain_path], outfile=fa_path)
+        os.remove(plain_path)
+
 def check_fasta_headers(fa_path, vcf_ref):
     """ fail here, before anything expensive, if the headers are not bare contig names
 
@@ -3575,11 +3647,8 @@ def extract_gbz_fasta(job, options, index_dict, tag):
 
     out_dict = {}
     for vcf_ref in options.vcfReference:
-        fa_ref_path = os.path.join(work_dir, vcf_ref + '.fa.gz')            
-        cactus_call(parameters=[['vg', 'paths', '-x', gbz_path, '-S', vcf_ref, '-F'],
-                                ['awk', PANSN_TO_LOCUS_AWK],
-                                ['bgzip', '--threads', str(job.cores)]],
-                    outfile=fa_ref_path)
+        fa_ref_path = os.path.join(work_dir, vcf_ref + '.fa.gz')
+        reference_fasta(gbz_path, vcf_ref, fa_ref_path, bgzip_threads=job.cores, job_memory=job.memory)
         check_fasta_headers(fa_ref_path, vcf_ref)
         out_dict[vcf_ref] = job.fileStore.writeGlobalFile(fa_ref_path)
 
@@ -3605,9 +3674,7 @@ def extract_vg_fasta(job, options, vg_ids, vcf_ref=None, gref_fragments=False):
         if gref_fragments:
             gref_fragments_fasta(vg_path, vcf_ref, chrom_fa_path)
         else:
-            cactus_call(parameters=[['vg', 'paths', '-x', vg_path, '-S', vcf_ref, '-F'],
-                                    ['awk', PANSN_TO_LOCUS_AWK]],
-                        outfile=chrom_fa_path)
+            reference_fasta(vg_path, vcf_ref, chrom_fa_path, job_memory=job.memory)
         chrom_fa_paths.append(chrom_fa_path)
 
     catFiles(chrom_fa_paths, fa_ref_path + '.tmp')
@@ -4818,13 +4885,13 @@ def index_job_memory(options, sizing, index_dict, tag):
     the larger of index_mem_factor * index_mem, capped at 128Gi, which covers vg minimizer and vg
     haplotypes on a small graph without reserving a terabyte on a big panel, and
     INDEX_MEMORY_PER_SNARLS_BYTE times the size of the graph's snarls file, which covers vg index -j on a
-    big graph """
+    big graph (sizing's per_snarls_byte, when it has one, is used in place of that rate) """
     if options.indexMemory:
         return sizing['index_mem']
     memory = min(int(sizing['index_mem'] * sizing['index_mem_factor']), 128 * 2**30)
     snarls_id = index_dict.get('{}snarls'.format(tag))
     if snarls_id:
-        memory = max(memory, snarls_id.size * INDEX_MEMORY_PER_SNARLS_BYTE)
+        memory = max(memory, snarls_id.size * sizing.get('per_snarls_byte', INDEX_MEMORY_PER_SNARLS_BYTE))
     return cactus_clamp_memory(memory)
 
 def make_giraffe_indexes(job, options, config, index_dict, short_read, long_read, tag='', sizing=None):
@@ -5134,19 +5201,21 @@ def merge_snarl_stats(job, vg_paths, snarl_stats_ids, tag):
         local_paths.append(os.path.basename(vg_path))
 
     merged_stats_path = os.path.join(work_dir, 'merge{}snarl-stats.tsv.gz'.format(tag))
-    # get the header
-    cactus_call(parameters=['head', '-1', local_paths[0]], outfile=merged_stats_path, work_dir=work_dir)
+    # the header: each chromosome's table starts with the same one, and the merged table gets it once, on top
+    # (it used to be overwritten by the rows, each chromosome's copy of it sorted in among them)
+    header_path = os.path.join(work_dir, 'merge{}snarl-stats.header.tsv'.format(tag))
+    cactus_call(parameters=['head', '-1', local_paths[0]], outfile=header_path, work_dir=work_dir)
 
     # sort by interval size
     os.makedirs(os.path.join(work_dir, 'sorttmp'))
-    cactus_call(parameters=[['cat'] + local_paths,
-                            ['grep', '-v', '^#'],
-                            ['awk', '{print $3-$2 \"\\t\" $0}'],
+    body_path = os.path.join(work_dir, 'merge{}snarl-stats.body.tsv'.format(tag))
+    cactus_call(parameters=[['awk', 'FNR > 1 && !/^#/ {print $3-$2 \"\\t\" $0}'] + local_paths,
                             ['sort', '-k1', '-r', '-n', '-T', os.path.join(work_dir, 'sorttmp')],
-                            ['cut', '-f2-'],
-                            ['bgzip']],
-                outfile=merged_stats_path,
+                            ['cut', '-f2-']],
+                outfile=body_path,
                 work_dir=work_dir)
+    cactus_call(parameters=[['cat', os.path.basename(header_path), os.path.basename(body_path)], ['bgzip']],
+                outfile=merged_stats_path, work_dir=work_dir)
 
     return { '{}snarl-stats.tsv.gz'.format(tag) : job.fileStore.writeGlobalFile(merged_stats_path) }
 

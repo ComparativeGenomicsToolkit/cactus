@@ -143,7 +143,19 @@ pushd minigraph
 # gc-rescue: opt-in --gc-rescue, mapping that keeps the linear chains graph chaining loses although
 # they overlap no other alignment of the query, such as a short flank between a contig end and a
 # rearrangement (off by default in minigraph; cactus's config turns it on for mapping).
-git checkout c4e9cd598df588f80defaed522cec228898da052
+# xggs-speedup: graph generation indexes the parts of the graph that no input file changes only once,
+# and runs graph chaining's DP in parallel with the same result.  Opt-in --ggs-pieces maps a long
+# contig as pieces, in parallel, cut at anchors unique in the graph (cactus's config turns it on).
+# xggs-pr: the same graphs as xggs-speedup, in less time: the unchanged index kept between input files,
+# a contig's pieces mapped with a shared pool of threads, a faster GWFA and shortest-k, and the long
+# base alignments split across threads, longest gaps first and wide wavefronts in parallel.  With no
+# new option the graph and the mappings are byte-identical to the previous pin's (b6a4990, and
+# c4e9cd5 with the one-tip fix above, which this pin includes: it is the fork's master), in a third of
+# the time on a chromosome.  Opt-in flags, off by default: --q-anchor-max (a minimizer whose
+# query copies x graph copies exceed NUM counts as repetitive) and --wfa-n-run (an anchor gap across a
+# long run of N in the target: left unaligned in mapping; in graph generation aligned without the run
+# where the rest is similar enough, left unaligned otherwise), both of which cactus's config turns on.
+git checkout a097761aa00ee62ff089e147baca707afca7b75b
 # hack in flags support
 sed -i.bak -e 's/CFLAGS=/CFLAGS+=/' -e 's/LIBS=/LIBS+=/' Makefile
 LIBS="${jemallocLib}" make -j ${numcpu}
@@ -352,7 +364,7 @@ fi
 cd ${pangenomeBuildDir}
 git clone https://github.com/ComparativeGenomicsToolkit/hal2vg.git
 cd hal2vg
-git checkout 5e8fdab7d3427d4f866bdc34cb0f77151219b07f
+git checkout 83ebded9ecccb9b35e9fbb95a7ac2091d85a8c96
 git submodule update --init --recursive
 # makeBinRelease and the Dockerfile set ENABLE_PHYLOP, ENABLE_UDC and KENTSRC for cactus's own
 # hal, whose phast and kent sit beside it.  hal2vg builds a second hal with neither, so those
@@ -382,7 +394,7 @@ then
 	 # itself and chooses its own flags.
 	 git clone --recursive https://github.com/vgteam/vg.git
 	 cd vg
-	 git checkout e4c20055133214bbfddb3c8d0d62ebe80e574dbd
+	 git checkout 2cea75b9f1e1c3e944c0985ce9189c4c31b801a4
 	 git submodule update --init --recursive
 	 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS make -j ${numcpu}
 	 # vg links some of the libraries it builds (libvgio, libhts, ...) from its own lib/ by absolute
@@ -408,7 +420,7 @@ then
 	 done
 	 mv bin/vg ${binDir}
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.e4c20055133214bbfddb3c8d0d62ebe80e574dbd -O vg
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://public.gi.ucsc.edu/~ghickey/vg-patch/vg.2cea75b9f1e1c3e944c0985ce9189c4c31b801a4 -O vg
 	 chmod +x vg
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vg | grep so | wc -l) -eq 0 ]]
 	 then
@@ -459,17 +471,15 @@ condaBinary() {
 }
 
 # The Mac builds of gfaffix, vcfbub and panacus come from bioconda too.  They link only system
-# libraries.  vcfbub is 0.1.2 there, because bioconda has no 0.1.1 for Apple Silicon.  0.1.2 only
-# changes Cargo dependency pins (its src/main.rs and bundled htslib are the same), so it filters
-# exactly like the Linux 0.1.1 static release.
+# libraries.
 if [[ $isMac -eq 1 && "$(uname -m)" == "arm64" ]]
 then
 	 gfaffixMacPkg=osx-arm64/gfaffix-0.2.2-hfc06a8d_0.conda
-	 vcfbubMacPkg=osx-arm64/vcfbub-0.1.2-h56ff5df_1.tar.bz2
+	 vcfbubMacPkg=osx-arm64/vcfbub-0.1.3-hfc06a8d_0.conda
 	 panacusMacPkg=osx-arm64/panacus-0.5.2-h1a4e967_0.conda
 else
 	 gfaffixMacPkg=osx-64/gfaffix-0.2.2-h87b00fb_0.conda
-	 vcfbubMacPkg=osx-64/vcfbub-0.1.2-h489dadc_1.tar.bz2
+	 vcfbubMacPkg=osx-64/vcfbub-0.1.3-h87b00fb_0.conda
 	 panacusMacPkg=osx-64/panacus-0.5.2-h518e4cb_0.conda
 fi
 
@@ -496,7 +506,7 @@ if [[ $isMac -eq 1 ]]
 then
 	 condaBinary https://conda.anaconda.org/bioconda/${vcfbubMacPkg} vcfbub
 else
-	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/pangenome/vcfbub/releases/download/v0.1.1/vcfbub
+	 wget -nv --tries=5 --waitretry=3 --timeout=60 --retry-connrefused https://github.com/pangenome/vcfbub/releases/download/v0.1.3/vcfbub
 	 chmod +x vcfbub
 	 if [[ $STATIC_CHECK -ne 1 || $(ldd vcfbub | grep so | wc -l) -eq 0 ]]
 	 then
