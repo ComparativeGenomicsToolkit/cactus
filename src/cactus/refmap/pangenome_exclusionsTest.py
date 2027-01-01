@@ -11,6 +11,7 @@ These are fast and offline.  The end-to-end report is covered by evolverTest.py.
 import gzip
 import subprocess
 import os
+import resource
 import shutil
 import tempfile
 import unittest
@@ -466,6 +467,20 @@ class TestComputeExclusions(unittest.TestCase):
         compute_exclusions(self.BASELINE, {'full': [full]}, ['full'], None, ['chr1'], self.tmp_dir)
         self.assertEqual(self.read_bed('A', '.full'), [])
         self.assertTrue(os.path.exists(os.path.join(self.tmp_dir, 'clipped.full.beds', 'A.bed')))
+
+    def test_more_genomes_than_open_files(self):
+        """ a panel can have more genomes than the process may have files open """
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        genomes = ['S{}'.format(i) for i in range(200)]
+        full = self.write_cov('c.full', [(g + '#0', 'chr1', 0, 900) for g in genomes])
+        baseline = [(g, g + '#0', 'chr1', 0, 1000) for g in genomes]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (100, hard))
+        try:
+            compute_exclusions(baseline, {'full': [full]}, ['full'], None, ['chr1'], self.tmp_dir)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        for g in genomes:
+            self.assertEqual(self.read_bed(g, '.full'), [('chr1', '900', '1000', 'unaligned')])
 
     def test_single_base_filter_fragments_are_enumerated(self):
         """ the allele-frequency filter removes private alleles, which are often 1bp.  they are

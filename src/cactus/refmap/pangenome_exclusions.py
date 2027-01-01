@@ -627,18 +627,10 @@ def compute_exclusions(baseline_rows, coverage_paths_by_phase, phases_present, s
     # the baseline IS the widest graph, so that class would measure zero by construction
     report_dropped = explicit and 'full' in phases_present
 
-    # one BED per (graph, genome).  writing them in one pass would need phases x genomes open
-    # handles, which overruns the usual 1024 limit on a big panel, so a single reason-tagged file
-    # per genome is written here and split per graph afterwards
+    # one reason-tagged BED per genome, split per graph afterwards.  each write opens its file and
+    # closes it again: a handle kept open per genome overruns the usual limit of 1024 on a big panel
     work_dir = os.path.join(out_dir, '.by-reason')
     os.makedirs(work_dir, exist_ok=True)
-    writers = {}
-
-    def writer_for(event):
-        if event not in writers:
-            writers[event] = open(
-                os.path.join(work_dir, '{}.bed'.format(safe_event_filename(event))), 'w')
-        return writers[event]
 
     counts = {}            # (event, reason) -> [intervals, bp]
     whole_dropped = {}     # event -> [(contig, bp, reason)] absent from every graph
@@ -659,9 +651,9 @@ def compute_exclusions(baseline_rows, coverage_paths_by_phase, phases_present, s
     def emit(event, contig, intervals, reason):
         if not intervals:
             return
-        out_file = writer_for(event)
-        for start, end in intervals:
-            out_file.write('{}\t{}\t{}\t{}\n'.format(contig, start, end, reason))
+        with open(os.path.join(work_dir, '{}.bed'.format(safe_event_filename(event))), 'a') as out_file:
+            for start, end in intervals:
+                out_file.write('{}\t{}\t{}\t{}\n'.format(contig, start, end, reason))
         tally(event, reason, intervals)
 
     n_chroms = len(coverage_paths_by_phase[widest])
@@ -729,9 +721,6 @@ def compute_exclusions(baseline_rows, coverage_paths_by_phase, phases_present, s
                                         split_log, chrom_names, other_contig) or NO_CHROMOSOME
             contig_rows.append((where, event, base_contig, total_bp(base_ivs),
                                 dict((p, 0) for p in order), dict((p, 0) for p in order)))
-
-    for out_file in writers.values():
-        out_file.close()
 
     # split into one directory per graph.  every input genome gets a file in every directory,
     # including the genomes that lost nothing
