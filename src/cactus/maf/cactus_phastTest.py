@@ -5,7 +5,7 @@ Unit tests for cactus-phast's phyloFit underflow screen (fit_neutral_model): the
 and the pilot / screen / check / refit logic with phyloFit replaced by a stand-in that says which
 columns underflow.  Also for what cactus-phast, cactus-maf2bigmaf and cactus-hal2maf do for a HAL
 format 3 alignment: the check for split rows (needs perl, stand-ins for the other tools), the batches
-of intervals and the memory for them, for the order that cactus-hal2maf exports intervals in, and for the
+of intervals, and the memory and walltime for them, for the order that cactus-hal2maf exports intervals in, and for the
 sed scripts that rename genomes for mafDuplicateFilter.  Fast and offline -- no phast binaries.
 
 The end-to-end workflows are smoke-tested in test/evolverTest.py.
@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ElementTree
 from collections import Counter
 from unittest import mock
 
@@ -32,10 +33,10 @@ from cactus.maf.cactus_phast import (
     read_colprobs, below)
 from cactus.maf.cactus_hal2maf import (
     count_overlapping, genomes_between, get_sed_rename_scripts, hal2maf_workflow, hal3_batches, hal3_maf_memory,
-    order_intervals)
+    hal3_maf_output_bytes, hal3_maf_walltime, order_intervals)
 from cactus.maf.maf_chunk import chunker_job, judge_split_rows, write_split_rows_check
 from cactus.progressive.multiCactusTree import MultiCactusTree
-from cactus.shared.common import HAL3_PACK_MAGIC, makeURL
+from cactus.shared.common import HAL3_PACK_MAGIC, cactus_walltime, makeURL
 from sonLib.nxnewick import NXNewick
 from toil.fileStores import FileID
 
@@ -440,6 +441,87 @@ class TestHal3Memory(unittest.TestCase):
             self.assertEqual(genomes_between(tree, set(genomes.split())), set(between.split()))
 
 
+class TestHal3Walltime(unittest.TestCase):
+    """ cactus_hal2maf.hal3_maf_walltime: for --outType single, hal maf works out whole stretches of 500 kb of
+    the reference, once each, or a share of them for short intervals """
+
+    lengths = {'chr1': 100000000, 'chr2': 100000000, 'end': 1200000, 'short': 23999, 'longer': 24000}
+    lengths.update({'contig{}'.format(i): 10000 for i in range(1000)})
+
+    def secs(self, intervals, out_type='single', cores=1, only_orthologs=False):
+        options = argparse.Namespace(batchCores=cores, onlyOrthologs=only_orthologs)
+        return hal3_maf_walltime(intervals, ['genome'] * 23, options, out_type, self.lengths)
+
+    def assertStretches(self, intervals, stretches, **options):
+        """ single takes 1.8 times norm, and 0.016 s per genome for each stretch more """
+        self.assertAlmostEqual(self.secs(intervals, **options),
+                               1.8 * self.secs(intervals, 'norm', **options) + 0.016 * 23 * stretches / options.get('cores', 1))
+
+    def test_scattered(self):
+        # as measured on ten mammals, with their ancestors: 1.6 s of CPU, 0.5 s of it norm's
+        intervals = [('chr1', 16000000 + i * 600000, 16001000 + i * 600000) for i in range(50)]
+        self.assertAlmostEqual(self.secs(intervals), 5, delta=0.1)
+        for out_type in ('norm', 'raw', 'single-ref'):
+            self.assertAlmostEqual(self.secs(intervals, out_type), 0.2, delta=0.1)
+        self.assertAlmostEqual(self.secs(intervals, cores=4), 5 / 4, delta=0.1)
+        self.assertEqual(self.secs(intervals, cores=None), self.secs(intervals))
+        # hal maf --onlyOrthologs has less of a short cut: 7.3 s
+        self.assertAlmostEqual(self.secs(intervals, only_orthologs=True), 18.8, delta=0.1)
+
+    def test_dense(self):
+        # 2 s of CPU: the two stretches are all in the intervals
+        self.assertAlmostEqual(self.secs([('chr1', i * 1000, (i + 1) * 1000) for i in range(25000, 26000)]), 8.3, delta=0.1)
+        # 14 s: 20 intervals in each of 50 stretches.  Little less with 3 cores, as they wait for the same stretch
+        intervals = [('chr1', i * 25000, i * 25000 + 1000) for i in range(640, 1640)]
+        self.assertAlmostEqual(self.secs(intervals), 26, delta=0.5)
+        self.assertAlmostEqual(self.secs(intervals, cores=3), 21, delta=0.5)
+        self.assertAlmostEqual(self.secs(intervals, cores=16), 6.2, delta=0.5)
+
+    def test_whole_sequences(self):
+        for seqs in (['chr1', 'chr2'], ['end'], ['contig{}'.format(i) for i in range(1000)]):
+            self.assertStretches([(seq, 0, self.lengths[seq]) for seq in seqs], 0)
+            self.assertStretches([(seq, 0, self.lengths[seq]) for seq in seqs], 0, cores=16)
+
+    def test_stretches(self):
+        """ with --onlyOrthologs, which has all of each """
+        for intervals, stretches in (
+                ([('chr1', 0, 1000), ('chr1', 499000, 500000)], 0.996),         # one,
+                ([('chr1', 0, 1000), ('chr1', 500000, 501000)], 1.996),         # two next to each other,
+                ([('chr1', 0, 1000), ('chr2', 0, 1000)], 1.996),                # and of two sequences
+                ([('chr1', 499000, 501000)], 1.996),
+                ([('chr1', 100000, 2100000)], 1),
+                ([('end', 1100000, 1101000), ('contig1', 0, 1000)], 0.398 + 0.018),     # shorter ones
+                ([('chr1', 1000, 1000), ('chr1', 2000, 1000)], 0),              # nothing to export
+                ([('chr1', 0, 500000)] * 3 + [('chr1', 500000, 501000)], 0.998)):
+            self.assertStretches(intervals, stretches, only_orthologs=True)
+        for cores in (1, 2):
+            self.assertStretches([('end', i, i + 1000) for i in (1000000, 1100000)], 0.4 * cores - 0.004, cores=cores,
+                                 only_orthologs=True)
+        # three intervals in one and one in another: the first takes the time of up to 3 cores
+        for cores, stretches in ((1, 2), (2, 3), (3, 4), (16, 4)):
+            self.assertStretches([('chr1', i * 1000, i * 1000 + 1000) for i in (0, 2, 4, 500)], stretches - 0.008, cores=cores,
+                                 only_orthologs=True)
+
+    def test_shares(self):
+        """ of a stretch, for intervals so short that --quickCopies may do without """
+        for length, share in ((1000, 0.25), (5000, 0.5), (13000, 1), (13001, 1), (80000, 1)):
+            for start in (0, 200000):
+                self.assertStretches([('chr1', start, start + length)], share - length / 500000)
+            # in two stretches, a share of both
+            self.assertStretches([('chr1', 499000, 499000 + length)], share * (1 if length == 1000 else 2) - length / 500000)
+        # several add up, to one for each core
+        for n, cores, stretches in ((2, 1, 0.5), (4, 1, 1), (5, 1, 1), (5, 2, 1.25), (12, 2, 2), (12, 16, 3)):
+            self.assertStretches([('chr1', i * 2000, i * 2000 + 1000) for i in range(n)], stretches - n * 0.002, cores=cores)
+        self.assertStretches([('chr1', 0, 1000), ('chr1', 100000, 200000)], 1 - 0.202)
+        self.assertStretches([('chr1', 0, 1000), ('chr1', 100000, 200000)], 1.25 - 0.202, cores=2)
+        # no share of a sequence under 8 times as long as the interval and 2 kb, but all of it
+        self.assertStretches([('short', 5000, 6000)], (23999 - 1000) / 500000)
+        self.assertStretches([('longer', 5000, 6000)], (24000 * 0.25 - 1000) / 500000)
+        self.assertStretches([('longer', 5000, 6001)], (24000 - 1001) / 500000)
+        self.assertStretches([('short', 5000, 5900)], (23999 * 3900 / 16000 - 900) / 500000)
+        self.assertStretches([('short', i, i + 1000) for i in (0, 5000, 10000)], (23999 * 2 - 3000) / 500000, cores=2)
+
+
 class RunningJob(FakeJob):
     """ a job that runs the jobs it is given at once, and lists them all with what they ask of Toil """
 
@@ -486,8 +568,8 @@ class TestHal2mafWorkflow(unittest.TestCase):
             halFile='a.hal', outputMAF='a.maf', refGenome='a', refSequence=None, start=None, length=None,
             bedRanges='a.bed' if bed else None, chunkSize=1000, batchSize=None, batchCount=2, batchCores=4, batchMemory=None,
             batchParallelHal2maf=4, batchParallelTaf=4, outType=['norm', 'raw', 'single'], rootGenome=None, targetGenomes=None,
-            noAncestors=True, fractionSharedRows=None, filterGapCausingDupes=False, maximumBlockLengthToMerge=None,
-            maximumGapLength=None, index=False), **options})
+            noAncestors=True, onlyOrthologs=False, fractionSharedRows=None, filterGapCausingDupes=False,
+            maximumBlockLengthToMerge=None, maximumGapLength=None, index=False), **options})
         work_dir = tempfile.mkdtemp()
         try:
             hal, bed_path = os.path.join(work_dir, 'a.hal'), os.path.join(work_dir, 'a.bed')
@@ -566,6 +648,50 @@ class TestHal2mafWorkflow(unittest.TestCase):
                 n_sequences = sum(self.n_sequences[genome] for genome in read_genomes.split())
                 self.assertEqual(memory(True, **options), 2 * gigabyte + 250 * n_sequences +
                                  4 * (10 * n_row_genomes + 4 * len(read_genomes.split()) + 3 * 5) * megabyte)
+
+    def test_hal3_command(self):
+        """ what hal maf is asked for, by output type """
+        config = argparse.Namespace(xmlRoot=ElementTree.fromstring('<c><graphmap assemblyName="_MINIGRAPH_"/></c>'))
+        options = argparse.Namespace(halFile='a.hal', outputMAF='a.maf', refGenome='a', rootGenome=None, targetGenomes=None,
+                                     noAncestors=True, onlyOrthologs=False, maximumGapLength=50, maximumBlockLengthToMerge=None)
+        norm = ['--noAncestors', '--joinGap', '50']
+        work_dir = tempfile.mkdtemp()
+        try:
+            hal = os.path.join(work_dir, 'a.hal')
+            open(hal, 'w').close()
+            job = FakeJob(work_dir)
+            job.cores, job.memory = 4, 2**30
+            for out_type, args in (('norm', norm), ('single-ref', norm + ['--refSingleCopy']),
+                                   ('single', norm + ['--singleCopy', '--quickCopies']),
+                                   ('raw', ['--noAncestors', '--joinGap', '0', '--breakFrac', '0'])):
+                def fake_cactus_call(parameters, job_memory):
+                    self.assertEqual(parameters[:2] + parameters[4:7:2] + parameters[8:],
+                                     ['hal', 'maf', '--refGenome', '--refTargets', '--threads', '4'] + args)
+                    open(parameters[3], 'w').close()
+                with mock.patch.object(cactus_hal2maf, 'cactus_call', fake_cactus_call):
+                    cactus_hal2maf.hal3_maf(job, hal, [('chr1', 0, 9)], ['a', 'b'], options, config, out_type)
+        finally:
+            shutil.rmtree(work_dir)
+
+    def test_hal3_requests(self):
+        """ of each job, for a batch and output type: with walltimes in microseconds, as they are short """
+        env = {'CACTUS_WALLTIME_FACTOR': '1e6', 'CACTUS_MIN_WALLTIME': '0', 'CACTUS_MAX_WALLTIME': '0'}
+        batches = [[('chr1', 600000, 601000), ('chr1', 610000, 611000)], [('chr2', 0, 1000), ('chr2', 1000, 2000)]]
+        for options in (dict(batchCores=1), dict(), dict(batchCores=None), dict(onlyOrthologs=True)):
+            found = [(args[1], args[5], {name: resources[name] for name in ('cores', 'disk', 'walltime')})
+                     for args, resources in self.jobs(True, sum(batches, []), env, **options)]
+            options = argparse.Namespace(**{**dict(batchCores=4, onlyOrthologs=False, outputMAF='a.maf'), **options})
+            expected = []
+            for batch in batches:
+                # a, b and c have rows, of the five genomes
+                out_bytes = hal3_maf_output_bytes(batch, 3, options, as_maf=True)
+                for out_type in ('norm', 'raw', 'single'):
+                    secs = hal3_maf_walltime(batch, ['genome'] * 5, options, out_type, self.lengths)
+                    with mock.patch.dict(os.environ, env):
+                        expected.append((batch, out_type, {
+                            'cores': options.batchCores, 'disk': 5 + out_bytes,
+                            'walltime': cactus_walltime(secs, io_bytes=5 + out_bytes)}))
+            self.assertEqual(found, expected)
 
 
 class TestHalLocalPath(unittest.TestCase):

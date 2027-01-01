@@ -284,12 +284,12 @@ def hal2maf_workflow(job, hal_id, bed_id, options, config):
     hal2maf_ranges_job = job.addChildJobFn(hal2maf_ranges, hal_id, bed_id, options, cores=1, disk=hal_id.size,
                                            walltime=cactus_walltime(300, io_bytes=hal_id.size))
     chunks, genome_list = hal2maf_ranges_job.rv(0), hal2maf_ranges_job.rv(1)
-    # HAL format 3, the intervals that hal maf exports in place of the chunks, how many genomes have rows, and
-    # the memory for each hal3_maf
-    format3, intervals, n_row_genomes, hal3_memory = (hal2maf_ranges_job.rv(i) for i in (2, 3, 4, 5))
+    # HAL format 3, the intervals that hal maf exports in place of the chunks, how many genomes have rows, the
+    # memory for each hal3_maf, and the lengths of the reference's sequences
+    format3, intervals, n_row_genomes, hal3_memory, ref_sequence_lengths = (hal2maf_ranges_job.rv(i) for i in range(2, 7))
     hal2maf_all_job = hal2maf_ranges_job.addFollowOnJobFn(hal2maf_all, hal_id, chunks, genome_list, options, config,
                                                           format3, intervals, n_row_genomes, hal3_memory,
-                                                          walltime=cactus_walltime())
+                                                          ref_sequence_lengths, walltime=cactus_walltime())
     hal2maf_merge_job = hal2maf_all_job.addFollowOnJobFn(hal2maf_merge_all, hal2maf_all_job.rv(), options, genome_list,
                                                          format3, disk=hal_id.size, walltime=cactus_walltime())
     hal2maf_ranges_job.addFollowOn(hal2maf_merge_job)
@@ -420,7 +420,7 @@ def hal2maf_ranges(job, hal_id, bed_id, options):
         stats = [line.split(',') for line in stats.split('\n')]
         hal3_memory = hal3_maf_memory(len(row_genomes), len(read_genomes), len(genome_list),
                                       sum(int(tokens[3]) for tokens in stats if tokens[0] in read_genomes), options)
-    return chunks, genome_list, format3, raw_intervals, len(row_genomes), hal3_memory
+    return chunks, genome_list, format3, raw_intervals, len(row_genomes), hal3_memory, ref_sequence_lengths
 
 def genomes_between(mc_tree, genomes):
     """ these genomes, and all on the paths between them in the tree """
@@ -436,7 +436,7 @@ def genomes_between(mc_tree, genomes):
     return set().union(*lineages) - common | {meet}
 
 def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False, intervals=None, n_row_genomes=None,
-                hal3_memory=None):
+                hal3_memory=None, ref_sequence_lengths=None):
     """ make a job for each batch of chunks (HAL format 3: for each batch of intervals and output type) """
     if format3:
         # a job per output type as well as per batch: each has its own walltime and disk, and one that
@@ -454,7 +454,7 @@ def hal2maf_all(job, hal_id, chunks, genome_list, options, config, format3=False
                 cores=options.batchCores,
                 memory=options.batchMemory if options.batchMemory else cactus_clamp_memory(hal3_memory),
                 disk=hal_id.size + out_bytes,
-                walltime=cactus_walltime(hal3_maf_walltime(batch, genome_list, options, out_type),
+                walltime=cactus_walltime(hal3_maf_walltime(batch, genome_list, options, out_type, ref_sequence_lengths),
                                          io_bytes=hal_id.size + out_bytes)).rv() for out_type in options.outType})
         return batch_results
     num_batches = options.batchCount
@@ -835,10 +835,23 @@ HAL3_MAF_MEMORY_PER_THREAD_PER_ROW_GENOME = 10 * 1024**2
 # hal maf --singleCopy (outType single) chains each genome's pieces against the reference to pick
 # its copy: up to 2.8 times the CPU of the same export without it (1.4 in the middle)
 HAL3_MAF_SINGLE_COPY_COST = 1.8
-# and to do it reads up to 200 kb on either side of each interval, however short that is: 1 (apes) to
-# 4 (mammals) ms per interval per genome on top.  Whole sequences have nothing on either side, so this
-# is too much for them, but little next to the rest unless they are very short
-HAL3_MAF_SINGLE_COPY_SECS_PER_INTERVAL_PER_GENOME = 0.004
+# and it does so for whole stretches of 500 kb, from the start of each reference sequence (COPY_TILE in
+# hal's hal3MafExport.cpp): for each that an interval touches, however little of it.  That took 1.5 ms per
+# stretch per genome on apes and 8 to 11 on ten mammals and fish, and up to 18 on a busy machine.  The
+# above has it for what is in the intervals
+HAL3_MAF_SINGLE_COPY_STRETCH = 500000
+HAL3_MAF_SINGLE_COPY_SECS_PER_STRETCH_PER_GENOME = 0.016
+# But --quickCopies does so only for the genomes that a look at an interval, if shorter than 75 kb, does
+# not settle: the fewer the shorter it is.  An interval of 1 kb took 0.06 to 0.5 of the time of a stretch
+# (least on ten mammals, most in human chrY and chr9, where 16 ms is ten times what a stretch takes), one
+# of 10 kb 0.5 to 0.8 and one of 40 kb all of it.  So allow for this many bases more than an interval has,
+# out of so many: 0.25 for 1 kb, 0.8 for 10 kb, and all from 13 kb
+HAL3_MAF_QUICK_COPIES_EXTRA = 3000
+HAL3_MAF_QUICK_COPIES_WHOLE = 16000
+# And hal maf does not look where that would be the slower, on a sequence less than so many times as long as
+# what it would look at: the interval and 1 kb on either side (COPY_LOOKS, COPY_MARGIN in hal3MafExport.cpp)
+HAL3_MAF_QUICK_COPIES_LOOKS = 8
+HAL3_MAF_QUICK_COPIES_MARGINS = 2000
 # Bytes of output per reference base per genome that has rows, for the job's disk (the size of the HAL
 # says nothing of it): just over the most measured, 2.87, 0.56, 3.60 and 0.53, all on evolver (raw for
 # MAF, norm for TAF).  Most are half of that or less.  Not made any safer, as Toil refuses to run a job
@@ -849,7 +862,7 @@ def hal3_batches(intervals, batch_count):
     """ the intervals, in order, in at most batch_count runs of about as many bases each.  hal maf
     exports each interval by itself, so the batches' MAFs one after the other hold the blocks of
     one export of them all.  A run is only cut between intervals: an interval is never split,
-    which would lose the insertions at the cut and could change --singleCopy's choice there """
+    which would lose the insertions at the cut (--singleCopy would choose the same copies) """
     batch_count = max(1, min(batch_count or 1, len(intervals)))
     target = sum(end - start for _, start, end in intervals) / batch_count
     batches, size = [[]], 0
@@ -905,16 +918,43 @@ def hal3_check_options(options, log=None):
         log.warning('Ignoring {} on a HAL format 3 alignment: hal maf exports whole reference sequences (or the '
                     'intervals given) on --batchCores threads, in --batchCount jobs per output type'.format(', '.join(ignored)))
 
-def hal3_maf_walltime(intervals, genome_list, options, out_type):
+def hal3_single_copy_stretches(intervals, ref_sequence_lengths, n_cores, only_orthologs=False):
+    """ how many stretches of HAL3_MAF_SINGLE_COPY_STRETCH bases to allow hal maf --singleCopy --quickCopies
+    for, besides the intervals: all of each that they touch (the last of a sequence ends with it) or, if they
+    are few and short and their sequence is not, a share of it, less what is in them.  One core works a
+    stretch out, and others that come to intervals in it meanwhile wait for it, so it can take the time of
+    all the cores.  hal maf keeps the last ones for the intervals to come, and these are in order
+    (order_intervals): each is worked out once """
+    stretches = {}      # by (sequence, number): its bases, the sum of its intervals' shares, their bases in it
+    for seq, start, end in intervals:
+        if start >= end:
+            continue
+        # with --onlyOrthologs a look settles fewer: 1 kb took half the time of a stretch or more
+        share = min(1, (end - start + HAL3_MAF_QUICK_COPIES_EXTRA) / HAL3_MAF_QUICK_COPIES_WHOLE)
+        if only_orthologs or (ref_sequence_lengths[seq] <
+                              HAL3_MAF_QUICK_COPIES_LOOKS * (end - start + HAL3_MAF_QUICK_COPIES_MARGINS)):
+            share = 1
+        for i in range(start // HAL3_MAF_SINGLE_COPY_STRETCH, (end - 1) // HAL3_MAF_SINGLE_COPY_STRETCH + 1):
+            stretch_start = i * HAL3_MAF_SINGLE_COPY_STRETCH
+            stretch_end = min(stretch_start + HAL3_MAF_SINGLE_COPY_STRETCH, ref_sequence_lengths[seq])
+            _, shares, inside = stretches.get((seq, i), (0, 0, 0))
+            stretches[(seq, i)] = (stretch_end - stretch_start, shares + share,
+                                   inside + min(end, stretch_end) - max(start, stretch_start))
+    return sum(max(0, size * min(shares, n_cores) - inside)
+               for size, shares, inside in stretches.values()) / HAL3_MAF_SINGLE_COPY_STRETCH
+
+def hal3_maf_walltime(intervals, genome_list, options, out_type, ref_sequence_lengths):
     """ estimated seconds for hal3_maf: one hal maf run, of one output type, spread over the job's
     cores (nothing runs after it) """
+    n_cores = max(1, options.batchCores or 1)
     n_genomes = max(1, len(genome_list))
     ref_mb = sum(end - start for _, start, end in intervals) / 1e6
     core_secs = HAL3_MAF_CORE_SECS_PER_MB_PER_GENOME * ref_mb * n_genomes
     if out_type == 'single':
         core_secs = (core_secs * HAL3_MAF_SINGLE_COPY_COST +
-                     HAL3_MAF_SINGLE_COPY_SECS_PER_INTERVAL_PER_GENOME * len(intervals) * n_genomes)
-    return core_secs / max(1, options.batchCores or 1)
+                     HAL3_MAF_SINGLE_COPY_SECS_PER_STRETCH_PER_GENOME * n_genomes *
+                     hal3_single_copy_stretches(intervals, ref_sequence_lengths, n_cores, options.onlyOrthologs))
+    return core_secs / n_cores
 
 def hal3_maf(job, hal_id, intervals, genome_list, options, config, out_type, as_maf=False):
     """ HAL format 3: make one output type of these intervals with hal maf, on the job's cores.
@@ -959,7 +999,11 @@ def hal3_maf(job, hal_id, intervals, genome_list, options, config, out_type, as_
             hal_maf += ['--joinGap', str(options.maximumGapLength)]
         if options.maximumBlockLengthToMerge is not None:
             hal_maf += ['--minBlockLen', str(options.maximumBlockLengthToMerge)]
-        hal_maf += {'norm' : [], 'single-ref' : ['--refSingleCopy'], 'single' : ['--singleCopy']}[out_type]
+        # --quickCopies saves working out whole stretches of 500 kb for short intervals.  It is safe to pass: a
+        # genome's copy is taken without that only where hal can tell from what is near that it would be the
+        # same, and were that ever wrong, the output would have a run of fewer than 10 reference bases that the
+        # whole export leaves out, never a different copy.  "Single copy" in hal's hal3MafExport.h defines both
+        hal_maf += {'norm' : [], 'single-ref' : ['--refSingleCopy'], 'single' : ['--singleCopy', '--quickCopies']}[out_type]
     cactus_call(parameters=hal_maf, job_memory=job.memory)
     return job.fileStore.writeGlobalFile(out_path)
 
